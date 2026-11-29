@@ -1,7 +1,7 @@
 name: Claude
 # Write @claude in a PR or issue comment, a review, or a new issue, and Claude Code answers or makes the change
 # (gpt-6-astra through the mochif relay, anthropics/claude-code-action). Only people with write access can trigger it.
-# Commits it pushes use the workflow's own token, so they do not start the Tests workflow: rerun it before merging.
+# Commits it pushes use the workflow's own token and start no workflows, so the tests job below starts Tests for them.
 on:
   issue_comment:
     types: [created]
@@ -18,11 +18,6 @@ permissions:
   actions: read # lets Claude read CI results on pull requests
 jobs:
   claude:
-    # At job level, so comments without @claude (skipped jobs) never queue and replace a waiting request.
-    # One run at a time per issue or PR, so two requests never push to the same branch at once.
-    concurrency:
-      group: claude-${{ github.event.issue.number || github.event.pull_request.number }}
-      cancel-in-progress: false
     # The action itself refuses people without write access; checking here as well keeps strangers' comments
     # on this public repository from starting a runner at all.
     if: |
@@ -46,7 +41,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 1
-      # Same setup as the Tests workflow, so Claude can run the tests after a change.
+      # Same setup as the Tests workflow, so Claude can run the tests after a change. Comment events check out
+      # main, so Claude reinstalls when the pull request changes requirements.txt.
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -59,5 +55,29 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           claude_args: |
             --model gpt-6-astra
-            --append-system-prompt "全程用简体中文回复。改代码时遵守 CLAUDE.md 和 docs/DEVELOPMENT.md 里的约定，改完用 python -m unittest 跑相关的测试，再提交。不要合并 PR。"
-            --allowedTools "Edit,Write,Bash(python -m unittest:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh issue view:*)"
+            --append-system-prompt "全程用简体中文回复。改代码时遵守 CLAUDE.md 和 docs/DEVELOPMENT.md 里的约定；如果这个 PR 改了 requirements.txt，先运行 python -m pip install -r requirements.txt；改完用 python -m unittest 跑相关的测试，再提交。不要合并 PR。"
+            --allowedTools "Edit,Write,Bash(python -m unittest:*),Bash(python -m pip install -r requirements.txt),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh issue view:*)"
+  tests:
+    # Pushes made with the workflow token start no workflows, but a workflow_dispatch made with it does:
+    # start Tests on the pull request's head when no run has tested that commit yet (Claude pushed to it).
+    needs: claude
+    if: ${{ !cancelled() && needs.claude.result != 'skipped' && (github.event.issue.pull_request || github.event.pull_request) }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Start Tests for a commit Claude pushed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.issue.number || github.event.pull_request.number }}
+        run: |
+          read -r sha branch fork <<<"$(gh pr view "$PR" --json headRefOid,headRefName,isCrossRepository --jq '"\(.headRefOid) \(.headRefName) \(.isCrossRepository)"')"
+          if [ "$fork" = true ]; then echo "Pull request from a fork: nothing to do"; exit 0; fi
+          if [ "$(gh run list --workflow test.yml --commit "$sha" --json databaseId --jq length)" != 0 ]; then
+            echo "Tests already ran for $sha"; exit 0
+          fi
+          gh workflow run test.yml --ref "$branch"
+          echo "Started Tests on $branch ($sha)"

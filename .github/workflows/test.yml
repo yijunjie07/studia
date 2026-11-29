@@ -1,9 +1,11 @@
 name: Tests
 # A pull request runs once (not again for the push to its branch); main runs after each merge.
+# claude.yml dispatches it for commits Claude pushes, since those start no workflows on their own.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

@@ -27,7 +27,7 @@ uv run python -m unittest discover -s tests
 
 CI 在 Python 3.9 和 3.12 上跑测试，再构建 Docker 镜像做一次首次设置的冒烟测试；main 更新后发布镜像到 `ghcr.io/yijunjie07/studia`。
 
-PR 由 Claude Code（`anthropics/claude-code-action`，模型 gpt-6-astra，走 mochif 中转）自动审查：确认的问题发在对应代码行上，每次推送再发一条简短总结，不阻塞合并（`.github/workflows/claude-review.yml`）。在 PR 或 issue 的评论里写 `@claude`，它会回答或直接改代码（`.github/workflows/claude.yml`）；它推送的提交不会触发测试，合并前要手动重跑。两个工作流都需要仓库 secret `MOCHIF_API_KEY`，评论以 github-actions[bot] 的身份发出。
+PR 由 Claude Code（`anthropics/claude-code-action`，模型 gpt-6-astra，走 mochif 中转）自动审查：确认的问题发在对应代码行上，每次推送再发一条简短总结，不阻塞合并（`.github/workflows/claude-review.yml`）。在 PR 或 issue 的评论里写 `@claude`，它会回答或直接改代码（`.github/workflows/claude.yml`）；它推送的提交本身不会触发测试，由 `claude.yml` 的 tests 任务在 PR 分支上补跑一次 Tests。两个工作流都需要仓库 secret `MOCHIF_API_KEY`，评论以 github-actions[bot] 的身份发出。
 
 只改前端时不用起后端：在 `web/static` 下运行 `python3 -m http.server 8790`，打开 `http://127.0.0.1:8790/?mock`，接口由 `mock.js` 返回假数据。
 
