@@ -22,7 +22,6 @@ from dataclasses import asdict, replace
 from email.message import EmailMessage
 from email.utils import formataddr
 from http.cookies import SimpleCookie
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -39,7 +38,7 @@ from ai.client import AIClient, AIConfig, AIError
 from ai.defaults import DEFAULT_PROVIDER_NAME, default_config
 from core.settings import ANSWER_PACES, SettingsError, SettingsStore
 from web.accounts import EMAIL, AccountError, Accounts, Sessions, Throttle
-from web.server import MAX_JOBS, MAX_PENDING, NOT_HANDLED, PEERS_MARKER, HttpError, Reply, Studia, _EventLogHandler, drain, \
+from web.server import MAX_JOBS, MAX_PENDING, NOT_HANDLED, PEERS_MARKER, HttpError, Reply, Studia, StudiaServer, _EventLogHandler, drain, \
     keep_passports, key_hint, make_handler
 
 COOKIE = "studia_session"
@@ -1436,7 +1435,7 @@ def _job_limit(value):
 
 def serve_hosted(hub, host, port):
     logging.getLogger().addHandler(_EventLogHandler())
-    server = ThreadingHTTPServer((host, port), None)
+    server = StudiaServer((host, port), None)
     server.daemon_threads = True
     server.RequestHandlerClass = make_handler(HostedAccess(hub, server.server_address[1]))
     print("Studia 服务器模式已启动：监听 %s:%d，对外地址 %s" % (host, server.server_address[1], hub.public_url))

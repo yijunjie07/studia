@@ -8,7 +8,6 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from http.server import ThreadingHTTPServer
 from unittest.mock import Mock, patch
 
 import requests
@@ -19,7 +18,7 @@ import web.hosting
 from web.accounts import AccountError, Accounts, Sessions, Throttle
 from core.settings import SettingsError
 from web.hosting import COOKIE, EncryptedSettingsStore, HostedAccess, Hub, _key_file, export_logs, load_key, main
-from web.server import JOBS, Studia, _EventLogHandler, make_handler
+from web.server import JOBS, Studia, StudiaServer, _EventLogHandler, make_handler
 
 
 class HostedServerTest(unittest.TestCase):
@@ -41,7 +40,7 @@ class HostedServerTest(unittest.TestCase):
         self.addCleanup(connection.stop)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), None)
+        self.server = StudiaServer(("127.0.0.1", 0), None)
         self.port = self.server.server_address[1]
         self.hub = Hub(directory.name, "http://127.0.0.1:%d" % self.port, key=os.urandom(32))
         self.hub.later = lambda fn, *args: fn(*args)  # mail the request doesn't wait for: inline, so tests can read it
@@ -233,6 +232,8 @@ class HostedServerTest(unittest.TestCase):
         return response.status
 
     def test_parallel_guesses_are_counted_before_they_are_checked(self):
+        # 20 connections at once, more than socketserver's default backlog of 5: on Linux some then waited a second
+        # and now and then one was reset. StudiaServer makes room for them.
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(20) as pool:
             statuses = list(pool.map(lambda _: self.login_from("", "admin", "nope"), range(20)))

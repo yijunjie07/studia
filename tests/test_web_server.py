@@ -6,13 +6,12 @@ import time
 import unittest
 import unittest.mock
 from concurrent.futures import ThreadPoolExecutor
-from http.server import ThreadingHTTPServer
 from unittest.mock import Mock, patch
 
 from core.auth import PlatformUnavailable
 from core.reporting import ProgressEvent
 from core.settings import SettingsStore
-from web.server import PLATFORMS, HttpError, LocalAccess, Studia, _course, make_handler
+from web.server import PLATFORMS, HttpError, LocalAccess, Studia, StudiaServer, _course, make_handler
 
 
 class WebServerTest(unittest.TestCase):
@@ -20,7 +19,7 @@ class WebServerTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.app = Studia(SettingsStore(directory.name), oauth=Mock(return_value=None))
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), None)
+        self.server = StudiaServer(("127.0.0.1", 0), None)
         self.port = self.server.server_address[1]
         self.server.RequestHandlerClass = make_handler(LocalAccess(self.app, self.port))
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()

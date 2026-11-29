@@ -245,12 +245,12 @@ class WebResponsivenessTests(unittest.TestCase):
         from unittest.mock import patch
         import web.accounts
         from web.hosting import COOKIE, HostedAccess, Hub
-        from web.server import make_handler
+        from web.server import StudiaServer, make_handler
 
         errors = []
         self.page.on("pageerror", lambda err: errors.append(str(err)))
         with tempfile.TemporaryDirectory() as directory, patch.object(web.accounts, "ITERATIONS", 1000):
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), None)
+            srv = StudiaServer(("127.0.0.1", 0), None)
             port = srv.server_address[1]
             hub = Hub(directory, "http://127.0.0.1:%d" % port, key=os.urandom(32))
             hub.accounts.create_user("admin", "admin-password", role="admin")

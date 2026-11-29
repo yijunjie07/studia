@@ -2099,6 +2099,14 @@ def gzipped(key, body):
     return _gzipped[key]
 
 
+class StudiaServer(ThreadingHTTPServer):
+    """The web server: a thread per connection, and room for a burst of new connections."""
+    # socketserver listens with a backlog of 5. A burst of new connections (a page load from a few people at once,
+    # a proxy opening several) overflows it, and Linux then drops the handshake, so the browser waits a second to
+    # try again, or resets the connection.
+    request_queue_size = 128
+
+
 def make_handler(access):
     class Handler(BaseHTTPRequestHandler):
         server_version = "Studia"
@@ -2317,7 +2325,7 @@ def make_handler(access):
 def serve(port=0, open_browser=True, store=None):
     app = Studia(store)
     logging.getLogger().addHandler(_EventLogHandler(app))
-    server = ThreadingHTTPServer(("127.0.0.1", port), None)
+    server = StudiaServer(("127.0.0.1", port), None)
     server.daemon_threads = True
     server.RequestHandlerClass = make_handler(LocalAccess(app, server.server_address[1]))
     url = "http://127.0.0.1:%d/?t=%s" % (server.server_address[1], app.token)
