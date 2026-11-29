@@ -468,7 +468,10 @@ class ZHSApi:
         count = lambda *names: int(next((number(mine[n]) for n in names if mine.get(n) is not None), 0))
         qualified = nonnegative_number(mine.get("vqHaveVaAllAmount"))
         return {"progress": number(ssd.get("courseScore")), "habit": number(habit.get("learnedHabitScore")),
-                "interactive": number(forum.get("learnedInteractiveScore")), "test": number(ssd.get("examScore")),
+                "interactive": number(forum.get("learnedInteractiveScore")),
+                # 智慧树成绩分析页（stuLearnReport.js）将知识点掌握度得分存放在历史字段 ssd.bbsScore 中
+                "knowledge": number(ssd.get("bbsScore")),
+                "test": number(ssd.get("examScore")),
                 "meet": number(ssd.get("meetScore")), "final": number(ssd.get("finalScore")),
                 "usual": number(ssd.get("usualScore")), "total": number(ssd.get("totalScore")),
                 # 「我的互动」：有效问答、收到的回答、获得至少 5 个有效回答的提问数

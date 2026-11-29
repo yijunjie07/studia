@@ -382,24 +382,24 @@ class WebResponsivenessTests(unittest.TestCase):
                     "features": {"qa": True},
                     "shares": {"progress": 20, "habit": 0, "interactive": 10, "knowledge": 15, "test": 15, "meet": 10, "final": 30}}
         self.server.zhs_courses = [course_a, course_b]
-        # Exact shape returned by ZHSApi.score_earned(): no `knowledge` key.
+        # Shape returned by ZHSApi.score_earned() when the course earns knowledge points (ssd.bbsScore).
         self.server.score_reply = {
-            "earned": {"progress": 20, "habit": 0, "interactive": 6.5, "test": 12.5, "meet": 0, "final": 0,
-                       "usual": 39, "total": 39, "qa": {"answers": 0, "questions": 0, "received": 0, "qualified": None}}
+            "earned": {"progress": 20, "habit": 0, "interactive": 6.5, "knowledge": 12, "test": 12.5, "meet": 0, "final": 0,
+                       "usual": 51, "total": 51, "qa": {"answers": 0, "questions": 0, "received": 0, "qualified": None}}
         }
         self.server.release_courses.set()
 
-        # 1. Visit the knowledge-share course; score loads and repaints without throwing or emitting NaN%.
+        # 1. Visit the knowledge-share course; score loads and renders earned knowledge fill & title.
         self.page.goto(self.base + "#/course/zhs/shared-b", wait_until="domcontentloaded")
         self.page.get_by_role("heading", name="含掌握度共享课").wait_for(timeout=3000)
-        self.page.locator(".score_note", has_text="当前 39/100 分").wait_for(timeout=3000)
+        self.page.locator(".score_note", has_text="当前 51/100 分").wait_for(timeout=3000)
         shares = self.page.evaluate("""() => [...document.querySelectorAll('.fp .share')].map((el) => ({
             text: el.textContent.trim(),
             title: el.getAttribute('title'),
             fill: el.style.getPropertyValue('--fill'),
         }))""")
         by_name = {s["text"]: s for s in shares}
-        self.assertEqual(by_name["掌握度"], {"text": "掌握度", "title": "掌握度 15 分", "fill": "0%"})
+        self.assertEqual(by_name["掌握度"], {"text": "掌握度", "title": "掌握度 12 / 15 分", "fill": "80%"})
         self.assertEqual(by_name["学习"], {"text": "学习", "title": "学习 20 / 20 分", "fill": "100%"})
         self.assertEqual(by_name["见面课"], {"text": "见面课", "title": "见面课 未开始 / 10 分", "fill": "0%"})
 
@@ -411,12 +411,19 @@ class WebResponsivenessTests(unittest.TestCase):
         accent = self.page.evaluate("() => document.querySelector('.page').style.getPropertyValue('--c')")
         self.assertTrue(accent.startswith("#"), f"expected course accent color, got {accent!r}")
 
-        # 3. Missing numeric fields (total / interactive) in earned degrade cleanly without throwing.
+        # 3. Missing numeric fields (knowledge / total / interactive) in earned degrade cleanly without throwing or NaN%.
         self.server.score_reply = {"earned": {"progress": 10}}
         self.page.goto("about:blank")
         self.page.goto(self.base + "#/course/zhs/shared-b/qa", wait_until="domcontentloaded")
         self.page.get_by_role("heading", name="含掌握度共享课").wait_for(timeout=3000)
         self.page.wait_for_function("() => document.querySelector('.fp .share')?.getAttribute('title') === '学习 10 / 20 分'", timeout=3000)
+        degraded = self.page.evaluate("""() => [...document.querySelectorAll('.fp .share')].map((el) => ({
+            text: el.textContent.trim(),
+            title: el.getAttribute('title'),
+            fill: el.style.getPropertyValue('--fill'),
+        }))""")
+        self.assertEqual({s["text"]: s for s in degraded}["掌握度"],
+                         {"text": "掌握度", "title": "掌握度 15 分", "fill": "0%"})
         self.page.locator(".qa_score", has_text="—/10 分").wait_for(timeout=3000)
         self.assertEqual(self.page.locator(".score_note").text_content().strip(), "")
         self.assertEqual(errors, [])

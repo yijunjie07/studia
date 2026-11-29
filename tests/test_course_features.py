@@ -43,9 +43,23 @@ class CourseFeaturesTest(unittest.TestCase):
                    "loadStuHabit/": {"learnedHabitScore": 9, "learnedHabitTotalScore": 20},
                    "loadCourseForum/": {"learnedInteractiveScore": None, "learnedInteractiveTotalScore": 10}}
         api._request = Mock(side_effect=lambda method, url, **kw: replies[url.rsplit("/stuLearnReportNew/", 1)[1]])
-        self.assertEqual(api.score_earned(1000091138, 444872), {"progress": 20, "habit": 9, "interactive": 0, "test": 9,
-                                                                "meet": 0, "final": 0, "usual": 29, "total": 38,
+        self.assertEqual(api.score_earned(1000091138, 444872), {"progress": 20, "habit": 9, "interactive": 0, "knowledge": 0,
+                                                                "test": 9, "meet": 0, "final": 0, "usual": 29, "total": 38,
                                                                 "qa": {"answers": 0, "questions": 0, "received": 0, "qualified": None}})
+
+    def test_score_earned_reads_knowledge_from_bbs_score(self):
+        api = ZHSApi()
+        for ssd, expected in (
+            ({"bbsScore": 18, "courseScore": 20, "examScore": 9, "finalScore": 30, "meetScore": 0, "usualScore": 44, "totalScore": 83}, 18.0),
+            ({"bbsScore": "12.5"}, 12.5),
+            ({"bbsScore": None}, 0.0),
+            ({}, 0.0),
+            ({"bbsScore": -2}, 0.0),
+        ):
+            replies = {"loadStuLearnReport/": {"ssd": ssd}, "loadStuHabit/": {}, "loadCourseForum/": {}}
+            api._request = Mock(side_effect=lambda method, url, **kw: replies[url.rsplit("/stuLearnReportNew/", 1)[1]])
+            with self.subTest(ssd=ssd):
+                self.assertEqual(api.score_earned(1000091138, 444872)["knowledge"], expected)
 
     def test_qualified_questions_use_platform_count_and_preserve_unknown(self):
         api = ZHSApi()
