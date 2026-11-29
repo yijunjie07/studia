@@ -55,8 +55,8 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           claude_args: |
             --model gpt-6-astra
-            --append-system-prompt "全程用简体中文回复。改代码时遵守 CLAUDE.md 和 docs/DEVELOPMENT.md 里的约定；如果这个 PR 改了 requirements.txt，先运行 python -m pip install -r requirements.txt；改完用 python -m unittest 跑相关的测试，再提交。不要合并 PR。"
-            --allowedTools "Edit,Write,Bash(python -m unittest:*),Bash(python -m pip install -r requirements.txt),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh issue view:*)"
+            --append-system-prompt "全程用简体中文回复。改代码时遵守 CLAUDE.md 和 docs/DEVELOPMENT.md 里的约定；如果这个 PR 改了 requirements.txt，先运行 python -m pip install -r requirements.txt 和 python -m playwright install chromium；改完用 python -m unittest 跑相关的测试，再提交。不要合并 PR。"
+            --allowedTools "Edit,Write,Bash(python -m unittest:*),Bash(python -m pip install -r requirements.txt),Bash(python -m playwright install chromium),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh issue view:*)"
   tests:
     # Pushes made with the workflow token start no workflows, but a workflow_dispatch made with it does:
     # start Tests on the pull request's head when no run has tested that commit yet (Claude pushed to it).
@@ -76,7 +76,8 @@ jobs:
         run: |
           read -r sha branch fork <<<"$(gh pr view "$PR" --json headRefOid,headRefName,isCrossRepository --jq '"\(.headRefOid) \(.headRefName) \(.isCrossRepository)"')"
           if [ "$fork" = true ]; then echo "Pull request from a fork: nothing to do"; exit 0; fi
-          if [ "$(gh run list --workflow test.yml --commit "$sha" --json databaseId --jq length)" != 0 ]; then
+          # A cancelled run tested nothing, so it does not count.
+          if [ "$(gh run list --workflow test.yml --commit "$sha" --json conclusion --jq '[.[] | select(.conclusion != "cancelled")] | length')" != 0 ]; then
             echo "Tests already ran for $sha"; exit 0
           fi
           gh workflow run test.yml --ref "$branch"
