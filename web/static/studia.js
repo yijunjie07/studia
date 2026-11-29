@@ -21,6 +21,7 @@ const store = {
 
 /* ---------------------------------------------------------------- icons */
 
+const GITHUB_URL = "https://github.com/yijunjie07/studia";
 const COLOR = { mooc: "var(--mooc)", zhs: "var(--zhs)" };
 function ring(percent, color = "var(--indigo)", size = 16) {
   const p = Math.max(0, Math.min(100, Number(percent) || 0));
@@ -64,9 +65,12 @@ const ICON = {
   waiting: '<svg width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="var(--gamboge)"/><path d="M8 4.5V8l2.2 1.6" fill="none" stroke="var(--card)" stroke-width="1.7" stroke-linecap="round"/></svg>',
   stopped: '<svg width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="none" stroke="var(--text-4)" stroke-width="1.5"/><rect x="5.6" y="5.6" width="4.8" height="4.8" rx="1" fill="var(--text-4)"/></svg>',
   running: '<svg width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="var(--indigo-soft)"/><circle cx="8" cy="8" r="3" fill="var(--indigo)"/></svg>',
+  github: '<svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8"/></svg>',
+  external: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 11 11 5M6.5 5H11v4.5"/></svg>',
 };
 ICON.queued = ICON.running;
 ICON.paused = ICON.stopped;
+const repoTag = () => `<a class="repo_tag" href="${GITHUB_URL}" target="_blank" rel="noopener noreferrer">${ICON.github}<span>GitHub</span><span class="repo_ext" aria-hidden="true">${ICON.external}</span></a>`;
 
 /* ------------------------------------------------------------------ api */
 
@@ -369,6 +373,7 @@ function renderSidebar() {
   patch($(".side_foot"), `<button class="me" data-me aria-haspopup="menu" aria-expanded="${state.meOpen}" aria-current="${under("#/me", "#/profile", "#/settings", "#/admin")}">
       <span class="avatar">${esc(initial)}</span><span class="who"><b>${esc(name)}</b><small>${role}</small></span>
       <span class="chev">${ICON.updown}</span></button>
+    ${repoTag()}
     ${state.meOpen ? `<div class="menu me_menu" role="menu">
       ${me ? `<button class="menu_row" role="menuitem" data-go="#/profile">${ICON.user}<span class="grow">个人资料</span></button>` : ""}
       <button class="menu_row" role="menuitem" data-go="#/settings">${ICON.gear}<span class="grow">设置</span><span class="kbd">⌘,</span></button>
@@ -1546,6 +1551,7 @@ const VIEWS = {
       <div class="section"><h2>设置</h2></div>
       <div class="lrows">${row('data-go="#/settings/models"', ICON.spark, "AI 模型")}${row('data-go="#/settings/study"', ICON.gear, "偏好")}${me?.role === "admin" ? row('data-go="#/admin"', ICON.shield, "管理后台") : ""}</div>
       <div class="lrows" style="margin-top:14px">${row("data-toggle-theme", ICON.moon, "夜读模式", "", '<span class="switch" aria-hidden="true"></span>')}</div>
+      <div class="lrows" style="margin-top:14px"><a class="lrow" href="${GITHUB_URL}" target="_blank" rel="noopener noreferrer">${ICON.github}<span class="lrow_t"><b>GitHub</b></span>${ICON.external}</a></div>
       ${me ? '<button class="btn danger me_out" data-signout>退出 Studia</button>' : ""}`);
   },
 
@@ -3818,12 +3824,12 @@ function showAuth(mode = "login") {
     ? `<span class="pw"><input name="${name}" ${attrs}><button type="button" class="pw_eye" data-reveal aria-label="显示密码">显示</button></span>`
     : `<input name="${name}" ${attrs}>`}</label>`;
   box.innerHTML = `
-    <section class="auth_art" aria-hidden="true">
+    <section class="auth_art">
       <div class="brand"><img class="mark" src="icon.svg" alt=""><b>Studia</b></div>
       <div class="auth_pitch"><h1>课程、视频、作业，<br>一格一格替你涂满。</h1>
         <p>自动学完没学的单元，AI 帮你作答试卷。</p></div>
-      <div class="auth_grid">${authGrid()}</div>
-      <p class="auth_foot">MOOC · 智慧树</p>
+      <div class="auth_grid" aria-hidden="true">${authGrid()}</div>
+      <div class="auth_foot"><span>MOOC · 智慧树</span>${repoTag()}</div>
     </section>
     <section class="auth_side">
       <form class="auth_card" data-auth novalidate>
@@ -3842,6 +3848,7 @@ function showAuth(mode = "login") {
         <button class="btn primary auth_submit">${esc(text.button)}</button>
         ${mode === "login" && session.oauth?.linuxdo ? '<div class="auth_or"><span>或</span></div><a class="btn auth_oauth" href="/auth/linuxdo/start">使用 Linux DO 登录</a>' : ""}
         ${text.switch ? `<p class="auth_note">${text.switch[0]}<button type="button" class="link" data-auth-mode="${text.switch[2]}">${text.switch[1]}</button></p>` : ""}
+        <div class="auth_repo">${repoTag()}</div>
       </form>
     </section>`;
   animateAuthGrid(box);
