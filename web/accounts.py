@@ -283,6 +283,20 @@ class Accounts:
                 raise AccountError("用户不存在")
             self.db.execute("DELETE FROM resets WHERE uid = ?", (uid,))  # a link mailed earlier must not undo this
 
+    def set_initial_password(self, uid, password):
+        """Set the first local password for an OAuth-only account; refused once a password exists."""
+        if len(password or "") < MIN_PASSWORD:
+            raise AccountError("密码至少 %d 位" % MIN_PASSWORD)
+        hashed = hash_password(password)
+        with self.transaction():
+            row = self.db.execute("SELECT password FROM users WHERE id = ?", (uid,)).fetchone()
+            if row is None:
+                raise AccountError("用户不存在")
+            if row["password"] and row["password"] != NO_PASSWORD:
+                raise AccountError("当前账号已设置密码，请通过邮箱修改密码")
+            self.db.execute("UPDATE users SET password = ? WHERE id = ?", (hashed, uid))
+            self.db.execute("DELETE FROM resets WHERE uid = ?", (uid,))
+
     def set_username(self, uid, username):
         if not USERNAME.fullmatch(username or ""):
             raise AccountError(USERNAME_RULE)

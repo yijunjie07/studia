@@ -636,6 +636,7 @@ class Hub:
                 "zhs_parallel_study": bool(self.accounts.setting("zhs_parallel_study", False)),
                 "answer_pace": self.answer_pace(),
                 "issue_report": self.issue_report(),
+                "email_prompt": self.email_prompt(),
                 "ui_speed": self.ui_speed(),
                 "smtp": smtp and dict({k: v for k, v in smtp.items() if k != "password"},
                                       password_hint="已保存" if smtp["password"] else ""),  # not even part of it
@@ -660,6 +661,13 @@ class Hub:
         saved = self.accounts.setting("issue_report", True)
         return saved if isinstance(saved, bool) else True
 
+    def email_prompt(self):
+        """Whether signed-in users without a bound email get prompted to bind one (requires mail)."""
+        if self.smtp() is None:
+            return False
+        saved = self.accounts.setting("email_prompt", True)
+        return saved if isinstance(saved, bool) else True
+
     def record_issue_check(self, uid, check):
         """Silently aggregate post-task adaptation findings into the site-wide radar when enabled."""
         if not self.issue_report() or not isinstance(check, dict):
@@ -677,6 +685,7 @@ class Hub:
             if rules["open"] and rules["email"]:
                 raise HttpError(400, "注册要求验证邮箱，先关掉它再清除邮件服务")
             self.site_store.set("smtp", None)
+            self.accounts.set_setting("email_prompt", False)
             return
         fields = ("host", "security", "username", "password", "sender", "sender_name")
         if not isinstance(body, dict) or any(k in body and not isinstance(body[k], str) for k in fields):
@@ -732,9 +741,11 @@ class Hub:
         email = str(email or "").strip()
         if len(email) > 254 or not EMAIL.fullmatch(email):
             raise HttpError(400, "邮箱格式不正确")
-        # Replacing a bound address takes the password: whoever holds only a stolen session could otherwise move
-        # the account's reset links to their own mailbox. A first binding stays one step.
-        if (self.accounts.user(uid) or {}).get("email"):
+        # Replacing a bound address takes the password when the account has one: whoever holds only a stolen
+        # session could otherwise move the account's reset links to their own mailbox. First binding and
+        # passwordless OAuth accounts verify through the new address (and still notify the old one).
+        current = self.accounts.user(uid) or {}
+        if current.get("email") and current.get("has_password"):
             if self.throttle.take("pw:" + uid):
                 raise HttpError(429, "尝试次数太多，请稍后再试")
             if not self.accounts.password_ok(uid, str(password or "")):
@@ -1153,7 +1164,8 @@ class HostedAccess:
     def private(self, request, method, path, query, body, ctx):
         hub, user = self.hub, ctx["user"]
         if method == "GET" and path == "/api/auth/me":
-            return {"user": user, "csrf": ctx["session"]["csrf"], "mail": hub.smtp() is not None, "oauth": hub.oauth_public()}
+            return {"user": user, "csrf": ctx["session"]["csrf"], "mail": hub.smtp() is not None,
+                    "email_prompt": hub.email_prompt(), "oauth": hub.oauth_public()}
         if method == "POST" and path == "/api/auth/linuxdo/bind":
             url, state = hub.linuxdo_start(action="bind", uid=user["id"])
             return Reply({"url": url}, headers={"Set-Cookie": self._set_cookie(OAUTH_STATE_COOKIE, state, OAUTH_TTL)})
@@ -1177,6 +1189,13 @@ class HostedAccess:
             hub.send_reset(user)
             hub.audit("password_link", actor=user["username"], ip=self._ip(request))
             return {"email": user["email"]}
+        if method == "POST" and path == "/api/auth/password/set":
+            try:
+                hub.accounts.set_initial_password(user["id"], str(body.get("password", "")))
+            except AccountError as exc:
+                raise HttpError(400, str(exc))
+            hub.audit("password_set", actor=user["username"], ip=self._ip(request))
+            return {"user": hub.accounts.user(user["id"])}
         if method == "POST" and path == "/api/auth/username":
             try:
                 hub.accounts.set_username(user["id"], str(body.get("username", "")).strip())
@@ -1295,6 +1314,12 @@ class HostedAccess:
                 if not isinstance(body["issue_report"], bool):
                     raise HttpError(400, "适配上报开关格式不正确")
                 hub.accounts.set_setting("issue_report", body["issue_report"])
+            if "email_prompt" in body:
+                if not isinstance(body["email_prompt"], bool):
+                    raise HttpError(400, "绑定邮箱提醒开关格式不正确")
+                if body["email_prompt"] and hub.smtp() is None:
+                    raise HttpError(400, "先配置邮件服务，才能开启绑定邮箱提醒")
+                hub.accounts.set_setting("email_prompt", body["email_prompt"])
             if "ui_speed" in body:
                 hub.accounts.set_setting("ui_speed", round(float(speed), 1))
             return hub.site_settings()

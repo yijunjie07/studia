@@ -303,20 +303,65 @@ class WebResponsivenessTests(unittest.TestCase):
                 oauth_link.wait_for(timeout=3000)
                 self.assertEqual(oauth_link.text_content().strip(), "使用 Linux DO 登录")
 
-                # 5. Passwordless Linux DO user sees 个人资料 with Linux DO info, no email/password rows, and no email modal.
+                # 5. Passwordless Linux DO user gets the email prompt when switch is ON, and sees all three
+                #    independent rows (Linux DO, 邮箱, 密码) in 个人资料, including setting an initial password.
                 uid, _ = hub.accounts.login_oauth("linuxdo", "777", username="ld_user", name="LD", trust_level=2)
                 tok = hub.sessions.create(uid)
                 self.page.context.add_cookies([{"name": COOKIE, "value": tok, "url": base}])
                 self.page.goto("about:blank")
                 self.page.goto(base + "/#/profile", wait_until="domcontentloaded")
+                self.page.locator('dialog[aria-labelledby="email-prompt"]').wait_for(timeout=3000)
+                self.page.locator('dialog[aria-labelledby="email-prompt"] [data-skip]').click()
+                self.page.wait_for_function("() => !document.querySelector('dialog[open]')", timeout=3000)
                 self.page.locator(".profile_hero").wait_for(timeout=3000)
                 self.page.get_by_text("@ld_user · 2 级").first.wait_for(timeout=3000)
                 self.page.get_by_text("主登录方式").wait_for(timeout=3000)
-                self.page.wait_for_timeout(300)
-                self.assertEqual(self.page.locator("dialog[open]").count(), 0)
                 self.assertEqual(self.page.locator("[data-linuxdo-unbind]").count(), 0)
-                self.assertEqual(self.page.locator('[data-account-edit="email"]').count(), 0)
-                self.assertEqual(self.page.locator('[data-account-edit="password"]').count(), 0)
+                self.assertEqual(self.page.locator('[data-account-edit="email"]').text_content().strip(), "绑定")
+                self.assertEqual(self.page.locator('[data-account-edit="password"]').text_content().strip(), "设置密码")
+
+                # Passwordless account with bound email can open 更换邮箱 without a current-password field.
+                hub.accounts.set_email(uid, "ld@example.com")
+                self.page.reload(wait_until="domcontentloaded")
+                self.page.locator('[data-account-edit="email"]').wait_for(timeout=3000)
+                self.assertEqual(self.page.locator('[data-account-edit="email"]').text_content().strip(), "更换")
+                self.page.locator('[data-account-edit="email"]').click()
+                self.page.locator('dialog[aria-labelledby="email-modal-title"]').wait_for(timeout=3000)
+                self.assertEqual(self.page.locator('dialog input[name="password"]').count(), 0)
+                self.page.locator("dialog [data-cancel]").click()
+                self.page.wait_for_function("() => !document.querySelector('dialog[open]')", timeout=3000)
+
+                # Setting a local password unlocks 修改密码 and Linux DO 解绑.
+                self.page.locator('[data-account-edit="password"]').click()
+                self.page.locator('dialog[aria-labelledby="set-password-modal-title"]').wait_for(timeout=3000)
+                self.page.locator('dialog input[name="password"]').fill("local-pass-123")
+                self.page.locator('dialog input[name="confirm"]').fill("local-pass-123")
+                self.page.locator("dialog button.primary").click()
+                self.page.wait_for_function("() => !document.querySelector('dialog[open]')", timeout=3000)
+                self.page.locator("[data-linuxdo-unbind]").wait_for(timeout=3000)
+                self.assertEqual(self.page.locator('[data-account-edit="password"]').text_content().strip(), "修改密码")
+
+                # 6. Admin toggles 绑定邮箱提醒 OFF in 站点 → 邮件服务; another email-less Linux DO user gets no popup.
+                admin_id = hub.accounts.find("admin")["id"]
+                admin_tok = hub.sessions.create(admin_id)
+                self.page.context.clear_cookies()
+                self.page.context.add_cookies([{"name": COOKIE, "value": admin_tok, "url": base}])
+                self.page.goto("about:blank")
+                self.page.goto(base + "/#/admin/site", wait_until="domcontentloaded")
+                self.page.locator('[data-email-prompt="1"][aria-pressed="true"]').wait_for(timeout=3000)
+                self.page.locator('[data-email-prompt="0"]').click()
+                self.page.locator('[data-email-prompt="0"][aria-pressed="true"]').wait_for(timeout=3000)
+
+                uid2, _ = hub.accounts.login_oauth("linuxdo", "888", username="ld_quiet", name="LD2", trust_level=1)
+                tok2 = hub.sessions.create(uid2)
+                self.page.context.clear_cookies()
+                self.page.context.add_cookies([{"name": COOKIE, "value": tok2, "url": base}])
+                self.page.goto("about:blank")
+                self.page.goto(base + "/#/profile", wait_until="domcontentloaded")
+                self.page.locator(".profile_hero").wait_for(timeout=3000)
+                self.page.wait_for_timeout(300)
+                self.assertEqual(self.page.locator('dialog[aria-labelledby="email-prompt"]').count(), 0)
+                self.assertEqual(self.page.locator('[data-account-edit="email"]').text_content().strip(), "绑定")
             finally:
                 srv.shutdown()
                 srv.server_close()

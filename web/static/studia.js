@@ -72,7 +72,7 @@ ICON.paused = ICON.stopped;
 
 // local: one person, token from the terminal URL; hosted: cookie session + CSRF header.
 // register: who may sign up ({open, invite, email}), from /api/mode; null before it answers or on a local server.
-const session = { mode: "local", user: null, csrf: "", register: null, oauth: null };
+const session = { mode: "local", user: null, csrf: "", mail: false, emailPrompt: false, register: null, oauth: null };
 let mockModule = null;
 async function api(path, { method = "GET", body } = {}) {
   if (MOCK) {
@@ -1179,6 +1179,11 @@ const VIEWS = {
             <button class="btn small danger" data-smtp-clear data-confirm="确认清除">清除</button></span></div>`
         : `<div class="model plain"><span class="m1"><small class="sans">还没有配置</small></span>
           <span class="row_btns"><button class="btn small primary" data-smtp-edit>配置</button></span></div>`;
+      const emailPromptOn = Boolean(smtp && settings.email_prompt);
+      const emailPromptRow = `<div class="model plain stepper_row"><span class="m1"><b>绑定邮箱提醒</b><small class="sans">${smtp
+        ? (emailPromptOn ? "未绑定邮箱的成员打开页面时弹窗提醒" : "成员仍可在个人资料中手动绑定")
+        : "先配置邮件服务"}</small></span>
+        <span class="row_btns"><button class="btn small" data-email-prompt="0" aria-pressed="${!emailPromptOn}">关闭</button><button class="btn small" data-email-prompt="1" aria-pressed="${emailPromptOn}" ${smtp ? "" : "disabled"}>开启</button></span></div>`;
       const [cls, label] = HEALTH[current?.health] || ["", "未测试"];
       const hostOf = (url) => { try { return new URL(url).host; } catch { return url || ""; } };
       const modelRow = current
@@ -1203,7 +1208,7 @@ const VIEWS = {
       body = `<div class="section"><h2>全站默认 AI 模型</h2></div>
         <div class="models">${modelRow}</div>
         <div class="section"><h2>邮件服务</h2></div>
-        <div class="models">${smtpRow}</div>
+        <div class="models">${smtpRow}${emailPromptRow}</div>
         <div class="section"><h2>注册</h2></div>
         <div class="models">${registrationRows}</div>
         <div class="section"><h2>界面</h2><span class="aside">0.5–2.0×</span></div>
@@ -1246,11 +1251,30 @@ const VIEWS = {
       try { await api(path, { method: "POST", body: payload || {} }); toast(message); VIEWS.admin(true, tab); } catch (e) { toast(e.message); }
     };
     const on = (selector, handler) => page.querySelectorAll(selector).forEach((el) => (el.onclick = () => handler(el)));
-    on("[data-smtp-edit]", () => openSmtpModal(data.settings.smtp, () => {
+    on("[data-smtp-edit]", () => openSmtpModal(data.settings.smtp, (res) => {
       session.mail = true;
+      session.emailPrompt = Boolean(res?.email_prompt);
       if (state.view === "#/admin" && state.adminTab === tab) VIEWS.admin(true, tab);
     }));
-    on("[data-smtp-clear]", () => { session.mail = false; act("/api/admin/settings", { smtp: null }, "已清除邮件服务"); });
+    on("[data-smtp-clear]", async () => {
+      try {
+        await api("/api/admin/settings", { method: "POST", body: { smtp: null } });
+        session.mail = false;
+        session.emailPrompt = false;
+        toast("已清除邮件服务");
+        VIEWS.admin(true, tab);
+      } catch (e) { toast(e.message); }
+    });
+    on("[data-email-prompt]", async (el) => {
+      if (el.getAttribute("aria-pressed") === "true") return;
+      const enabled = el.dataset.emailPrompt === "1";
+      try {
+        const res = await api("/api/admin/settings", { method: "POST", body: { email_prompt: enabled } });
+        session.emailPrompt = Boolean(res.email_prompt);
+        toast(enabled ? "已开启绑定邮箱提醒" : "已关闭绑定邮箱提醒");
+        VIEWS.admin(true, tab);
+      } catch (e) { toast(e.message); }
+    });
     on("[data-oauth-enabled]", async (el) => {
       if (el.getAttribute("aria-pressed") === "true") return;
       const enabled = el.dataset.oauthEnabled === "1";
@@ -1601,13 +1625,17 @@ const VIEWS = {
           <span class="row_btns">${ld
             ? (hasPassword ? '<button class="btn small danger" data-linuxdo-unbind data-confirm="确认解绑">解绑</button>' : '<span class="pill">主登录方式</span>')
             : '<button class="btn small primary" data-linuxdo-bind>绑定</button>'}</span></div>` : "";
-    const emailRow = hasPassword ? `<div class="pcard_row"><span class="m1"><b>邮箱</b>
+    const emailRow = `<div class="pcard_row"><span class="m1"><b>邮箱</b>
           <small class="sans">${me.email ? esc(me.email) : session.mail ? "未绑定" : "未配置邮件服务"}</small></span>
           <span class="row_btns">${session.mail ? `<button class="btn small ${me.email ? "" : "primary"}" data-account-edit="email">${me.email ? "更换" : "绑定"}</button>`
-            : admin ? '<button class="btn small" data-go="#/admin/site">去配置</button>' : ""}</span></div>` : "";
-    const pwHint = !session.mail ? "需先配置邮件服务" : !me.email ? "需先绑定邮箱" : "";
-    const passwordRow = hasPassword ? `<div class="pcard_row"><span class="m1"><b>密码</b>${pwHint ? `<small class="sans">${pwHint}</small>` : ""}</span>
-          <span class="row_btns"><button class="btn small" data-account-edit="password" ${me.email && session.mail ? "" : "disabled"}>修改密码</button></span></div>` : "";
+            : admin ? '<button class="btn small" data-go="#/admin/site">去配置</button>' : ""}</span></div>`;
+    const pwHint = hasPassword
+      ? (!session.mail ? "需先配置邮件服务" : !me.email ? "需先绑定邮箱" : "")
+      : "未设置";
+    const passwordRow = `<div class="pcard_row"><span class="m1"><b>密码</b>${pwHint ? `<small class="sans">${pwHint}</small>` : ""}</span>
+          <span class="row_btns">${hasPassword
+            ? `<button class="btn small" data-account-edit="password" ${me.email && session.mail ? "" : "disabled"}>修改密码</button>`
+            : '<button class="btn small primary" data-account-edit="password">设置密码</button>'}</span></div>`;
 
     const securityCard = `<section class="profile_card">
       <div class="pcard_head"><span class="pcard_ico indigo">${ICON.shield}</span><h2>账号与安全</h2></div>
@@ -1689,9 +1717,9 @@ function resendAfter(button, sentAt) {
   if (left > 0) setTimeout(() => resendAfter(button, sentAt), 1000);
 }
 
-// Binding an email: a code mailed to the address. In 设置 → 账号 and in the prompt when the page opens.
-// Replacing a bound address asks for the password (a stolen session alone can't redirect reset links).
-const emailFields = () => `${session.user?.email ? `<label class="auth_field"><span>当前密码</span><span class="pw"><input name="password" type="password" autocomplete="current-password" required><button type="button" class="pw_eye" data-reveal aria-label="显示密码">显示</button></span></label>` : ""}
+// Binding an email: a code mailed to the address. In 个人资料 and in the prompt when the page opens.
+// Replacing a bound address asks for the password when the account has one (a stolen session alone can't redirect reset links).
+const emailFields = () => `${session.user?.email && session.user?.has_password !== false ? `<label class="auth_field"><span>当前密码</span><span class="pw"><input name="password" type="password" autocomplete="current-password" required><button type="button" class="pw_eye" data-reveal aria-label="显示密码">显示</button></span></label>` : ""}
   <label class="auth_field"><span>${session.user?.email ? "新邮箱" : "邮箱"}</span><span class="code_row">
     <input name="email" type="email" autocomplete="email" autocapitalize="off" placeholder="name@example.com" required>
     <button type="button" class="btn" data-send-code>发送验证码</button></span></label>
@@ -1759,26 +1787,66 @@ function openUsernameModal() {
   if (!TOUCH) { form.elements.username.focus(); form.elements.username.select(); }
 }
 function openEmailModal() {
-  const me = session.user;
+  const me = session.user, replacing = Boolean(me?.email);
   const dialog = document.createElement("dialog");
   dialog.className = "modal";
   dialog.setAttribute("aria-labelledby", "email-modal-title");
   dialog.innerHTML = `<form data-email-form>
-      <h3 id="email-modal-title" tabindex="-1" autofocus>${me?.email ? "更换邮箱" : "绑定邮箱"}</h3>
-      <p class="sub">${me?.email ? `当前：${esc(me.email)}` : "用于登录与找回密码"}</p>
+      <h3 id="email-modal-title" tabindex="-1" autofocus>${replacing ? "更换邮箱" : "绑定邮箱"}</h3>
+      <p class="sub">${replacing ? `当前：${esc(me.email)}` : "用于登录与找回密码"}</p>
       ${emailFields()}
       <div class="modal_btns"><span class="grow"></span>
-        <button type="button" class="btn" data-cancel>取消</button><button class="btn primary">绑定</button></div></form>`;
+        <button type="button" class="btn" data-cancel>取消</button><button class="btn primary">${replacing ? "更换" : "绑定"}</button></div></form>`;
   document.body.appendChild(dialog);
   dialog.addEventListener("cancel", (e) => { e.preventDefault(); closeModal(dialog); });
   dialog.addEventListener("close", () => dialog.remove());
   $("[data-cancel]", dialog).onclick = () => closeModal(dialog);
-  wireEmailForm($("form", dialog), () => { closeModal(dialog); toast("邮箱已绑定"); if (state.view === "#/profile") VIEWS.profile(); });
+  wireEmailForm($("form", dialog), () => { closeModal(dialog); toast(replacing ? "邮箱已更换" : "邮箱已绑定"); if (state.view === "#/profile") VIEWS.profile(); });
   dialog.showModal();
   if (!TOUCH) $("input", dialog)?.focus();
 }
+function openSetPasswordModal() {
+  const dialog = document.createElement("dialog");
+  dialog.className = "modal";
+  dialog.setAttribute("aria-labelledby", "set-password-modal-title");
+  dialog.innerHTML = `<form novalidate>
+      <h3 id="set-password-modal-title" tabindex="-1" autofocus>设置密码</h3>
+      <p class="sub">设置后可用用户名或邮箱加密码登录，也可解绑 Linux DO。</p>
+      <label class="auth_field"><span>新密码</span>
+        <span class="pw"><input name="password" type="password" minlength="8" autocomplete="new-password" placeholder="至少 8 位" required>
+          <button type="button" class="pw_eye" data-reveal aria-label="显示密码">显示</button></span></label>
+      <label class="auth_field"><span>确认密码</span>
+        <span class="pw"><input name="confirm" type="password" minlength="8" autocomplete="new-password" placeholder="再输入一次" required>
+          <button type="button" class="pw_eye" data-reveal aria-label="显示密码">显示</button></span></label>
+      <p class="form_msg" role="alert"></p>
+      <div class="modal_btns"><span class="grow"></span>
+        <button type="button" class="btn" data-cancel>取消</button>
+        <button class="btn primary">设置密码</button></div>
+    </form>`;
+  document.body.appendChild(dialog);
+  const form = $("form", dialog), msg = $(".form_msg", dialog), ok = $("button.primary", dialog);
+  wireReveal(dialog);
+  dialog.addEventListener("cancel", (e) => { e.preventDefault(); closeModal(dialog); });
+  dialog.addEventListener("close", () => dialog.remove());
+  $("[data-cancel]", dialog).onclick = () => closeModal(dialog);
+  form.oninput = () => (msg.textContent = "");
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const password = form.elements.password.value, confirm = form.elements.confirm.value;
+    if (password.length < 8) { msg.textContent = "密码至少 8 位"; form.elements.password.focus(); return; }
+    if (password !== confirm) { msg.textContent = "两次输入的密码不一致"; form.elements.confirm.focus(); return; }
+    ok.disabled = true; ok.textContent = "设置中…";
+    try {
+      ({ user: session.user } = await api("/api/auth/password/set", { method: "POST", body: { password } }));
+      closeModal(dialog); toast("密码已设置"); if (state.view === "#/profile") VIEWS.profile();
+    } catch (e) { msg.textContent = e.message; ok.disabled = false; ok.textContent = "设置密码"; }
+  };
+  dialog.showModal();
+  if (!TOUCH) form.elements.password.focus();
+}
 function openPasswordModal() {
   const me = session.user;
+  if (me?.has_password === false) { openSetPasswordModal(); return; }
   const dialog = document.createElement("dialog");
   dialog.className = "modal";
   dialog.setAttribute("aria-labelledby", "password-modal-title");
@@ -1975,13 +2043,13 @@ function openIssueModal(check) {
 
 function promptEmail() {
   const me = session.user, later = `studia-email-later:${me?.id}`;
-  if (session.mode !== "hosted" || !me || me.email || me.has_password === false || !session.mail || store.get(later, "") === new Date().toDateString()) return;
+  if (session.mode !== "hosted" || !me || me.email || !session.mail || !session.emailPrompt || store.get(later, "") === new Date().toDateString()) return;
   const dialog = document.createElement("dialog");
   dialog.className = "modal";
   dialog.setAttribute("aria-labelledby", "email-prompt");
   // On a phone, focusing the email field would pop the keyboard before the person has read the prompt.
   dialog.innerHTML = `<form data-email-form><h3 id="email-prompt" ${TOUCH ? 'tabindex="-1" autofocus' : ""}>绑定邮箱</h3>
-      <p class="sub">绑定邮箱后可用于登录、找回和修改密码。</p>
+      <p class="sub">绑定邮箱后可用于登录、找回或修改密码。</p>
       ${emailFields()}
       <div class="modal_btns"><button type="button" class="link" data-later>今天不再提醒</button><span class="grow"></span>
         <button type="button" class="btn" data-skip>暂时跳过</button><button class="btn primary">绑定</button></div></form>`;
@@ -2272,8 +2340,8 @@ function openSmtpModal(smtp, onDone) {
     msg.textContent = "";
     ok.disabled = true; ok.textContent = "测试并保存中…";
     try {
-      await api("/api/admin/settings", { method: "POST", body: { smtp: Object.fromEntries(new FormData(form)) } });
-      closeModal(dialog); toast("已测试并保存"); onDone();
+      const res = await api("/api/admin/settings", { method: "POST", body: { smtp: Object.fromEntries(new FormData(form)) } });
+      closeModal(dialog); toast("已测试并保存"); onDone(res);
     } catch (e) { msg.textContent = e.message; ok.disabled = false; ok.textContent = "测试并保存"; }
   };
   dialog.showModal();
@@ -3854,7 +3922,13 @@ async function signOut() {
 async function loadMe() {
   try {
     const me = await api("/api/auth/me");
-    Object.assign(session, { user: me.user, csrf: me.csrf, mail: Boolean(me.mail), oauth: me.oauth || session.oauth });
+    Object.assign(session, {
+      user: me.user,
+      csrf: me.csrf,
+      mail: Boolean(me.mail),
+      emailPrompt: me.email_prompt !== undefined ? Boolean(me.email_prompt) : Boolean(me.mail),
+      oauth: me.oauth || session.oauth,
+    });
     return true;
   } catch { return false; }
 }

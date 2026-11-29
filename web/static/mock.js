@@ -79,6 +79,8 @@ const units = {
 const GROUP = { study: "learn", review: "learn", answer: "answer", qa: "answer", ask: "answer" };
 let qaPeersOn = false;
 let issueReportOn = true;
+let emailPromptOn = true;
+let mockHasPassword = true;
 const mockReports = [
   {
     id: "rep1",
@@ -328,7 +330,11 @@ export async function request(path, method, body) {
   await new Promise((resolve) => setTimeout(resolve, 200));
   let m;
   if (path === "/api/state") return { platforms, jobs: Object.values(jobs), history, issue_report: issueReportOn };
-  if (path === "/api/auth/me") return { user: { id: "mock", username: "演示", role: new URLSearchParams(location.search).has("admin") ? "admin" : "member", email: "demo@example.com", created: Date.now() / 1000 - 28 * 86400, has_password: true, linuxdo: { username: "demo", trust_level: 3 } }, csrf: "mock", mail: true, oauth: { enabled: true, linuxdo: true } };
+  if (path === "/api/auth/me") return { user: { id: "mock", username: "演示", role: new URLSearchParams(location.search).has("admin") ? "admin" : "member", email: "demo@example.com", created: Date.now() / 1000 - 28 * 86400, has_password: mockHasPassword, linuxdo: { username: "demo", trust_level: 3 } }, csrf: "mock", mail: true, email_prompt: emailPromptOn, oauth: { enabled: true, linuxdo: true } };
+  if (path === "/api/auth/password/set" && method === "POST") {
+    mockHasPassword = true;
+    return { user: { id: "mock", username: "演示", role: new URLSearchParams(location.search).has("admin") ? "admin" : "member", email: "demo@example.com", created: Date.now() / 1000 - 28 * 86400, has_password: true, linuxdo: { username: "demo", trust_level: 3 } } };
+  }
   if (path === "/api/reports" && method === "POST") {
     if (!issueReportOn) throw new Error("管理员已关闭课程适配上报");
     return { ok: true, id: "rep_mock", already_reported: false, report_count: 1, reporter_count: 1 };
@@ -352,6 +358,7 @@ export async function request(path, method, body) {
       zhs_parallel_study: false,
       answer_pace: "steady",
       issue_report: issueReportOn,
+      email_prompt: false,
       ui_speed: 1.0,
       smtp: null,
       builtin_available: true,
@@ -361,7 +368,8 @@ export async function request(path, method, body) {
   if (path === "/api/admin/memory") return { questions: 42, confirmed: 30, mooc: { questions: 18 } };
   if (path === "/api/admin/settings" && method === "POST") {
     if (typeof body?.issue_report === "boolean") issueReportOn = body.issue_report;
-    return { ok: true, issue_report: issueReportOn };
+    if (typeof body?.email_prompt === "boolean") emailPromptOn = body.email_prompt;
+    return { ok: true, issue_report: issueReportOn, email_prompt: emailPromptOn };
   }
   if (path === "/api/settings/issue-report" && method === "POST") {
     issueReportOn = Boolean(body?.enabled);

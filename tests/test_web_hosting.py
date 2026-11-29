@@ -1083,6 +1083,87 @@ class HostedServerTest(unittest.TestCase):
         self.assertEqual(post2.call_args[0][0], "https://studia.example/linuxdo-proxy/oauth2/token")
         self.assertEqual(get2.call_args[0][0], "https://studia.example/linuxdo-proxy/api/user")
 
+    def test_admin_manages_email_prompt_switch_linked_to_mail(self):
+        token, csrf = self.login("admin", "admin-password")
+        post = lambda body: self.request("POST", "/api/admin/settings", body, cookie=token, csrf=csrf)
+        # Without mail configured, email_prompt is effectively off and cannot be turned on.
+        self.assertFalse(self.request("GET", "/api/admin/settings", cookie=token)[1]["email_prompt"])
+        self.assertFalse(self.request("GET", "/api/auth/me", cookie=token)[1]["email_prompt"])
+        self.assertEqual(post({"email_prompt": "yes"})[0], 400)
+        status, reply, _, _ = post({"email_prompt": True})
+        self.assertEqual(status, 400)
+        self.assertIn("邮件服务", reply["error"])
+
+        # Configuring SMTP turns email_prompt on by default.
+        config = {"host": "smtp.qq.com", "security": "ssl", "username": "me@qq.com", "password": "auth-code"}
+        with patch("web.hosting.smtp_open"):
+            status, saved, _, _ = post({"smtp": config})
+        self.assertEqual((status, saved["email_prompt"]), (200, True))
+        self.assertTrue(self.request("GET", "/api/auth/me", cookie=token)[1]["email_prompt"])
+
+        # Admin can toggle email_prompt off and back on.
+        status, off, _, _ = post({"email_prompt": False})
+        self.assertEqual((status, off["email_prompt"]), (200, False))
+        self.assertFalse(self.request("GET", "/api/auth/me", cookie=token)[1]["email_prompt"])
+        status, on, _, _ = post({"email_prompt": True})
+        self.assertEqual((status, on["email_prompt"]), (200, True))
+        self.assertTrue(self.request("GET", "/api/auth/me", cookie=token)[1]["email_prompt"])
+
+        # Clearing SMTP is never blocked by email_prompt and turns it off automatically.
+        status, cleared, _, _ = post({"smtp": None})
+        self.assertEqual((status, cleared["smtp"], cleared["email_prompt"]), (200, None, False))
+        self.assertFalse(self.request("GET", "/api/auth/me", cookie=token)[1]["email_prompt"])
+
+    def test_passwordless_linuxdo_account_can_bind_and_replace_email_without_password(self):
+        uid, _ = self.hub.accounts.login_oauth("linuxdo", "5501", username="ld_mail", name="LD Mail", trust_level=2)
+        token = self.hub.sessions.create(uid)
+        csrf = self.request("GET", "/api/auth/me", cookie=token)[1]["csrf"]
+        post = lambda path, body: self.request("POST", path, body, cookie=token, csrf=csrf)
+        sent = self.mail_ready()
+
+        # First email binding requires only the verification code.
+        self.assertEqual(post("/api/auth/email/code", {"email": "first@example.com"})[0], 200)
+        code1 = re.search(r"\d{6}", sent[-1].get_body(("plain",)).get_content())[0]
+        st1, res1, _, _ = post("/api/auth/email", {"code": code1})
+        self.assertEqual((st1, res1["user"]["email"], res1["user"]["has_password"]), (200, "first@example.com", False))
+
+        # Wait out per-user send cooldown by clearing pending timestamp in-memory.
+        self.hub.email_codes.clear()
+        # Replacing email while still passwordless works without a current password and notifies the old address.
+        self.assertEqual(post("/api/auth/email/code", {"email": "second@example.com"})[0], 200)
+        code2 = re.search(r"\d{6}", sent[-1].get_body(("plain",)).get_content())[0]
+        st2, res2, _, _ = post("/api/auth/email", {"code": code2})
+        self.assertEqual((st2, res2["user"]["email"]), (200, "second@example.com"))
+        self.assertEqual([m["To"] for m in sent][-1], "first@example.com")
+
+    def test_passwordless_account_can_set_initial_password_directly_but_password_account_cannot(self):
+        uid, _ = self.hub.accounts.login_oauth("linuxdo", "5502", username="ld_pw", name="LD PW", trust_level=2)
+        token = self.hub.sessions.create(uid)
+        csrf = self.request("GET", "/api/auth/me", cookie=token)[1]["csrf"]
+        post = lambda path, body: self.request("POST", path, body, cookie=token, csrf=csrf)
+
+        # Too-short password is rejected without modifying the account.
+        self.assertEqual(post("/api/auth/password/set", {"password": "short"})[0], 400)
+        self.assertFalse(self.hub.accounts.user(uid)["has_password"])
+
+        # Setting initial password succeeds without an email, enables password login and Linux DO unbind.
+        st, res, _, _ = post("/api/auth/password/set", {"password": "first-local-pass"})
+        self.assertEqual((st, res["user"]["has_password"]), (200, True))
+        self.login("ld_pw", "first-local-pass")
+        self.assertEqual(post("/api/auth/linuxdo/unbind", {})[0], 200)
+
+        # Once a password exists, /api/auth/password/set refuses to overwrite it directly.
+        st_again, err_again, _, _ = post("/api/auth/password/set", {"password": "another-pass"})
+        self.assertEqual(st_again, 400)
+        self.assertIn("已设置密码", err_again["error"])
+
+        # Regular password account is also refused.
+        admin_tok, admin_csrf = self.login("admin", "admin-password")
+        st_adm, err_adm, _, _ = self.request(
+            "POST", "/api/auth/password/set", {"password": "bypass-attempt"}, cookie=admin_tok, csrf=admin_csrf)
+        self.assertEqual(st_adm, 400)
+        self.assertIn("已设置密码", err_adm["error"])
+
     def test_member_submits_report_and_admin_manages_and_toggles_via_http(self):
         from core.issue_check import build_issue_check, make_finding
 
