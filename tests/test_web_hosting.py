@@ -11,6 +11,9 @@ from pathlib import Path
 from http.server import ThreadingHTTPServer
 from unittest.mock import Mock, patch
 
+import requests
+import urllib3
+
 import web.accounts
 import web.hosting
 from web.accounts import AccountError, Accounts, Sessions, Throttle
@@ -989,6 +992,16 @@ class HostedServerTest(unittest.TestCase):
             self.assertEqual(stx, 400)
             self.assertIn(keyword, bodyx)
 
+        # Linux DO unreachable: the page keeps the 502 instead of a misleading 400.
+        _, _, hy = self.http_call("GET", "/auth/linuxdo/start")
+        sy = self._cookies_from(hy)[web.hosting.OAUTH_STATE_COOKIE]
+        unreachable = web.hosting.HttpError(502, "连不上 Linux DO，请检查服务器网络或在 OAuth 设置中填写反代地址")
+        with patch("web.hosting.linuxdo_exchange", side_effect=unreachable):
+            sty, bodyy, _ = self.http_call("GET", "/auth/linuxdo/callback?code=ok&state=%s" % sy,
+                                           cookies={web.hosting.OAUTH_STATE_COOKIE: sy})
+        self.assertEqual(sty, 502)
+        self.assertIn("连不上 Linux DO", bodyy)
+
     def test_existing_account_can_bind_login_and_unbind_linuxdo(self):
         self._enable_linuxdo()
         alice_id = self.hub.accounts.create_user("alice", "alice-password")
@@ -1082,6 +1095,41 @@ class HostedServerTest(unittest.TestCase):
             )
         self.assertEqual(post2.call_args[0][0], "https://studia.example/linuxdo-proxy/oauth2/token")
         self.assertEqual(get2.call_args[0][0], "https://studia.example/linuxdo-proxy/api/user")
+
+    def test_linuxdo_exchange_retries_only_before_the_request_goes_out(self):
+        def dns_down():
+            return requests.ConnectionError(urllib3.exceptions.MaxRetryError(
+                None, "https://connect.linux.do/oauth2/token",
+                urllib3.exceptions.NewConnectionError(None, "Failed to resolve 'connect.linux.do'")))
+        dropped = requests.ConnectionError("Connection aborted.")
+        token_resp = Mock(status_code=200, json=Mock(return_value={"access_token": "tok"}))
+        user_resp = Mock(status_code=200, json=Mock(return_value={"id": 1}))
+        exchange = lambda: web.hosting.linuxdo_exchange({"client_id": "cid", "client_secret": "csec"}, "code",
+                                                        "https://s.example/auth/linuxdo/callback")
+        with patch.object(web.hosting, "LINUXDO_RETRY_DELAYS", (0, 0)):
+            # A DNS hiccup on the token request: the code never went out, so it is sent again.
+            with patch("web.hosting.requests.post", side_effect=[dns_down(), token_resp]) as post, \
+                 patch("web.hosting.requests.get", return_value=user_resp):
+                self.assertEqual(exchange()["id"], 1)
+            self.assertEqual(post.call_count, 2)
+            # A dropped connection may already have spent the code: no retry, and a 502 rather than a 400.
+            with patch("web.hosting.requests.post", side_effect=dropped) as post:
+                with self.assertRaises(web.hosting.HttpError) as caught:
+                    exchange()
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(caught.exception.status, 502)
+            # GET /api/user is idempotent, so a dropped connection is retried there.
+            with patch("web.hosting.requests.post", return_value=token_resp), \
+                 patch("web.hosting.requests.get", side_effect=[dropped, user_resp]) as get:
+                self.assertEqual(exchange()["id"], 1)
+            self.assertEqual(get.call_count, 2)
+            # Still unreachable after the retries.
+            with patch("web.hosting.requests.post", side_effect=requests.ConnectTimeout("timed out")) as post:
+                with self.assertRaises(web.hosting.HttpError) as caught:
+                    exchange()
+            self.assertEqual(post.call_count, 3)
+            self.assertEqual(caught.exception.status, 502)
+            self.assertIn("超时", str(caught.exception))
 
     def test_admin_manages_email_prompt_switch_linked_to_mail(self):
         token, csrf = self.login("admin", "admin-password")

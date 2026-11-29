@@ -27,6 +27,7 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 import requests
+import urllib3
 from Crypto.Cipher import AES
 
 from core.issue_check import summarize_issue_gaps
@@ -50,7 +51,40 @@ LINUXDO_AUTHORIZE_URL = LINUXDO_API_BASE + "/oauth2/authorize"
 LINUXDO_TOKEN_URL = LINUXDO_API_BASE + "/oauth2/token"
 LINUXDO_USER_URL = LINUXDO_API_BASE + "/api/user"
 LINUXDO_USER_AGENT = "Studia/1.0 (+https://connect.linux.do)"
+LINUXDO_TIMEOUT = (5, 15)  # (connect, read) seconds; a short connect timeout keeps the retries below quick
+LINUXDO_RETRY_DELAYS = (0.5, 1.5)  # seconds before each retry of a request that never reached Linux DO
 logger = Logger(__name__).get_log()  # into the daily log file the admin exports
+
+
+def _not_sent(exc):
+    """Whether a requests failure happened while connecting (DNS lookup, TCP connect), before the request went out."""
+    if isinstance(exc, requests.ConnectTimeout):
+        return True
+    cause = exc.args[0] if isinstance(exc, requests.ConnectionError) and exc.args else None
+    cause = getattr(cause, "reason", cause)  # urllib3's MaxRetryError wraps the real error
+    cause = getattr(cause, "original_error", cause)  # ... and so does its ProxyError
+    return isinstance(cause, urllib3.exceptions.NewConnectionError)
+
+
+def _linuxdo_call(send, url, what, *, idempotent=False, **kwargs):
+    """send(url, **kwargs) with a couple of short retries. Raises HttpError(502) when Linux DO can't be reached.
+
+    Only failures before the request went out are retried, so a single-use authorization code is never spent twice;
+    an idempotent request is also retried when its connection drops."""
+    for delay in LINUXDO_RETRY_DELAYS + (None,):
+        try:
+            return send(url, timeout=LINUXDO_TIMEOUT, **kwargs)
+        except requests.RequestException as exc:
+            retry = delay is not None and (_not_sent(exc) or idempotent and isinstance(exc, requests.ConnectionError))
+            if retry:
+                logger.warning("Linux DO %s失败（%s），%s 秒后重试：%s", what, url, delay, exc)
+                time.sleep(delay)
+                continue
+            if isinstance(exc, requests.Timeout):
+                logger.warning("Linux DO %s超时（%s）：%s", what, url, exc)
+                raise HttpError(502, "连接 Linux DO 超时，请检查服务器网络或在 OAuth 设置中填写反代地址") from None
+            logger.warning("Linux DO %s失败（%s）：%s", what, url, exc)
+            raise HttpError(502, "连不上 Linux DO，请检查服务器网络或在 OAuth 设置中填写反代地址") from None
 
 
 def linuxdo_exchange(config, code, redirect_uri):
@@ -59,20 +93,12 @@ def linuxdo_exchange(config, code, redirect_uri):
     token_url = base + "/oauth2/token"
     user_url = base + "/api/user"
     headers = {"Accept": "application/json", "User-Agent": LINUXDO_USER_AGENT}
-    try:
-        token_resp = requests.post(
-            token_url,
-            auth=(config["client_id"], config["client_secret"]),
-            data={"grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri},
-            headers=headers,
-            timeout=15,
-        )
-    except requests.Timeout as exc:
-        logger.warning("Linux DO 换取令牌超时（%s）：%s", token_url, exc)
-        raise HttpError(502, "连接 Linux DO 超时，请检查服务器网络或在 OAuth 设置中填写反代地址") from None
-    except requests.RequestException as exc:
-        logger.warning("Linux DO 换取令牌失败（%s）：%s", token_url, exc)
-        raise HttpError(502, "连不上 Linux DO，请检查服务器网络或在 OAuth 设置中填写反代地址") from None
+    token_resp = _linuxdo_call(
+        requests.post, token_url, "换取令牌",
+        auth=(config["client_id"], config["client_secret"]),
+        data={"grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri},
+        headers=headers,
+    )
     if token_resp.status_code != 200:
         logger.warning("Linux DO 换取令牌返回 %s：%s", token_resp.status_code, token_resp.text[:200])
         raise HttpError(400, "Linux DO 授权验证失败，请重试（或检查管理员配置的应用密钥与回调地址）")
@@ -82,18 +108,10 @@ def linuxdo_exchange(config, code, redirect_uri):
         access_token = None
     if not access_token or not isinstance(access_token, str):
         raise HttpError(400, "Linux DO 没有返回有效的访问令牌，请重试")
-    try:
-        user_resp = requests.get(
-            user_url,
-            headers={**headers, "Authorization": "Bearer %s" % access_token},
-            timeout=15,
-        )
-    except requests.Timeout as exc:
-        logger.warning("Linux DO 获取用户信息超时（%s）：%s", user_url, exc)
-        raise HttpError(502, "连接 Linux DO 超时，请检查服务器网络或在 OAuth 设置中填写反代地址") from None
-    except requests.RequestException as exc:
-        logger.warning("Linux DO 获取用户信息失败（%s）：%s", user_url, exc)
-        raise HttpError(502, "连不上 Linux DO，请检查服务器网络或在 OAuth 设置中填写反代地址") from None
+    user_resp = _linuxdo_call(
+        requests.get, user_url, "获取用户信息", idempotent=True,
+        headers={**headers, "Authorization": "Bearer %s" % access_token},
+    )
     if user_resp.status_code != 200:
         logger.warning("Linux DO 获取用户信息返回 %s：%s", user_resp.status_code, user_resp.text[:200])
         raise HttpError(400, "读取 Linux DO 用户信息失败，请重试")
@@ -484,34 +502,36 @@ class Hub:
         return url, state
 
     def linuxdo_callback(self, *, code, state, cookie_state, error, session_uid, ip):
+        """(status, title, message, target, login uid): 302 sends the browser on to target; any other status shows
+        the message page with it (502 when Linux DO could not be reached)."""
         with self.lock:
             entry = self.pending_linuxdo.pop(state, None) if state else None
         home = self.public_url + "/"
         is_bind = bool(entry and entry["action"] == "bind")
         back = "%s#/profile" % home if is_bind else home
         if error:
-            return False, "授权已取消", "你取消了 Linux DO 授权。", back, None
+            return 400, "授权已取消", "你取消了 Linux DO 授权。", back, None
         if not self.linuxdo_active():
-            return False, "无法完成登录", "管理员已关闭 Linux DO 登录。", back, None
+            return 400, "无法完成登录", "管理员已关闭 Linux DO 登录。", back, None
         if (entry is None or entry["expires"] < time.time() or not cookie_state
                 or not hmac.compare_digest(cookie_state.encode(), state.encode())):
             self.audit("linuxdo_callback", ip=ip, ok=False)
-            return False, "授权已失效", "这次授权已过期或校验未通过，请返回 Studia 重新发起。", back, None
+            return 400, "授权已失效", "这次授权已过期或校验未通过，请返回 Studia 重新发起。", back, None
         if not code:
-            return False, "授权未完成", "没有收到 Linux DO 返回的授权码，请重试。", back, None
+            return 400, "授权未完成", "没有收到 Linux DO 返回的授权码，请重试。", back, None
         if is_bind and (session_uid is None or session_uid != entry["uid"]):
-            return False, "绑定未完成", "当前浏览器登录的 Studia 账号和发起绑定的账号不一致，请换回原账号重试。", back, None
+            return 400, "绑定未完成", "当前浏览器登录的 Studia 账号和发起绑定的账号不一致，请换回原账号重试。", back, None
         try:
             profile = linuxdo_exchange(self.linuxdo(), code, self.linuxdo_callback_url())
         except HttpError as exc:
             self.audit("linuxdo_bind" if is_bind else "linuxdo_login", ip=ip, ok=False)
-            return False, "授权失败", str(exc), back, None
+            return exc.status, "授权失败", str(exc), back, None
         if profile.get("active") is False:
             self.audit("linuxdo_bind" if is_bind else "linuxdo_login", actor=str(profile.get("username") or profile["id"]), ip=ip, ok=False)
-            return False, "无法继续", "这个 Linux DO 账号尚未激活，无法使用。", back, None
+            return 400, "无法继续", "这个 Linux DO 账号尚未激活，无法使用。", back, None
         if profile.get("silenced") is True:
             self.audit("linuxdo_bind" if is_bind else "linuxdo_login", actor=str(profile.get("username") or profile["id"]), ip=ip, ok=False)
-            return False, "无法继续", "这个 Linux DO 账号已被禁言，无法使用。", back, None
+            return 400, "无法继续", "这个 Linux DO 账号已被禁言，无法使用。", back, None
         ext_id = str(profile["id"]).strip()
         uname = str(profile.get("username") or "").strip()
         display = str(profile.get("name") or "").strip()
@@ -521,17 +541,17 @@ class Hub:
                 self.accounts.bind_oauth(entry["uid"], "linuxdo", ext_id, username=uname, name=display, trust_level=level)
             except AccountError as exc:
                 self.audit("linuxdo_bind", actor=(self.accounts.user(entry["uid"]) or {}).get("username", ""), target=uname or ext_id, ip=ip, ok=False)
-                return False, "绑定失败", str(exc), back, None
+                return 400, "绑定失败", str(exc), back, None
             self.audit("linuxdo_bind", actor=(self.accounts.user(entry["uid"]) or {}).get("username", ""), target=uname or ext_id, ip=ip, ok=True)
-            return True, "", "", "%s?oauth=bound#/profile" % home, None
+            return 302, "", "", "%s?oauth=bound#/profile" % home, None
         try:
             uid, created = self.accounts.login_oauth("linuxdo", ext_id, username=uname, name=display, trust_level=level)
         except AccountError as exc:
             self.audit("linuxdo_login", actor=uname or ext_id, ip=ip, ok=False)
-            return False, "无法登录", str(exc), home, None
+            return 400, "无法登录", str(exc), home, None
         user = self.accounts.user(uid)
         self.audit("linuxdo_register" if created else "linuxdo_login", actor=user["username"], target=uname or ext_id, ip=ip, ok=True)
-        return True, "", "", home, uid
+        return 302, "", "", home, uid
 
     # ------------------------------------------------------------ admin helpers
 
@@ -1017,7 +1037,7 @@ class HostedAccess:
                          headers={"Location": url, "Set-Cookie": self._set_cookie(OAUTH_STATE_COOKIE, state, OAUTH_TTL)})
         if method == "GET" and path == "/auth/linuxdo/callback":
             session = hub.sessions.get(self._token(request))
-            ok, title, message, target, login_uid = hub.linuxdo_callback(
+            status, title, message, target, login_uid = hub.linuxdo_callback(
                 code=(query.get("code") or [""])[0].strip(),
                 state=(query.get("state") or [""])[0].strip(),
                 cookie_state=self._cookie_value(request, OAUTH_STATE_COOKIE),
@@ -1026,13 +1046,13 @@ class HostedAccess:
                 ip=self._ip(request),
             )
             clear_state = self._set_cookie(OAUTH_STATE_COOKIE, "", 0)
-            if ok:
+            if status == 302:
                 cookies = [clear_state]
                 if login_uid:
                     cookies.append(self._set_cookie(COOKIE, hub.sessions.create(login_uid), hub.sessions.ttl))
                 return Reply(b"", status=302, content_type="text/plain; charset=utf-8",
                              headers={"Location": target, "Set-Cookie": cookies})
-            return Reply(_page(title, message, False, target), status=400,
+            return Reply(_page(title, message, False, target), status=status,
                          content_type="text/html; charset=utf-8",
                          headers={"Set-Cookie": clear_state,
                                   "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
