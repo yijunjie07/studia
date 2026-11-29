@@ -373,7 +373,6 @@ function renderSidebar() {
   patch($(".side_foot"), `<button class="me" data-me aria-haspopup="menu" aria-expanded="${state.meOpen}" aria-current="${under("#/me", "#/profile", "#/settings", "#/admin")}">
       <span class="avatar">${esc(initial)}</span><span class="who"><b>${esc(name)}</b><small>${role}</small></span>
       <span class="chev">${ICON.updown}</span></button>
-    ${repoTag()}
     ${state.meOpen ? `<div class="menu me_menu" role="menu">
       ${me ? `<button class="menu_row" role="menuitem" data-go="#/profile">${ICON.user}<span class="grow">个人资料</span></button>` : ""}
       <button class="menu_row" role="menuitem" data-go="#/settings">${ICON.gear}<span class="grow">设置</span><span class="kbd">⌘,</span></button>
@@ -1551,7 +1550,6 @@ const VIEWS = {
       <div class="section"><h2>设置</h2></div>
       <div class="lrows">${row('data-go="#/settings/models"', ICON.spark, "AI 模型")}${row('data-go="#/settings/study"', ICON.gear, "偏好")}${me?.role === "admin" ? row('data-go="#/admin"', ICON.shield, "管理后台") : ""}</div>
       <div class="lrows" style="margin-top:14px">${row("data-toggle-theme", ICON.moon, "夜读模式", "", '<span class="switch" aria-hidden="true"></span>')}</div>
-      <div class="lrows" style="margin-top:14px"><a class="lrow" href="${GITHUB_URL}" target="_blank" rel="noopener noreferrer">${ICON.github}<span class="lrow_t"><b>GitHub</b></span>${ICON.external}</a></div>
       ${me ? '<button class="btn danger me_out" data-signout>退出 Studia</button>' : ""}`);
   },
 
@@ -3848,7 +3846,6 @@ function showAuth(mode = "login") {
         <button class="btn primary auth_submit">${esc(text.button)}</button>
         ${mode === "login" && session.oauth?.linuxdo ? '<div class="auth_or"><span>或</span></div><a class="btn auth_oauth" href="/auth/linuxdo/start">使用 Linux DO 登录</a>' : ""}
         ${text.switch ? `<p class="auth_note">${text.switch[0]}<button type="button" class="link" data-auth-mode="${text.switch[2]}">${text.switch[1]}</button></p>` : ""}
-        <div class="auth_repo">${repoTag()}</div>
       </form>
     </section>`;
   animateAuthGrid(box);

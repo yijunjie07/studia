@@ -436,6 +436,7 @@ class WebResponsivenessTests(unittest.TestCase):
                 return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
             };
             const el = document.querySelector(sel);
+            for (let n = el; n; n = n.parentElement) n.getAnimations?.().forEach((a) => a.finish());
             const layers = [];
             for (let n = el; n; n = n.parentElement) layers.push(parse(getComputedStyle(n).backgroundColor));
             let bg = [255, 255, 255, 1];
@@ -451,57 +452,47 @@ class WebResponsivenessTests(unittest.TestCase):
         self.page.on("pageerror", lambda err: errors.append(str(err)))
         self.server.release_courses.set()
 
-        # Desktop: quiet tag below the account button in .side_foot without wrapping local subtitle.
+        # Desktop: quiet icon button in .side_top .brand beside search; .side_foot stays single-row.
         self.page.set_viewport_size({"width": 1280, "height": 800})
         self.page.goto(self.base + "#/jobs", wait_until="domcontentloaded")
         self.page.locator(".side_foot .me").wait_for(timeout=3000)
 
-        tag = self.page.locator(f'.side_foot a[href="{repo}"]')
+        self.assertEqual(self.page.locator(f'.side_foot a[href="{repo}"]').count(), 0)
+        tag = self.page.locator(f'.side_top .brand a.icon_btn[href="{repo}"]')
         self.assertEqual(tag.count(), 1)
         self.assertTrue(tag.is_visible())
-        self.assertEqual(tag.text_content().strip(), "GitHub")
+        self.assertEqual(tag.get_attribute("aria-label"), "GitHub")
+        self.assertEqual(tag.get_attribute("title"), "GitHub")
         self.assertEqual(tag.get_attribute("target"), "_blank")
         self.assertTrue({"noopener", "noreferrer"}.issubset(set((tag.get_attribute("rel") or "").split())))
 
-        me_box = self.page.locator(".side_foot .me").bounding_box()
+        find_box = self.page.locator(".side_top .brand [data-find]").bounding_box()
         tag_box = tag.bounding_box()
-        side_box = self.page.locator(".side").bounding_box()
-        sub_box = self.page.locator(".side_foot .me small").bounding_box()
-        self.assertGreaterEqual(tag_box["y"], me_box["y"] + me_box["height"] - 1)
-        self.assertLessEqual(tag_box["x"] + tag_box["width"], side_box["x"] + side_box["width"])
-        self.assertLessEqual(sub_box["height"], 24)
+        self.assertLessEqual(tag_box["x"] + tag_box["width"], find_box["x"])
+        self.assertAlmostEqual(tag_box["y"], find_box["y"], delta=1)
+        self.assertEqual(tag_box["width"], find_box["width"])
+        self.assertEqual(tag_box["height"], find_box["height"])
 
         for theme in ("", "night"):
             self.page.evaluate("(t) => { document.documentElement.dataset.theme = t; }", theme)
-            ratio = self._contrast_ratio(f'.side_foot a[href="{repo}"]')
-            self.assertGreaterEqual(ratio, 4.5, f"sidebar GitHub tag contrast {ratio:.2f} too low in theme={theme!r}")
+            ratio = self._contrast_ratio(f'.side_top .brand a.icon_btn[href="{repo}"]')
+            self.assertGreaterEqual(ratio, 4.5, f"brand GitHub icon contrast {ratio:.2f} too low in theme={theme!r}")
         self.page.evaluate("() => { document.documentElement.dataset.theme = ''; }")
 
         # Account menu still opens cleanly above .me.
+        me_box = self.page.locator(".side_foot .me").bounding_box()
         self.page.locator(".side_foot .me").click()
         menu = self.page.locator(".me_menu")
         menu.wait_for(timeout=1500)
         menu_box = menu.bounding_box()
-        self.assertLessEqual(menu_box["y"] + menu_box["height"], tag_box["y"])
+        self.assertLessEqual(menu_box["y"] + menu_box["height"], me_box["y"] + 4)
 
-        # Mobile: sidebar hidden; GitHub row sits below 夜读模式 on the 我的 page.
+        # Mobile: hidden everywhere (sidebar is hidden and 我的 page adds no GitHub row).
         self.page.set_viewport_size({"width": 390, "height": 844})
         self.page.goto(self.base + "#/me", wait_until="domcontentloaded")
         self.page.locator(".me_card").wait_for(timeout=3000)
-        self.assertFalse(tag.is_visible())
-
-        me_link = self.page.locator(f'.page a.lrow[href="{repo}"]')
-        self.assertEqual(me_link.count(), 1)
-        self.assertTrue(me_link.is_visible())
-        self.assertEqual(me_link.text_content().strip(), "GitHub")
-        self.assertEqual(me_link.get_attribute("target"), "_blank")
-        self.assertTrue({"noopener", "noreferrer"}.issubset(set((me_link.get_attribute("rel") or "").split())))
-        theme_box = self.page.locator(".page [data-toggle-theme]").bounding_box()
-        gh_box = me_link.bounding_box()
-        self.assertGreaterEqual(gh_box["y"], theme_box["y"] + theme_box["height"])
-        self.assertGreaterEqual(gh_box["height"], 44)
-        deco = me_link.evaluate("el => getComputedStyle(el).textDecorationLine")
-        self.assertEqual(deco, "none")
+        self.assertEqual(self.page.locator(f'a[href="{repo}"]:visible').count(), 0)
+        self.assertEqual(self.page.locator(f'.page a[href="{repo}"]').count(), 0)
         self.assertEqual(errors, [])
 
     def test_github_tag_on_hosted_auth_page(self):
@@ -531,17 +522,10 @@ class WebResponsivenessTests(unittest.TestCase):
                 self.assertGreaterEqual(ratio, 4.5, f"{sel} contrast {ratio:.2f} too low in theme={theme!r}")
         self.page.evaluate("() => { document.documentElement.dataset.theme = ''; }")
 
-        # Mobile auth page: .auth_foot hidden, exactly one visible GitHub link under the form.
+        # Mobile auth page: .auth_foot hidden and no GitHub link shown.
         self.page.set_viewport_size({"width": 390, "height": 844})
         self.assertFalse(self.page.locator(".auth_foot").is_visible())
-        mobile_links = self.page.locator(f'a[href="{repo}"]:visible')
-        self.assertEqual(mobile_links.count(), 1)
-        side_link = self.page.locator(f'.auth_side a[href="{repo}"]')
-        self.assertTrue(side_link.is_visible())
-        self.assertEqual(side_link.text_content().strip(), "GitHub")
-        self.assertEqual(side_link.get_attribute("target"), "_blank")
-        self.assertTrue({"noopener", "noreferrer"}.issubset(set((side_link.get_attribute("rel") or "").split())))
-        self.assertIsNone(side_link.evaluate('el => el.closest(\'[aria-hidden="true"]\')'))
+        self.assertEqual(self.page.locator(f'a[href="{repo}"]:visible').count(), 0)
         self.assertEqual(errors, [])
 
 

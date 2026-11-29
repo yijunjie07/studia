@@ -109,7 +109,8 @@ code { font: 12px var(--mono); padding: 1px 5px; border-radius: 3px; background:
 .brand { display: flex; align-items: center; gap: 9px; padding: 0 6px; height: 28px; }
 .mark { display: block; flex: none; width: 22px; height: 22px; }
 .brand b { font: 700 16px/1 var(--sans); letter-spacing: -.01em; }
-.icon_btn { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 6px; color: var(--text-3); transition: background-color .25s var(--ease), color .25s var(--ease); }
+.brand_acts { display: flex; align-items: center; gap: 2px; }
+.icon_btn { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 6px; color: var(--text-3); text-decoration: none; transition: background-color .25s var(--ease), color .25s var(--ease); }
 @media (hover: hover) { .icon_btn:hover { background: var(--hover); color: var(--text); } }
 
 /* Platform switch: the chosen one is inked in. */
@@ -169,12 +170,11 @@ code { font: 12px var(--mono); padding: 1px 5px; border-radius: 3px; background:
 .ring { width: 16px; height: 16px; flex: none; }
 .ring circle + circle { transition: stroke-dasharray .9s var(--ease); }
 
-.side_foot { position: relative; display: flex; flex-direction: column; align-items: stretch; gap: 8px; padding: 10px 12px 12px; border-top: 1px solid var(--line); }
-.side_foot .me { flex: none; width: 100%; height: auto; padding: 6px 8px; gap: 10px; }
+.side_foot { position: relative; display: flex; align-items: center; padding: 10px 12px 14px; border-top: 1px solid var(--line); }
+.side_foot .me { height: auto; padding: 6px 8px; gap: 10px; }
 .repo_tag { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 7px; border-radius: 5px;
             background: var(--card); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-3); font: 500 11.5px/1 var(--sans);
             text-decoration: none; white-space: nowrap; transition: background-color .25s var(--ease), color .25s var(--ease), box-shadow .25s var(--ease); }
-.side_foot .repo_tag { align-self: flex-start; margin-left: 8px; }
 .repo_tag > svg { width: 13px; height: 13px; }
 .repo_ext { display: inline-flex; color: var(--text-4); transition: color .25s var(--ease), transform .25s var(--ease); }
 .repo_ext svg { width: 11px; height: 11px; }
@@ -872,7 +872,6 @@ body.signed-out .app, body.signed-out .player { display: none; }
 .auth_grid .cells { gap: 6px; flex-wrap: nowrap; }
 .auth_grid .cell { width: 26px; height: 15px; }
 .auth_foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 28px 0 0; font: 12px var(--mono); color: var(--text-3); }
-.auth_repo { display: none; }
 
 .auth_side { display: grid; place-items: center; padding: 40px 24px; }
 .auth_card { width: 360px; max-width: 100%; min-width: 0; }
@@ -907,7 +906,6 @@ body.signed-out .app, body.signed-out .player { display: none; }
   .auth_grid .cells { gap: 4px; }
   .auth_grid .cells .cell { width: 14px; height: 9px; }
   .auth_foot { display: none; }
-  .auth_repo { display: flex; justify-content: center; margin-top: 24px; }
   .auth_side { grid-template-columns: minmax(0, 1fr); place-items: start stretch; padding: 26px 20px calc(32px + env(safe-area-inset-bottom)); }
   .auth_card { width: 100%; }
 }
@@ -997,7 +995,7 @@ body.signed-out .app, body.signed-out .player { display: none; }
 .me_card .who :is(b, h1) { font-size: 18px; font-weight: 700; }
 .me_card .who small { font-size: 13px; }
 .lrows { border-radius: 10px; background: var(--card); box-shadow: 0 0 0 1px var(--line); overflow: hidden; }
-.lrow { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; padding: 8px 14px; color: inherit; text-align: left; text-decoration: none; }
+.lrow { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; padding: 8px 14px; text-align: left; }
 .lrow + .lrow { border-top: 1px solid var(--line); }
 .lrow:active { background: var(--press); }
 @media (hover: hover) { .lrow:hover { background: var(--hover); } }
