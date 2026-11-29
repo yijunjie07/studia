@@ -57,8 +57,12 @@ class Fixture(SimpleHTTPRequestHandler):
             self.server.score_requests += 1
             self.server.score_requested.set()
             self.server.release_score.wait(10)
-            self.send_response(503)
-            data = {"error": "成绩暂不可用"}
+            if self.server.score_reply is None:
+                self.send_response(503)
+                data = {"error": "成绩暂不可用"}
+            else:
+                self.send_response(200)
+                data = self.server.score_reply
         else:
             self.send_response(200)
             data = {"/api/mode": {"mode": "hosted" if self.server.admin else "local"},
@@ -67,7 +71,7 @@ class Fixture(SimpleHTTPRequestHandler):
                     "/api/state": {"platforms": PLATFORMS, "jobs": self.server.own_jobs, "history": [],
                                    **({"site_jobs": self.server.site_jobs} if self.server.admin else {})},
                     "/api/platforms/mooc/courses": {"courses": []},
-                    "/api/platforms/zhs/courses": {"courses": [COURSE]},
+                    "/api/platforms/zhs/courses": {"courses": self.server.zhs_courses},
                     "/api/platforms/zhs/qa": {"posts": [], "room": {"ask": 1, "answer": 1, "posted": {}}, "peers": False},
                     "/api/platforms/zhs/units": {"chapters": []}}.get(path, {})
         body = json.dumps(data).encode()
@@ -102,6 +106,8 @@ class WebResponsivenessTests(unittest.TestCase):
         self.server.release_score = threading.Event()
         self.server.release_score.set()
         self.server.score_requests = 0
+        self.server.zhs_courses = [COURSE]
+        self.server.score_reply = None
         self.server.admin = False
         self.server.own_jobs = []
         self.server.site_jobs = 0
@@ -365,6 +371,54 @@ class WebResponsivenessTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+        self.assertEqual(errors, [])
+
+    def test_knowledge_share_course_renders_and_switches_after_score_loads(self):
+        errors = []
+        self.page.on("pageerror", lambda err: errors.append(str(err)))
+        course_a = {"id": "shared-a", "name": "普通共享课", "type": "共享课", "kind": "shared", "progress": 50,
+                    "features": {"qa": False}, "shares": {"progress": 40, "test": 20, "final": 40}}
+        course_b = {"id": "shared-b", "name": "含掌握度共享课", "type": "共享课", "kind": "shared", "progress": 80,
+                    "features": {"qa": True},
+                    "shares": {"progress": 20, "habit": 0, "interactive": 10, "knowledge": 15, "test": 15, "meet": 10, "final": 30}}
+        self.server.zhs_courses = [course_a, course_b]
+        # Exact shape returned by ZHSApi.score_earned(): no `knowledge` key.
+        self.server.score_reply = {
+            "earned": {"progress": 20, "habit": 0, "interactive": 6.5, "test": 12.5, "meet": 0, "final": 0,
+                       "usual": 39, "total": 39, "qa": {"answers": 0, "questions": 0, "received": 0, "qualified": None}}
+        }
+        self.server.release_courses.set()
+
+        # 1. Visit the knowledge-share course; score loads and repaints without throwing or emitting NaN%.
+        self.page.goto(self.base + "#/course/zhs/shared-b", wait_until="domcontentloaded")
+        self.page.get_by_role("heading", name="含掌握度共享课").wait_for(timeout=3000)
+        self.page.locator(".score_note", has_text="当前 39/100 分").wait_for(timeout=3000)
+        shares = self.page.evaluate("""() => [...document.querySelectorAll('.fp .share')].map((el) => ({
+            text: el.textContent.trim(),
+            title: el.getAttribute('title'),
+            fill: el.style.getPropertyValue('--fill'),
+        }))""")
+        by_name = {s["text"]: s for s in shares}
+        self.assertEqual(by_name["掌握度"], {"text": "掌握度", "title": "掌握度 15 分", "fill": "0%"})
+        self.assertEqual(by_name["学习"], {"text": "学习", "title": "学习 20 / 20 分", "fill": "100%"})
+        self.assertEqual(by_name["见面课"], {"text": "见面课", "title": "见面课 未开始 / 10 分", "fill": "0%"})
+
+        # 2. Switch to another course and back after state.earned is cached: main DOM and theme color update cleanly.
+        self.page.evaluate("location.hash = '#/course/zhs/shared-a'")
+        self.page.get_by_role("heading", name="普通共享课").wait_for(timeout=3000)
+        self.page.evaluate("location.hash = '#/course/zhs/shared-b'")
+        self.page.get_by_role("heading", name="含掌握度共享课").wait_for(timeout=3000)
+        accent = self.page.evaluate("() => document.querySelector('.page').style.getPropertyValue('--c')")
+        self.assertTrue(accent.startswith("#"), f"expected course accent color, got {accent!r}")
+
+        # 3. Missing numeric fields (total / interactive) in earned degrade cleanly without throwing.
+        self.server.score_reply = {"earned": {"progress": 10}}
+        self.page.goto("about:blank")
+        self.page.goto(self.base + "#/course/zhs/shared-b/qa", wait_until="domcontentloaded")
+        self.page.get_by_role("heading", name="含掌握度共享课").wait_for(timeout=3000)
+        self.page.wait_for_function("() => document.querySelector('.fp .share')?.getAttribute('title') === '学习 10 / 20 分'", timeout=3000)
+        self.page.locator(".qa_score", has_text="—/10 分").wait_for(timeout=3000)
+        self.assertEqual(self.page.locator(".score_note").text_content().strip(), "")
         self.assertEqual(errors, [])
 
 

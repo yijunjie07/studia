@@ -2621,16 +2621,17 @@ const SHARES = [["progress", "学习", 1], ["habit", "习惯", 1], ["interactive
   ["test", "测试", 1], ["meet", "见面课", 0], ["final", "期末", 1]];
 // Each box is exactly as wide as its share and fills as far as the points earned; a ruler underneath
 // reads the 0–100 scale, with a long tick and its number where one share ends and the next begins.
-const pts = (n) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+const finiteNum = (n) => typeof n === "number" && Number.isFinite(n);
+const pts = (n) => (!finiteNum(n) ? "—" : Number.isInteger(n) ? String(n) : n.toFixed(1));
 function fingerprint(shares, earned) {
   const parts = shares ? SHARES.filter(([k]) => shares[k] > 0) : [];
   if (!parts.length) return "";
   let at = 0;
   const edges = [0], boxes = parts.map(([k, word, auto]) => {
-    const got = earned?.[k], none = earned && !got && (k === "final" || k === "meet");
-    const fill = earned && !none ? Math.min(100, (got / shares[k]) * 100) : 0;
+    const got = earned?.[k], hasGot = finiteNum(got), none = hasGot && !got && (k === "final" || k === "meet");
+    const fill = hasGot && !none ? Math.max(0, Math.min(100, (got / shares[k]) * 100)) : 0;
     edges.push((at += shares[k]));
-    return `<span class="share ${auto ? "auto" : ""}" style="--fill:${fill}%" title="${word} ${earned ? `${none ? "未开始" : pts(got)} / ` : ""}${shares[k]} 分">${word}</span>`;
+    return `<span class="share ${auto ? "auto" : ""}" style="--fill:${fill}%" title="${word} ${hasGot ? `${none ? "未开始" : pts(got)} / ` : ""}${shares[k]} 分">${word}</span>`;
   });
   const ticks = [...new Set([...edges, ...Array.from({ length: Math.floor(at / 5) + 1 }, (_, i) => i * 5)])].sort((a, b) => a - b);
   const ruler = ticks.map((v) => `<i class="${edges.includes(v) ? "edge" : v % 10 ? "" : "ten"}" style="left:${(v / at) * 100}%">${edges.includes(v) ? `<span>${v}</span>` : ""}</i>`).join("");
@@ -2640,7 +2641,7 @@ function fingerprint(shares, earned) {
 // Under the progress digits: the course's current score where the platform gives one.
 function scoreNote(c, papers, earned) {
   const full = (n) => `<span class="of">/${n}</span>`;
-  if (earned) return `当前 <b>${pts(earned.total)}</b>${full(Object.values(c.shares || {}).reduce((a, b) => a + b, 0) || 100)} 分`;
+  if (earned && finiteNum(earned.total)) return `当前 <b>${pts(earned.total)}</b>${full(Object.values(c.shares || {}).reduce((a, b) => a + b, 0) || 100)} 分`;
   const scores = c.kind === "ai" ? (papers || []).map((x) => Number(x.score)).filter((n) => Number.isFinite(n) && n > 0) : [];
   return scores.length ? `作业均分 <b>${(scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(1)}</b>${full(100)}` : "";
 }
