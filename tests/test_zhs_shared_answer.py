@@ -807,5 +807,225 @@ class UnavailableCapabilityTest(unittest.TestCase):
         self.assertEqual(availability.label, "暂不支持")
 
 
+class SharedObservabilityTest(unittest.TestCase):
+    def test_shared_full_prescan_collects_multiple_distinct_failure_types_before_ai(self):
+        import json
+        client = FakeSharedClient([
+            shared_question("e1"),
+            {
+                "id": 102,
+                "eid": "e2-secret-eid-value-1234",
+                "name": "<p>听力题材料</p>",
+                "questionType": {"id": 10, "name": "听力题"},
+                "listenData": {"url": "https://example.test/a.mp3?token=tok123"},
+                "questionOptions": [],
+            },
+            {
+                "id": 103,
+                "eid": "e3-secret-eid-value-5678",
+                "name": "<p>简答题材料</p>",
+                "questionType": {"id": 4, "name": "问答题"},
+                "questionOptions": [],
+            },
+        ])
+        ai = FakeAI(["B"])
+        result = runner(client, ai).run_paper(COURSE, exam_item(), 2)
+        self.assertEqual(ai.asked, [])
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["failure_class"], "adaptation")
+        findings = result.get("findings") or []
+        self.assertEqual(len(findings), 2)
+        self.assertEqual([f["reason_key"] for f in findings], ["qtype:10", "qtype:4"])
+        for finding in findings:
+            ev = finding.get("evidence") or {}
+            self.assertEqual(ev.get("stage"), "parse_question")
+            self.assertIsInstance(ev.get("snapshot"), dict)
+            self.assertTrue(ev["snapshot"])
+        dumped = json.dumps(findings, ensure_ascii=False)
+        self.assertNotIn("e2-secret-eid-value-1234", dumped)
+        self.assertNotIn("e3-secret-eid-value-5678", dumped)
+        self.assertNotIn("tok123", dumped)
+        self.assertNotIn("shared_save_answer", client.names())
+        self.assertNotIn("shared_submit_exam", client.names())
+
+    def test_shared_prescan_collapses_duplicate_reason_keys_and_caps_at_five(self):
+        # Q2 and Q4 share qtype:10 -> collapsed into 1 finding listing "第 2、4 题"
+        client = FakeSharedClient([
+            shared_question("e1"),
+            {"id": 102, "eid": "e2", "name": "听力1", "questionType": {"id": 10, "name": "听力题"}, "questionOptions": []},
+            shared_question("e3"),
+            {"id": 104, "eid": "e4", "name": "听力2", "questionType": {"id": 10, "name": "听力题"}, "questionOptions": []},
+        ])
+        ai = FakeAI(["B", "B"])
+        result = runner(client, ai).run_paper(COURSE, exam_item(), 2)
+        self.assertEqual(ai.asked, [])
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["failure_class"], "adaptation")
+        findings = result.get("findings") or []
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["reason_key"], "qtype:10")
+        self.assertIn("第 2、4 题", findings[0]["detail"])
+
+        # 7 distinct unsupported types -> capped at 5 findings
+        many_bad = [
+            {"id": 200 + i, "eid": "ex-%d" % i, "name": "题%d" % i,
+             "questionType": {"id": qt, "name": "未知%d" % qt}, "questionOptions": []}
+            for i, qt in enumerate((10, 4, 5, 6, 7, 8, 11), 1)
+        ]
+        capped_client = FakeSharedClient(many_bad)
+        capped_ai = FakeAI([])
+        capped_res = runner(capped_client, capped_ai).run_paper(COURSE, exam_item(), 2)
+        self.assertEqual(capped_ai.asked, [])
+        self.assertEqual(capped_res["failure_class"], "adaptation")
+        self.assertEqual(len(capped_res["findings"]), 5)
+        self.assertEqual(
+            [f["reason_key"] for f in capped_res["findings"]],
+            ["qtype:10", "qtype:4", "qtype:5", "qtype:6", "qtype:7"],
+        )
+
+    def test_shared_prescan_preserves_redo_suffix_with_findings(self):
+        client = FakeSharedClient([
+            shared_question("e1"),
+            {"id": 102, "eid": "e2", "name": "听力1", "questionType": {"id": 10, "name": "听力题"}, "questionOptions": []},
+        ])
+        client.homework_rows = [{"id": 100, "examId": 200, "examName": "第一次作业",
+                                 "state": 4, "score": 12, "totalScore": 20,
+                                 "backNum": 2, "isMarking": 1, "courseId": 3}]
+        ai = FakeAI(["B"])
+        result = runner(client, ai).run_paper(COURSE, homework_item(), 1)
+        self.assertEqual(ai.asked, [])
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["failure_class"], "adaptation")
+        self.assertEqual(len(result["findings"]), 1)
+        self.assertIn("已消耗一次重做机会", result["message"])
+
+    def test_failure_classification_transient_protocol_risk_eligibility_and_adaptation(self):
+        # PlatformUnavailable during shared_do_exam -> error + transient
+        client = FakeSharedClient([shared_question("e1")])
+        client.shared_do_exam = lambda *a: (_ for _ in ()).throw(PlatformUnavailable("503"))
+        res = runner(client, FakeAI(["B"])).run_paper(COURSE, exam_item(), 2)
+        self.assertEqual(res["status"], "error")
+        self.assertEqual(res["failure_class"], "transient")
+
+        # PlatformUnavailable during shared_submit_exam -> submission_unknown + transient
+        client = FakeSharedClient([shared_question("e1")])
+        client.shared_submit_exam = lambda *a: (_ for _ in ()).throw(PlatformUnavailable("timeout"))
+        res = runner(client, FakeAI(["B"])).run_paper(COURSE, exam_item(), 2)
+        self.assertEqual(res["status"], "submission_unknown")
+        self.assertEqual(res["failure_class"], "transient")
+
+        # ZHSApiError("statu", ...) during shared_submit_exam -> submission_unknown + protocol
+        client = FakeSharedClient([shared_question("e1")])
+        client.shared_submit_exam = lambda *a: (_ for _ in ()).throw(ZHSApiError("statu", "交卷校验失败"))
+        res = runner(client, FakeAI(["B"])).run_paper(COURSE, exam_item(), 2)
+        self.assertEqual(res["status"], "submission_unknown")
+        self.assertEqual(res["failure_class"], "protocol")
+
+        # DO_EXAM_REFUSED mapping
+        for code, expected_class in (("3", "risk"), ("4", "eligibility"), ("7", "eligibility"),
+                                     ("5", "protocol"), ("8", "protocol")):
+            with self.subTest(refuse=code):
+                client = FakeSharedClient([shared_question("e1")])
+                client.refuse = code
+                res = runner(client, FakeAI(["B"])).run_paper(COURSE, exam_item(), 2)
+                self.assertEqual(res["status"], "error")
+                self.assertEqual(res["failure_class"], expected_class)
+
+        # _unavailable mapping on homework
+        hw_cases = [
+            ({"state": 4, "score": 20, "totalScore": 20}, "eligibility"),  # 已满分
+            ({"state": 4, "score": 10, "totalScore": 20, "backNum": 1, "isMarking": 1}, "eligibility"),  # 无重做次数
+            ({"state": 9}, "adaptation"),  # 状态未知
+        ]
+        for extra_row, expected_class in hw_cases:
+            with self.subTest(hw=extra_row):
+                client = FakeSharedClient([shared_question("e1")])
+                client.homework_rows = [dict(client.homework_rows[0], **extra_row)]
+                res = runner(client, FakeAI(["B"])).run_paper(COURSE, homework_item(), 1)
+                self.assertEqual(res["status"], "error")
+                self.assertEqual(res["failure_class"], expected_class)
+
+        # _unavailable mapping on exam
+        exam_cases = [
+            ({"state": 4}, 1, "eligibility"),  # 已提交
+            ({"state": 2, "studentStartTime": "s", "faStudentExamRemainCount": 0}, 1, "eligibility"),  # 无剩余次数
+            ({}, 3, "eligibility"),  # 禁止考试
+            ({}, 2, "risk"),         # 需要验证
+            ({}, 0, "adaptation"),   # 状态未知
+        ]
+        for extra_row, lock_val, expected_class in exam_cases:
+            with self.subTest(exam=extra_row, lock=lock_val):
+                client = FakeSharedClient([shared_question("e1")], lock=lock_val)
+                client.exam_rows = [dict(client.exam_rows[0], **extra_row)]
+                res = runner(client, FakeAI(["B"])).run_paper(COURSE, exam_item(), 2)
+                self.assertEqual(res["status"], "error")
+                self.assertEqual(res["failure_class"], expected_class)
+
+    def test_shared_exam_emits_paper_summary_log(self):
+        import tempfile
+        from pathlib import Path
+        from zhs.memory import AnswerMemory, Scoped
+
+        with tempfile.TemporaryDirectory() as directory:
+            memory = AnswerMemory(Path(directory) / "m.json")
+            q1 = shared_question("e1", name="记忆题")
+            q2 = shared_question("e2", name="重试题")
+            q3 = shared_question("e3", name="兜底题")
+            Scoped(memory, "shared/3").remember_correct(prepare_shared(q1), ["2"])
+
+            client = FakeSharedClient([q1, q2, q3])
+            # q1 reused from memory; q2 retries once ("Z" -> "B"); q3 guesses after 3 "Z"s
+            ai = FakeAI(["Z", "B", "Z", "Z", "Z"])
+            run_inst = ZHSAnswerRunner(
+                client, ai, auto_submit=True, memory=memory,
+                sleep=lambda _: None, rng=FixedRng(), max_workers=1,
+            )
+            with self.assertLogs("zhs.answer", "INFO") as captured:
+                res = run_inst.run_paper(COURSE, exam_item(), 2)
+            self.assertEqual(res["status"], "submitted")
+            lines = [line for line in captured.output if "汇总：" in line]
+            self.assertEqual(len(lines), 1)
+            summary = lines[0]
+            self.assertIn("智慧树", summary)
+            self.assertIn("课程「共享课」", summary)
+            self.assertIn("期末考试", summary)
+            self.assertIn("汇总：submitted", summary)
+            self.assertIn("共 3 题（记忆复用 1 / AI 1 / 重试 3 / 兜底 1）", summary)
+            self.assertIn("耗时 ", summary)
+
+    def test_shared_prescan_child_type_and_media_reason_keys_and_save_failures(self):
+        import json
+        client = FakeSharedClient([
+            dict(shared_question("e1", name="附件题"), questionDatas=[{"url": "https://example.test/a.pdf"}]),
+            shared_cloze_question("p1", children=[
+                {"eid": "c1", "name": "简答子题", "questionType": {"id": 4, "name": "问答题"}, "questionOptions": []},
+            ]),
+        ])
+        ai = FakeAI([])
+        result = runner(client, ai).run_paper(COURSE, exam_item(), 2)
+        self.assertEqual(ai.asked, [])
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["failure_class"], "adaptation")
+        findings = result["findings"]
+        self.assertEqual([f["reason_key"] for f in findings], ["media", "qtype:9.child:4"])
+        self.assertEqual(findings[1]["evidence"]["question_no"], "2.1")
+        self.assertEqual(findings[1]["evidence"]["type_id"], 4)
+
+        # Save-time PlatformUnavailable -> transient; ZHSApiError -> protocol without eid leak
+        c_net = FakeSharedClient([shared_question("secret-eid-save-1")])
+        c_net.shared_save_answer = lambda *a, **kw: (_ for _ in ()).throw(PlatformUnavailable("503"))
+        r_net = runner(c_net, FakeAI(["B"])).run_paper(COURSE, exam_item(), 2)
+        self.assertEqual(r_net["status"], "error")
+        self.assertEqual(r_net["failure_class"], "transient")
+
+        c_api = FakeSharedClient([shared_question("secret-eid-save-2")])
+        c_api.shared_save_answer = lambda *a, **kw: (_ for _ in ()).throw(ZHSApiError("-1", "保存拒绝"))
+        r_api = runner(c_api, FakeAI(["B"])).run_paper(COURSE, exam_item(), 2)
+        self.assertEqual(r_api["status"], "error")
+        self.assertEqual(r_api["failure_class"], "protocol")
+        self.assertEqual(r_api["findings"][0]["reason_key"], "save_rejected")
+        self.assertNotIn("secret-eid-save-2", json.dumps(r_api, ensure_ascii=False))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,9 @@ from ai.client import GUESS_RULE, AIError, AITransientServiceError
 from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.concurrency import INTERACTIVE_WORKERS
 from core.log import Logger, summarize_fields
+from core.observability.events import record_paper_summary
+from core.observability.findings import make_finding
+from core.observability.redact import snapshot
 from core.reporting import Reporter, child_thread_name
 from core.task_capabilities import task_availability
 from core.task_metrics import nonnegative_number
@@ -384,6 +387,111 @@ class _Skipped(Exception):
 
 class _FetchFailed(Exception):
     """Reading one of the paper's questions failed; the message names which."""
+    def __init__(self, message, *, failure_class="adaptation", findings=None):
+        self.failure_class = failure_class
+        self.findings = findings
+        super().__init__(message)
+
+
+MAX_SHARED_SCAN_FINDINGS = 5
+
+_DO_EXAM_REFUSED_CLASS = {
+    "3": "risk",
+    "4": "eligibility",
+    "5": "protocol",
+    "7": "eligibility",
+    "8": "protocol",
+}
+
+_UNAVAILABLE_FAILURE_CLASS = {
+    "已满分": "eligibility",
+    "无重做次数": "eligibility",
+    "已提交": "eligibility",
+    "无剩余次数": "eligibility",
+    "禁止考试": "eligibility",
+    "未开始": "eligibility",
+    "已截止": "eligibility",
+    "需要验证": "risk",
+    "状态未知": "adaptation",
+    "时间未知": "adaptation",
+    "暂不支持": "adaptation",
+}
+
+
+def _extract_question_type(raw):
+    if not isinstance(raw, dict):
+        return None, ""
+    qt = raw.get("questionType")
+    if isinstance(qt, dict):
+        tid = qt.get("id")
+        tname = qt.get("name")
+    else:
+        tid = qt
+        tname = raw.get("questionTypeName") or raw.get("typeName")
+    if tid not in (None, "") and not isinstance(tid, bool):
+        try:
+            tid = int(tid)
+        except (TypeError, ValueError):
+            tid = str(tid).strip() or None
+    else:
+        tid = None
+    return tid, str(tname or "").strip()
+
+
+def _question_evidence(stage, raw, *, question_no="", extra=None):
+    evidence = {"stage": stage}
+    if question_no not in (None, ""):
+        evidence["question_no"] = str(question_no)
+    if isinstance(raw, dict):
+        tid, tname = _extract_question_type(raw)
+        if tid not in (None, ""):
+            evidence["type_id"] = tid
+        if tname:
+            evidence["type_name"] = tname
+        raw_stem = raw.get("name") if raw.get("name") not in (None, "") else raw.get("content")
+        if raw_stem not in (None, ""):
+            title = " ".join(clean_html_text(str(raw_stem)).split())
+            if title:
+                evidence["title"] = title[:80]
+    if raw is not None:
+        evidence["snapshot"] = snapshot(raw)
+    if isinstance(extra, dict):
+        for key, value in extra.items():
+            if value not in (None, ""):
+                evidence[key] = value
+    return evidence
+
+
+def _reason_key_for_parse_error(raw, exc):
+    if isinstance(exc, _ChildParseError):
+        target_raw, inner = exc.child_raw, exc.exc
+        child_prefix = True
+    else:
+        target_raw, inner = raw, exc
+        child_prefix = False
+    msg = str(inner)
+    tid, _ = _extract_question_type(target_raw)
+    if "暂不支持题型" in msg:
+        suffix = msg.split("暂不支持题型", 1)[1].strip()
+        key_id = tid if tid not in (None, "") else (suffix if suffix and suffix != "None" else "unknown")
+        return ("qtype:9.child:%s" if child_prefix else "qtype:%s") % key_id
+    if "附件" in msg or "音视频" in msg or "图片" in msg:
+        return "media"
+    if "复合题缺少子题" in msg:
+        return "qtype:9.empty_children"
+    if "缺少平台 ID" in msg:
+        return "missing_eid"
+    if "题干为空" in msg:
+        return "empty_stem"
+    if "选项不足" in msg:
+        return "bad_options"
+    if "选项缺少平台 ID" in msg:
+        return "missing_option_id"
+    if "数据格式异常" in msg:
+        return "bad_shape"
+    if child_prefix:
+        return "qtype:9.child:%s" % (tid if tid not in (None, "") else type(inner).__name__)
+    return "qtype:%s" % tid if tid not in (None, "") else type(inner).__name__
 
 
 # 快速节奏：拿题、保存之间的停顿缩到四分之一（0.1–0.5 秒）。更快，也更可能触发滑块验证。
@@ -401,6 +509,10 @@ class ZHSAnswerRunner:
         self.all_memory = memory
         self.memory = memory
         self.reused = 0
+        self.ai_ok = 0
+        self.ai_retries = 0
+        self.guessed = 0
+        self._stats_lock = threading.Lock()
         self.reporter = Reporter(on_progress)
         self.sleep = sleep
         self.rng = rng or random.Random()
@@ -425,6 +537,10 @@ class ZHSAnswerRunner:
         self._course_name = course.get("courseName") or ""
         name = item.get("name") or "未命名试卷"
         kind = z.get("kind")
+        self.reused = 0
+        self.ai_ok = 0
+        self.ai_retries = 0
+        self.guessed = 0
         # Answers are shared between the papers of one course, never across courses.
         self.memory = None if self.all_memory is None else Scoped(
             self.all_memory, "%s/%s" % (cz.get("kind"), cz.get("courseId") or cz.get("secret")))
@@ -436,14 +552,18 @@ class ZHSAnswerRunner:
             if kind in ("shared_homework", "shared_exam"):
                 return self._shared(course, item, z, name, kind == "shared_exam")
         except KeyError as exc:
-            return self._result(name, "error", "试卷缺少必要字段：%s" % exc)
+            return self._result(name, "error", "试卷缺少必要字段：%s" % exc, failure_class="protocol")
         except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt):
             raise
+        except (PlatformUnavailable, requests.RequestException) as exc:
+            return self._result(name, "error", "打开试卷失败：%s" % exc, failure_class="transient")
+        except ZHSApiError as exc:
+            return self._result(name, "error", "打开试卷失败：%s" % exc, failure_class="protocol")
         except Exception as exc:
             # Opening the paper or reading its sheet failed: nothing was saved, so
             # this paper fails alone and the queue can continue.
             return self._result(name, "error", "打开试卷失败：%s" % exc)
-        return self._result(name, "error", "不支持的智慧树试卷类型")
+        return self._result(name, "error", "不支持的智慧树试卷类型", failure_class="adaptation")
 
     def _homework(self, z, cz, name):
         course_id = z.get("courseId", cz.get("courseId"))
@@ -486,7 +606,7 @@ class ZHSAnswerRunner:
         # submission, so image questions are attempted here and learned for next time.
         return self._run(name, test_id, paper_id, sheet, fill_sep=FILL_HOMEWORK,
                          save_one=save_one, submit=submit, after_submit=after_submit,
-                         allow_images=True)
+                         allow_images=True, paper_kind="作业")
 
     def _exam(self, z, cz, name):
         course_id = z.get("courseId", cz.get("courseId"))
@@ -552,7 +672,7 @@ class ZHSAnswerRunner:
 
         return self._run(name, test_id, paper_id, sheet, fill_sep=FILL_EXAM,
                          save_one=None, item_of=item_of, flush=flush,
-                         submit=submit, after_submit=after_submit)
+                         submit=submit, after_submit=after_submit, paper_kind="考试")
 
     # ------------------------------------------------------------ 共享课试卷
 
@@ -567,8 +687,13 @@ class ZHSAnswerRunner:
         current = next((entry for _, entry, _ in entries if entry.get("id") == item.get("id")), None)
         if current is None:
             return self._result(name, "error", "试卷已不在列表中，请刷新后重试")
+        paper_kind = "考试" if is_exam else "作业"
         if current.get("_unavailable"):
-            return self._result(name, "error", current["_unavailable"][1])
+            label, reason = current["_unavailable"][0], current["_unavailable"][1]
+            return self._result(
+                name, "error", reason,
+                failure_class=_UNAVAILABLE_FAILURE_CLASS.get(label, "adaptation"),
+            )
 
         self.client.shared_exam_sso()
         school = self.client.shared_school_id()
@@ -578,27 +703,45 @@ class ZHSAnswerRunner:
                 self.client.shared_redo_homework(recruit_id, exam_id, course_id)
             except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt):
                 raise
+            except (PlatformUnavailable, requests.RequestException) as exc:
+                return self._result(name, "error", "申请重做失败：%s" % exc, failure_class="transient")
             except Exception as exc:
-                return self._result(name, "error", "申请重做失败：%s" % exc)
+                return self._result(name, "error", "申请重做失败：%s" % exc, failure_class="protocol")
             logger.info("%s：已申请重做（剩余 %s 次）", name, current.get("answerCount"))
         opener = self.client.shared_do_exam if is_exam else self.client.shared_do_homework
         try:
             rt = opener(recruit_id, exam_id, stu_exam_id, school, course_id)
         except ZHSApiError as exc:
-            if not is_exam or str(exc.message) not in DO_EXAM_REFUSED:
+            code = str(exc.message)
+            if not is_exam or code not in DO_EXAM_REFUSED:
                 raise
-            return self._result(name, "error", DO_EXAM_REFUSED[str(exc.message)])
+            return self._result(
+                name, "error", DO_EXAM_REFUSED[code],
+                failure_class=_DO_EXAM_REFUSED_CLASS.get(code, "protocol"),
+            )
         try:
             parts = rt["examBase"]["workExamParts"]
         except (KeyError, TypeError):
-            return self._result(name, "error", "试卷题目格式异常")
+            ev = {"stage": "open", "snapshot": snapshot(rt)} if isinstance(rt, dict) else {"stage": "open"}
+            return self._result(
+                name, "error", "试卷题目格式异常",
+                failure_class="protocol",
+                findings=[make_finding(
+                    "paper_error",
+                    name=name,
+                    kind=paper_kind,
+                    detail="试卷题目格式异常",
+                    reason_key="paper_shape",
+                    evidence=ev,
+                )],
+            )
         raw_sheet = []
         for part in parts or []:
             if isinstance(part, dict):
                 raw_sheet.extend(q for q in (part.get("questionDtos") or []) if isinstance(q, dict))
         top_total = len(raw_sheet)
         if top_total == 0:
-            return self._result(name, "error", "试卷题目为空")
+            return self._result(name, "error", "试卷题目为空", failure_class="adaptation")
 
         def save_one(entry, prepared, encoded):
             answer = (encoded[0] if prepared["kind"] == 3
@@ -638,13 +781,13 @@ class ZHSAnswerRunner:
                                       questions, answers, name)
             return outcome
 
-        prepared_sheet, parse_error = self._prepare_shared_sheet(name, raw_sheet)
+        prepared_sheet, parse_error = self._prepare_shared_sheet(name, raw_sheet, paper_kind=paper_kind)
         if parse_error is not None:
             result = parse_error
         else:
             result = self._run(name, exam_id, stu_exam_id, prepared_sheet, fill_sep="/",
                                save_one=save_one, submit=submit, heartbeat=False,
-                               preprepared=True, after_submit=after_submit)
+                               preprepared=True, after_submit=after_submit, paper_kind=paper_kind)
         if redo and result.get("status") in ("error", "ai_error"):
             result["message"] = "%s（已消耗一次重做机会，未交卷；该作业已重置，再次选择它作答不会再消耗重做次数）" % result.get("message", "")
         return result
@@ -668,37 +811,104 @@ class ZHSAnswerRunner:
             raw, keys=("id", "eid", "questionType", "questionTypeName", "typeName")))
         return " · " + " · ".join(parts)
 
-    def _prepare_shared_sheet(self, name, raw_sheet):
+    def _prepare_shared_sheet(self, name, raw_sheet, *, paper_kind=""):
         items = []
+        groups = {}
         for index, raw in enumerate(raw_sheet, 1):
             try:
                 items.extend(prepare_shared_items(raw))
+                continue
             except _ChildParseError as exc:
                 extra = self._parse_failure_extra(exc.child_raw)
                 logger.warning("%s · 第 %d 题第 %d 小题解析失败：%s%s",
                                self._label(name), index, exc.child_index, exc.exc, extra)
-                return None, self._result(
-                    name, "error", "第 %d 题第 %d 小题：%s" % (index, exc.child_index, exc.exc))
+                reason_key = _reason_key_for_parse_error(raw, exc)
+                qno = "%d.%d" % (index, exc.child_index)
+                qlabel = "第 %d 题第 %d 小题" % (index, exc.child_index)
+                target_raw = exc.child_raw if isinstance(exc.child_raw, dict) else raw
+                err_text = str(exc.exc)
             except Exception as exc:
                 extra = self._parse_failure_extra(raw)
                 logger.warning("%s · 第 %d 题解析失败：%s%s", self._label(name), index, exc, extra)
-                return None, self._result(name, "error", "第 %d 题：%s" % (index, exc))
-        return items, None
+                reason_key = _reason_key_for_parse_error(raw, exc)
+                qno = "%d" % index
+                qlabel = "第 %d 题" % index
+                target_raw = raw
+                err_text = str(exc)
+
+            group = groups.get(reason_key)
+            if group is None:
+                if len(groups) >= MAX_SHARED_SCAN_FINDINGS:
+                    continue
+                groups[reason_key] = {
+                    "reason_key": reason_key,
+                    "qnos": [qno],
+                    "qlabels": [qlabel],
+                    "first_raw": target_raw,
+                    "first_msg": err_text,
+                }
+            elif qno not in group["qnos"]:
+                group["qnos"].append(qno)
+                group["qlabels"].append(qlabel)
+
+        if not groups:
+            return items, None
+
+        findings = []
+        details = []
+        for group in groups.values():
+            qnos = group["qnos"]
+            prefix = group["qlabels"][0] if len(qnos) == 1 else "第 %s 题" % "、".join(qnos)
+            detail = "%s：%s" % (prefix, group["first_msg"])
+            details.append(detail)
+            findings.append(make_finding(
+                "paper_error",
+                name=name,
+                kind=paper_kind,
+                detail=detail,
+                reason_key=group["reason_key"],
+                evidence=_question_evidence(
+                    "parse_question",
+                    group["first_raw"],
+                    question_no="、".join(qnos),
+                ),
+            ))
+        return None, self._result(
+            name,
+            "error",
+            "；".join(details),
+            failure_class="adaptation",
+            findings=findings,
+        )
 
     # ------------------------------------------------------------------ 流程
 
     def _run(self, name, test_id, paper_id, sheet, *, fill_sep, save_one=None,
              item_of=None, flush=None, submit=None, after_submit=None,
-             heartbeat=True, preprepared=False, allow_images=False):
+             heartbeat=True, preprepared=False, allow_images=False, paper_kind=""):
         if not isinstance(sheet, list):
-            return self._result(name, "error", "答题卡格式异常")
+            return self._result(name, "error", "答题卡格式异常", failure_class="protocol")
         total = len(sheet)
         if total == 0:
-            return self._result(name, "error", "答题卡为空")
+            return self._result(name, "error", "答题卡为空", failure_class="adaptation")
+        self.reused = 0
+        self.ai_ok = 0
+        self.ai_retries = 0
+        self.guessed = 0
         self.reporter.questions(name, 0, total)
         logger.info("开始：%s（%d 题）", self._label(name), total)
         if heartbeat:
             self._start_heartbeat(test_id, paper_id)
+        started_at = time.monotonic()
+        summary_status = "error"
+        summary_message = ""
+
+        def finish(result):
+            nonlocal summary_status, summary_message
+            summary_status = result.get("status", "error")
+            summary_message = result.get("message", "")
+            return result
+
         try:
             # 1. 拿题：顺序请求平台，节奏不变。2. AI 作答：不碰平台，可并发，每拿到一题就开始答，
             # 不等整张卷读完。任何一题失败都不保存、不提交。
@@ -731,16 +941,35 @@ class ZHSAnswerRunner:
                     except Exception as exc:
                         extra = self._parse_failure_extra(raw)
                         logger.warning("%s · 第 %d 题解析失败：%s%s", self._label(name), index, exc, extra)
-                        raise _FetchFailed("第 %d 题：%s" % (index, exc)) from exc
+                        msg = "第 %d 题：%s" % (index, exc)
+                        if isinstance(exc, (PlatformUnavailable, requests.RequestException)):
+                            raise _FetchFailed(msg, failure_class="transient") from exc
+                        if isinstance(exc, ZHSApiError):
+                            finding = make_finding(
+                                "paper_error", name=name, kind=paper_kind, detail=msg,
+                                reason_key="http_shape",
+                                evidence=_question_evidence("parse_question", raw, question_no=str(index)),
+                            )
+                            raise _FetchFailed(msg, failure_class="protocol", findings=[finding]) from exc
+                        finding = make_finding(
+                            "paper_error", name=name, kind=paper_kind, detail=msg,
+                            reason_key=_reason_key_for_parse_error(raw, exc),
+                            evidence=_question_evidence("parse_question", raw, question_no=str(index)),
+                        )
+                        raise _FetchFailed(msg, failure_class="adaptation", findings=[finding]) from exc
                     questions.append((entry, prepared))
                     yield entry, prepared
 
             try:
                 answers, failure = self._ask_all(name, fetch_all(), fill_sep, total)
             except _FetchFailed as exc:
-                return self._result(name, "error", str(exc))
+                return finish(self._result(
+                    name, "error", str(exc),
+                    failure_class=exc.failure_class,
+                    findings=exc.findings,
+                ))
             if failure is not None:
-                return failure
+                return finish(failure)
 
             # 3. 保存：顺序执行平台请求。
             batch = []
@@ -767,7 +996,10 @@ class ZHSAnswerRunner:
                 except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt):
                     raise
                 except Exception as exc:
-                    return self._result(name, "error", "第 %d 题保存失败：%s" % (index, exc))
+                    return finish(self._save_failure_result(
+                        name, paper_kind, "第 %d 题保存失败：%s" % (index, exc), exc,
+                        question_no=str(index), prepared=prepared,
+                    ))
             if batch:
                 try:
                     if saved_any:
@@ -776,7 +1008,9 @@ class ZHSAnswerRunner:
                 except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt):
                     raise
                 except Exception as exc:
-                    return self._result(name, "error", "保存答案失败：%s" % exc)
+                    return finish(self._save_failure_result(
+                        name, paper_kind, "保存答案失败：%s" % exc, exc,
+                    ))
             logger.info("%s：已保存 %d 题答案", name, total)
 
             if not self.auto_submit:
@@ -786,11 +1020,29 @@ class ZHSAnswerRunner:
                     outcome = submit()
                 except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt):
                     raise
-                except Exception:
+                except (PlatformUnavailable, requests.RequestException):
                     # Never resubmit: a duplicate attempt is worse than an unknown result.
                     self.reporter.detail("%s · 提交请求失败" % name)
-                    return self._result(name, "submission_unknown",
-                                        "提交结果未知，请到平台核对；未重试")
+                    return finish(self._result(
+                        name, "submission_unknown",
+                        "提交结果未知，请到平台核对；未重试",
+                        failure_class="transient",
+                    ))
+                except Exception:
+                    self.reporter.detail("%s · 提交请求失败" % name)
+                    return finish(self._result(
+                        name, "submission_unknown",
+                        "提交结果未知，请到平台核对；未重试",
+                        failure_class="protocol",
+                        findings=[make_finding(
+                            "paper_unknown",
+                            name=name,
+                            kind=paper_kind,
+                            detail="提交结果未知，请到平台核对；未重试",
+                            reason_key="submit_rejected",
+                            evidence={"stage": "submit"},
+                        )],
+                    ))
                 if after_submit is not None:
                     result = after_submit(questions, answers, outcome)
                 else:
@@ -799,9 +1051,35 @@ class ZHSAnswerRunner:
                 result["message"] = "%s（复用已确认答案 %d 题）" % (
                     result.get("message", ""), self.reused)
             logger.info("%s：%s", name, result.get("message", ""))
-            return result
+            return finish(result)
+        except (CaptchaRequired, StudyTimeLimit) as exc:
+            summary_status = "waiting"
+            summary_message = str(exc)
+            raise
+        except AuthenticationExpired as exc:
+            summary_status = "error"
+            summary_message = str(exc)
+            raise
+        except KeyboardInterrupt:
+            summary_status = "cancelled"
+            summary_message = "任务已取消"
+            raise
         finally:
             self._stop_heartbeat()
+            record_paper_summary(
+                logger,
+                platform="智慧树",
+                course=self._course_name or "未知课程",
+                paper=name,
+                status=summary_status,
+                total=total,
+                reused=self.reused,
+                ai_ok=self.ai_ok,
+                ai_retries=self.ai_retries,
+                guessed=self.guessed,
+                elapsed_s=time.monotonic() - started_at,
+                message=summary_message,
+            )
 
     def _ask_all(self, name, questions, fill_sep, total=None):
         """Answer questions concurrently, each as soon as it arrives; keep results in question order.
@@ -812,6 +1090,8 @@ class ZHSAnswerRunner:
         titles = {}
         failures = {}
         reused = 0
+        ai_ok = 0
+        guessed = 0
 
         def solve(index, prepared, stop):
             if self.cancel_event.is_set():
@@ -821,8 +1101,9 @@ class ZHSAnswerRunner:
             encoded, from_memory = self._recall(prepared, fill_sep)
             if encoded is not None:
                 logger.info("%s · 复用已确认答案 %d/%d", name, index + 1, total)
-                return encoded, from_memory
-            return self._solve(prepared, fill_sep, stop), False
+                return encoded, from_memory, False
+            encoded, is_guessed = self._solve(prepared, fill_sep, stop)
+            return encoded, False, is_guessed
 
         # Queued work is skipped through this flag rather than Future.cancel():
         # as_completed never wakes for futures cancelled by executor.shutdown.
@@ -832,10 +1113,10 @@ class ZHSAnswerRunner:
         futures = {}
 
         def collect(future):
-            nonlocal control_error, completed, reused
+            nonlocal control_error, completed, reused, ai_ok, guessed
             index = futures.pop(future)
             try:
-                encoded, from_memory = future.result()
+                encoded, from_memory, is_guessed = future.result()
             except _Skipped:
                 return
             except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt) as exc:
@@ -852,6 +1133,10 @@ class ZHSAnswerRunner:
             completed += 1
             if from_memory:
                 reused += 1
+            elif is_guessed:
+                guessed += 1
+            else:
+                ai_ok += 1
             self.reporter.questions(name, completed, total)
             if not from_memory:
                 logger.info("%s · AI 作答 %d/%d：%s", name, index + 1, total, titles[index][:40])
@@ -875,7 +1160,9 @@ class ZHSAnswerRunner:
                 # Reading the paper failed: queued answers are skipped, running ones dropped without waiting.
                 stop.set()
             executor.shutdown(wait=finished)
-        self.reused = reused
+            self.reused = reused
+            self.ai_ok = ai_ok
+            self.guessed = guessed
         if self._heartbeat_error is not None:
             control_error, self._heartbeat_error = self._heartbeat_error, None
         if control_error is None and self.cancel_event.is_set():
@@ -886,7 +1173,11 @@ class ZHSAnswerRunner:
             index = min(failures)
             exc = failures[index]
             status = "ai_error" if isinstance(exc, AIError) else "error"
-            return answers, self._result(name, status, "第 %d 题：%s" % (index + 1, exc))
+            failure_class = "ai" if (isinstance(exc, AIError) or str(exc) == "AI 返回的答案格式不符") else None
+            return answers, self._result(
+                name, status, "第 %d 题：%s" % (index + 1, exc),
+                failure_class=failure_class,
+            )
         return answers, None
 
     def _recall(self, prepared, fill_sep):
@@ -923,6 +1214,9 @@ class ZHSAnswerRunner:
                 raise KeyboardInterrupt
             if stop.is_set():
                 raise _Skipped()
+            if attempt > 0:
+                with self._stats_lock:
+                    self.ai_retries += 1
             # 第一次没给出可用答案（没把握答了 null，或格式不对），后两次要它必须给出最可能的答案。
             if attempt == 1:
                 public = dict(public, context="\n".join(filter(None, [public.get("context"), GUESS_RULE])))
@@ -934,7 +1228,7 @@ class ZHSAnswerRunner:
             texts = _answer_texts(prepared, answer)
             if wrong and texts and any(_same_answer(prepared, texts, combo) for combo in wrong):
                 continue
-            return encoded
+            return encoded, False
         # Still nothing (an image it cannot see, a rule only the school knows): a random untried
         # option. A blank holds back the whole paper; a guess may score, and the memory of
         # wrong ones converges over redos.
@@ -945,7 +1239,7 @@ class ZHSAnswerRunner:
                 logger.info("AI 无法作答，随机选择未试过的选项 %s：%s",
                             choice["label"], prepared["public"]["title"][:40])
                 label = [choice["label"]] if prepared["kind"] == 2 else choice["label"]
-                return encode(prepared, label, fill_sep=fill_sep)
+                return encode(prepared, label, fill_sep=fill_sep), True
         raise ValueError("AI 返回的答案格式不符")
 
     def _wrong(self, prepared):
@@ -967,6 +1261,8 @@ class ZHSAnswerRunner:
                 if attempts >= 2:
                     raise
                 attempts += 1
+                with self._stats_lock:
+                    self.ai_retries += 1
                 self.sleep(2)
                 continue
             if not isinstance(reply, dict):
@@ -1088,8 +1384,34 @@ class ZHSAnswerRunner:
         except Exception as exc:
             logger.warning("%s：保存答案记忆失败：%s", name, exc)
 
-    def _result(self, name, status, message):
+    def _save_failure_result(self, name, paper_kind, message, exc, *, question_no=None, prepared=None):
+        if isinstance(exc, (PlatformUnavailable, requests.RequestException)):
+            return self._result(name, "error", message, failure_class="transient")
+        evidence = {"stage": "save_answer"}
+        if question_no:
+            evidence["question_no"] = question_no
+        if isinstance(prepared, dict):
+            if prepared.get("kind") is not None:
+                evidence["type_id"] = prepared["kind"]
+            title = (prepared.get("public") or {}).get("title", "")
+            if title:
+                evidence["title"] = title
+        finding = make_finding(
+            "paper_error",
+            name=name,
+            kind=paper_kind,
+            detail=message,
+            reason_key="save_rejected",
+            evidence=evidence,
+        )
+        return self._result(name, "error", message, failure_class="protocol", findings=[finding])
+
+    def _result(self, name, status, message, *, failure_class=None, findings=None):
         result = {"paper": name, "status": status, "message": message}
+        if failure_class:
+            result["failure_class"] = failure_class
+        if findings:
+            result["findings"] = list(findings)
         if status not in ("submitted", "preview"):
             logger.warning("%s：%s（%s）", self._label(name), message, status)
         return result

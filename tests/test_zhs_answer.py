@@ -599,3 +599,58 @@ class ImageQuestionTest(unittest.TestCase):
         client = FakeClient({1: raw})
         result = runner(client, FakeAI(["B"])).run_paper(COURSE, exam_item(), 2)
         self.assertEqual(result["status"], "error")
+
+
+class AiCourseObservabilityTest(unittest.TestCase):
+    def test_ai_course_unsupported_question_attaches_adaptation_finding_with_snapshot(self):
+        raw = {
+            "id": 101,
+            "content": "<p>请上传作品附件</p>",
+            "questionType": {"id": 9, "name": "附件上传题"},
+            "token": "tok-secret",
+        }
+        client = FakeClient({101: raw})
+        result = runner(client, FakeAI(["B"])).run_paper(COURSE, homework_item(), 1)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["failure_class"], "adaptation")
+        findings = result.get("findings") or []
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["reason_key"], "qtype:9")
+        ev = findings[0]["evidence"]
+        self.assertEqual(ev["stage"], "parse_question")
+        self.assertEqual(ev["question_no"], "1")
+        self.assertEqual(ev["type_id"], 9)
+        self.assertEqual(ev["type_name"], "附件上传题")
+        self.assertEqual(ev["snapshot"]["token"], "[hidden]")
+
+    def test_ai_course_transient_and_ai_failure_classification_and_summary(self):
+        # exam_question raises PlatformUnavailable -> error + transient (no findings)
+        client = FakeClient({1: raw_question(1)})
+        client.exam_question = lambda *a: (_ for _ in ()).throw(PlatformUnavailable("503"))
+        res = runner(client, FakeAI(["B"])).run_paper(COURSE, homework_item(), 1)
+        self.assertEqual(res["status"], "error")
+        self.assertEqual(res["failure_class"], "transient")
+        self.assertNotIn("findings", res)
+
+        # exam_submit raises PlatformUnavailable -> submission_unknown + transient
+        client = FakeClient({1: raw_question(1)})
+        client.exam_submit = lambda *a, **kw: (_ for _ in ()).throw(PlatformUnavailable("timeout"))
+        res = runner(client, FakeAI(["B"])).run_paper(COURSE, exam_item(), 2)
+        self.assertEqual(res["status"], "submission_unknown")
+        self.assertEqual(res["failure_class"], "transient")
+
+        # AIError -> ai_error + ai
+        client = FakeClient({1: raw_question(1)})
+        res = runner(client, FakeAI([AIError("bad key")])).run_paper(COURSE, homework_item(), 1)
+        self.assertEqual(res["status"], "ai_error")
+        self.assertEqual(res["failure_class"], "ai")
+
+        # Transient AI retries counted in paper summary
+        client = FakeClient({1: raw_question(1)})
+        ai = FakeAI([AITransientServiceError("busy"), AITransientServiceError("busy"), "B"])
+        with self.assertLogs("zhs.answer", "INFO") as captured:
+            res = runner(client, ai).run_paper(COURSE, homework_item(), 1)
+        self.assertEqual(res["status"], "submitted")
+        lines = [line for line in captured.output if "汇总：" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("共 1 题（记忆复用 0 / AI 1 / 重试 2 / 兜底 0）", lines[0])

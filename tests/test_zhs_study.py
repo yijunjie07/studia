@@ -572,5 +572,68 @@ class ReporterTest(unittest.TestCase):
         self.assertIsInstance(events[-1], ProgressEvent)
 
 
+class StudyEvidenceTest(unittest.TestCase):
+    def test_unknown_ai_resource_error_attaches_reason_key_and_evidence(self):
+        client = FakeClient()
+        client.basic = {"cakeThemeList": [{"knowledgeList": [{"knowledgeId": 1, "knowledgeName": "k"}]}]}
+        client.ai_resources_queue = {
+            1: [[
+                {
+                    "studyStatus": 0,
+                    "resourcesType": 7,
+                    "resourcesDistributeType": 4,
+                    "resourcesDetail": {
+                        "resourcesName": "互动图谱",
+                        "resourcesType": 7,
+                        "resourcesDistributeType": 4,
+                        "token": "secret-tok-123",
+                    },
+                }
+            ]]
+        }
+        handler = run(client, [ai_row()])
+        self.assertEqual(len(handler.findings), 1)
+        finding = handler.findings[0]
+        self.assertEqual(finding["code"], "resource_error")
+        self.assertEqual(finding["reason_key"], "resource:7/4")
+        ev = finding.get("evidence") or {}
+        self.assertEqual(ev.get("stage"), "study_unit")
+        self.assertEqual(ev.get("type_id"), 7)
+        self.assertEqual(ev.get("type_name"), "7/4")
+        self.assertEqual(ev["snapshot"]["token"], "[hidden]")
+
+    def test_unverified_ai_resource_and_unsupported_course_attach_reason_key_and_evidence(self):
+        client = FakeClient()
+        client.basic = {"cakeThemeList": [{"knowledgeList": [{"knowledgeId": 1, "knowledgeName": "k"}]}]}
+        item = {
+            "studyStatus": 0,
+            "resourcesType": 9,
+            "resourcesDistributeType": 7,
+            "resourcesDetail": {
+                "resourcesUid": "u97",
+                "resourcesName": "未登记节点",
+                "resourcesType": 9,
+                "resourcesDistributeType": 7,
+            },
+        }
+        client.ai_resources_queue = {1: [[item], [item]]}
+        handler = run(client, [ai_row()])
+        self.assertEqual(len(handler.findings), 1)
+        finding = handler.findings[0]
+        self.assertEqual(finding["code"], "unverified_unit")
+        self.assertEqual(finding["reason_key"], "resource:9/7")
+        self.assertEqual(finding["evidence"]["stage"], "study_unit")
+        self.assertEqual(finding["evidence"]["type_id"], 9)
+        self.assertIsInstance(finding["evidence"]["snapshot"], dict)
+
+        unsupported_handler = run(client, [{"courseName": "翻转课", "zhs": {"kind": "flipped", "token": "sec"}}])
+        self.assertEqual(len(unsupported_handler.findings), 1)
+        uf = unsupported_handler.findings[0]
+        self.assertEqual(uf["code"], "unsupported_course")
+        self.assertEqual(uf["reason_key"], "course:flipped")
+        self.assertEqual(uf["evidence"]["stage"], "study_unit")
+        self.assertEqual(uf["evidence"]["snapshot"]["zhs"]["token"], "[hidden]")
+
+
 if __name__ == "__main__":
     unittest.main()

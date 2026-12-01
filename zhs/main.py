@@ -10,6 +10,7 @@ from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.concurrency import INTERACTIVE_WORKERS
 from core.issue_check import make_finding
 from core.log import Logger, summarize_fields
+from core.observability.redact import snapshot
 from core.reporting import Reporter
 from zhs.api import (
     CaptchaRequired,
@@ -159,12 +160,20 @@ class ZHSHandler:
                 course_rule = resolve_zhs_course_rule(kind)
                 if course_rule is None:
                     if not self.review_seconds:
+                        kind_label = str(kind or "unknown")
                         self._record_finding(
                             "unsupported_course",
                             name=name,
-                            kind=str(kind or "unknown"),
+                            kind=kind_label,
                             detail="当前仅适配智慧树共享课与智慧课程",
                             fields=summarize_fields(row.get("zhs") or {}, keys=("kind", "courseId", "recruitId", "classId")),
+                            reason_key="course:%s" % kind_label,
+                            evidence={
+                                "stage": "study_unit",
+                                "type_name": kind_label,
+                                "title": name,
+                                "snapshot": snapshot(row),
+                            },
                         )
                     status = "skipped"
                 else:
@@ -189,11 +198,19 @@ class ZHSHandler:
         prepared = shared_context(self.client, row, self.log)
         if prepared is None:
             if _to_int(row.get("studySpeed")) < 100:
+                course_name = row.get("courseName") or "未知课程"
                 self._record_finding(
                     "empty_units",
-                    name=row.get("courseName") or "未知课程",
+                    name=course_name,
                     kind="shared",
                     detail="共享课未读取到可学习的视频列表",
+                    reason_key="empty_units:shared",
+                    evidence={
+                        "stage": "study_unit",
+                        "type_name": "shared",
+                        "title": course_name,
+                        "snapshot": snapshot(row),
+                    },
                 )
             return "skipped"
         ctx, videos, lesson_ids, video_ids = prepared
@@ -233,6 +250,13 @@ class ZHSHandler:
                         kind="video",
                         detail=str(error),
                         fields=summarize_fields(video, keys=("lessonId", "id", "videoId", "chapterId", "videoSec")),
+                        reason_key="resource:video",
+                        evidence={
+                            "stage": "study_unit",
+                            "type_name": "video",
+                            "title": name,
+                            "snapshot": snapshot(video),
+                        },
                     )
             completed = success + skipped + failed
             self.progress.resources(
@@ -252,6 +276,13 @@ class ZHSHandler:
                     kind="video",
                     detail="视频播放完成后回查 watchState 仍未标记完成",
                     fields=summarize_fields(video, keys=("lessonId", "id", "videoId", "chapterId", "videoSec")),
+                    reason_key="resource:video",
+                    evidence={
+                        "stage": "study_unit",
+                        "type_name": "video",
+                        "title": video["name"],
+                        "snapshot": snapshot(video),
+                    },
                 )
         self.log.info("%s：服务端确认 %d/%d 个视频已完成", course, ready, total)
         return "success" if ready == total and not failed else "error"
@@ -595,6 +626,13 @@ class ZHSHandler:
                     name=course,
                     kind="ai",
                     detail="智慧课程未读取到可学习资源",
+                    reason_key="empty_units:ai",
+                    evidence={
+                        "stage": "study_unit",
+                        "type_name": "ai",
+                        "title": course,
+                        "snapshot": snapshot(row),
+                    },
                 )
             return "skipped"
         done = sum(1 for _, items in groups for item in items
@@ -626,15 +664,18 @@ class ZHSHandler:
                 skipped_keys.add(key)
                 self.progress.unit(key, name, "skipped")
                 meta = dict(item, **detail) if isinstance(detail, dict) else dict(item)
+                type_label = "%s/%s" % (rt, rdt)
                 fields = summarize_fields(meta, keys=("resourcesType", "resourcesDistributeType",
                                                       "resourcesUid", "resourcesFileId", "studyStatus"))
-                self.log.warning("智慧树 · %s · %s：跳过未支持资源类型（%s/%s）· 字段：%s", course, name, rt, rdt, fields)
+                self.log.warning("智慧树 · %s · %s：跳过未支持资源类型（%s）· 字段：%s", course, name, type_label, fields)
                 self._record_finding(
                     "skipped_unit",
                     name=name,
-                    kind="%s/%s" % (rt, rdt),
+                    kind=type_label,
                     detail=rule.label or "该资源类型暂不支持自动完成",
                     fields=fields,
+                    reason_key="resource:%s" % type_label,
+                    evidence=self._ai_resource_evidence(meta, rt, type_label, name),
                 )
             else:
                 self.progress.unit(key, name, "running")
@@ -661,6 +702,7 @@ class ZHSHandler:
                     failed_keys.add(key)
                     self.progress.unit(key, name, "failed")
                     meta = dict(item, **detail) if isinstance(detail, dict) else dict(item)
+                    type_label = "%s/%s" % (rt, rdt)
                     fields = summarize_fields(meta, keys=("resourcesType", "resourcesDistributeType",
                                                           "resourcesUid", "resourcesFileId", "studyStatus"))
                     self.log.error(
@@ -670,9 +712,11 @@ class ZHSHandler:
                     self._record_finding(
                         "resource_error",
                         name=name,
-                        kind="%s/%s" % (rt, rdt),
+                        kind=type_label,
                         detail=str(error),
                         fields=fields,
+                        reason_key="resource:%s" % type_label,
+                        evidence=self._ai_resource_evidence(meta, rt, type_label, name),
                     )
             completed = success + skipped + failed
             self.progress.resources(
@@ -696,6 +740,7 @@ class ZHSHandler:
                 item_name = detail.get("resourcesName") or item.get("resourcesName") or "资源"
                 meta = dict(item, **detail) if isinstance(detail, dict) else dict(item)
                 rt, rdt = ai_resource_pair(detail, item)
+                type_label = "%s/%s" % (rt, rdt)
                 fields = summarize_fields(meta, keys=("resourcesType", "resourcesDistributeType",
                                                       "resourcesUid", "resourcesFileId", "studyStatus"))
                 self.log.warning(
@@ -705,12 +750,24 @@ class ZHSHandler:
                 self._record_finding(
                     "unverified_unit",
                     name=item_name,
-                    kind="%s/%s" % (rt, rdt),
+                    kind=type_label,
                     detail="提交完成接口后回查 studyStatus 仍未变为 1",
                     fields=fields,
+                    reason_key="resource:%s" % type_label,
+                    evidence=self._ai_resource_evidence(meta, rt, type_label, item_name),
                 )
         self.log.info("%s：服务端确认 %d/%d 项资源已完成", course, ready, all_total)
         return "success" if ready == all_total and not failed else "error"
+
+    @staticmethod
+    def _ai_resource_evidence(meta, rt, type_label, title):
+        return {
+            "stage": "study_unit",
+            "type_id": rt,
+            "type_name": type_label,
+            "title": title,
+            "snapshot": snapshot(meta),
+        }
 
     @staticmethod
     def _is_video(detail, item):
