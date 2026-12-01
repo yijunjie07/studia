@@ -1,7 +1,12 @@
+import json
 import os
+import re
+import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import Mock
 
 from core.issue_check import (
@@ -904,6 +909,130 @@ class StudiaJobCheckAndHostedFlowTest(unittest.TestCase):
                 app._answer(platform, selected, True, job)
             codes = [(f["code"], f["name"]) for f in job["findings"]]
             self.assertEqual(codes, [("paper_skipped", "附件作业1"), ("paper_error", "单元测验2")])
+
+
+    def _run_answer(self, outcomes, papers=None):
+        """Run Studia._answer over MOOC papers with a stub runner; return the job's findings."""
+        from ai.client import AIConfig
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = Studia(SettingsStore(directory))
+            platform = app.platform("mooc")
+            platform.client = Mock(access_token="tok")
+            fake_ai = Mock(session=Mock(), config=AIConfig("https://api.example.com/v1", "gpt-test", "sk-test"))
+            app._ai = Mock(return_value=fake_ai)
+            course = {"courseId": "c1", "courseName": "高等数学"}
+            selected = [(course, {"id": "p%d" % i, "name": "试卷%d" % i, "typeId": 1}, 3)
+                        for i in range(1, len(outcomes) + 1)]
+            job = {"id": "ans2", "kind": "answer", "title": "AI 答题", "course": "c1", "course_name": "高等数学",
+                   "platform": "mooc", "cancel": threading.Event(), "lines": [], "findings": []}
+            fake_runner = Mock()
+            fake_runner.run_paper.side_effect = outcomes
+            with unittest.mock.patch("web.server.AnswerRunner", return_value=fake_runner):
+                app._answer(platform, selected, True, job)
+            return job["findings"]
+
+    def test_answer_keeps_transient_eligibility_risk_and_ai_failures_out_of_reports(self):
+        findings = self._run_answer([
+            {"status": "skipped", "message": "已截止", "failure_class": "eligibility"},
+            {"status": "skipped", "message": "需要验证", "failure_class": "risk"},
+            {"status": "needs_review", "message": "2 题 AI 没答上", "failure_class": "ai"},
+            {"status": "error", "message": "智慧树返回 HTTP 503", "failure_class": "transient"},
+            {"status": "submission_unknown", "message": "交卷超时", "failure_class": "transient"},
+        ])
+        self.assertEqual(findings, [])
+
+    def test_answer_reports_protocol_and_unclassified_results(self):
+        findings = self._run_answer([
+            {"status": "skipped", "message": "附件作业不支持"},  # legacy runner: no class, still a gap
+            {"status": "error", "message": "答题卡格式异常", "failure_class": "protocol"},
+        ])
+        self.assertEqual([(f["code"], f["name"]) for f in findings],
+                         [("paper_skipped", "试卷1"), ("paper_error", "试卷2")])
+        self.assertTrue(all(f["fields"] for f in findings))
+
+    def test_answer_passes_runner_findings_through_with_their_evidence(self):
+        f67 = make_finding("paper_error", detail="第 67 题：暂不支持题型 9", reason_key="qtype:9",
+                           evidence={"stage": "parse_question", "question_no": "67", "type_id": 9,
+                                     "snapshot": {"questionType": {"id": 9}, "questionChildrens": [{"id": 1}]}})
+        f68 = make_finding("paper_error", name="自带名称", kind="考试", detail="第 68 题：暂不支持题型 10",
+                           reason_key="qtype:10", evidence={"stage": "parse_question", "type_id": 10})
+        findings = self._run_answer([
+            {"status": "error", "message": "2 种题型未适配", "failure_class": "adaptation", "findings": [f67, f68]},
+        ])
+        self.assertEqual([(f["reason_key"], f["name"]) for f in findings],
+                         [("qtype:9", "试卷1"), ("qtype:10", "自带名称")])
+        self.assertEqual(findings[0]["evidence"]["snapshot"]["questionType"], {"id": 9})
+        self.assertEqual(findings[0]["kind"], "测验")
+        self.assertEqual(findings[1]["kind"], "考试")
+        self.assertTrue(findings[0]["fields"])
+        check = build_issue_check(
+            {"id": "ans2", "kind": "answer", "platform": "mooc", "course": "c1", "state": "done"}, findings=findings)
+        self.assertEqual([it["reason_key"] for it in check["items"]], ["qtype:9", "qtype:10"])
+
+    def test_answer_classifies_errors_raised_by_the_runner(self):
+        from mooc.exam_api import ExamError, ExamServiceError, TaskUnavailableError
+
+        findings = self._run_answer([
+            TaskUnavailableError("已截止；截止时间 12-01 00:00"),
+            TaskUnavailableError("附件作业请在平台完成。", "adaptation"),
+            ExamError("试卷结构异常"),
+            ExamServiceError("MOOC 返回 HTTP 502"),
+        ])
+        self.assertEqual([(f["code"], f["name"]) for f in findings],
+                         [("paper_skipped", "试卷2"), ("paper_error", "试卷3")])
+
+
+def _studia_js_functions(*names):
+    """Top-level function declarations from studia.js, each ending at its column-0 closing brace."""
+    src = (Path(__file__).resolve().parent.parent / "web" / "static" / "studia.js").read_text(encoding="utf-8")
+    parts = [re.search(r"^const SHARE_LABEL = .*;$", src, re.M).group(0)]
+    for name in names:
+        start = src.index("\nfunction %s(" % name) + 1
+        parts.append(src[start:src.index("\n}\n", start) + 2])
+    return "\n".join(parts)
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class IssueMarkdownParityTest(unittest.TestCase):
+    """「复制诊断」is built in the browser; it must say what the Python formatter says."""
+
+    def _js_markdown(self, check):
+        code = _studia_js_functions("issueEvidenceLine", "snapshotJson", "formatIssueMarkdown")
+        script = ("const fs = require('fs'); const input = JSON.parse(fs.readFileSync(0, 'utf8'));"
+                  "const fmt = new Function(input.code + '\\nreturn formatIssueMarkdown;')();"
+                  "process.stdout.write(fmt(input.check));")
+        out = subprocess.run(["node", "-e", script], input=json.dumps({"code": code, "check": check}),
+                             capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout
+
+    def test_evidence_and_snapshot_render_identically_and_legacy_items_stay_bare(self):
+        items = [
+            make_finding("paper_error", name="军事理论期末", kind="考试", detail="第 67、68 题：暂不支持题型 9",
+                         fields="id=sex-1", reason_key="qtype:9",
+                         evidence={"stage": "parse_question", "question_no": "67、68", "type_id": 9,
+                                   "type_name": "阅读理解（选择）/完型填空", "title": "<p>阅读材料，回答问题</p>",
+                                   "snapshot": {"questionType": {"name": "完型", "id": 9}, "10": 1, "2": True,
+                                                "questionChildrens": [{"questionType": {"id": 1}, "name": "小题 \"一\""},
+                                                                      {"questionType": {"id": 2}, "name": None}]}}),
+            make_finding("paper_unknown", name="单元测验", detail="交卷回查失败",
+                         evidence={"stage": "submit", "endpoint": "ai.icve.com.cn/prod-api/exam/submit",
+                                   "http_status": 200, "biz_code": 0}),
+            make_finding("paper_skipped", name="旧记录", kind="作业", detail="附件作业不支持"),
+            {"code": "paper_error", "label": "试卷未能完成", "name": "空证据", "evidence": {}},
+        ]
+        check = {"platform": "zhs", "platform_name": "智慧树", "course_type": "共享课", "course_name": "军事理论",
+                 "course_id": "shared-1", "course_kind": "shared", "job_title": "AI 答题", "job_state": "done",
+                 "job_summary": "处理完成 0/1 份试卷", "progress": 100, "items": items,
+                 "logs": [{"time": "13:14", "text": "第 67 题解析失败"}, {"text": "无时间"}]}
+        py = format_issue_markdown(check)
+        self.assertIn('     {"10":1,"2":true,"questionChildrens":{"_list":2,"sample":[', py)
+        self.assertIn("   - 证据：阶段=submit, 接口=ai.icve.com.cn/prod-api/exam/submit HTTP 200 biz=0", py)
+        self.assertEqual(self._js_markdown(check), py)
+        legacy = py.split("3. [")[1].split("4. [")[0]
+        self.assertNotIn("证据", legacy)
+        self.assertNotIn("```", py.split("4. [")[1])
 
 
 if __name__ == "__main__":

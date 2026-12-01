@@ -35,7 +35,7 @@ from ai.runner import AnswerRunner
 from core.api_client import RequestRateLimited
 from core.concurrency import INTERACTIVE_WORKERS
 from core.auth import AuthenticationExpired, PlatformUnavailable
-from core.issue_check import build_issue_check, make_finding
+from core.issue_check import build_issue_check, make_finding, should_report_failure
 from mooc.oauth_login import oauth_login
 from core.settings import DEFAULT_PROFILE_ID, SettingsError, SettingsStore
 from core.task_capabilities import task_availability, task_type_label
@@ -1402,17 +1402,23 @@ class Studia:
                     self.progress_event(job, "result", name, status="waiting")
                     raise
                 except TaskUnavailableError as exc:
-                    result = {"status": "skipped", "message": str(exc)}
+                    result = {"status": "skipped", "message": str(exc),
+                              "failure_class": getattr(exc, "failure_class", "") or "eligibility"}
                 except AIServiceError as exc:
-                    result = {"status": "ai_error", "message": str(exc), "stop_queue": True}
+                    result = {"status": "ai_error", "message": str(exc), "stop_queue": True, "failure_class": "ai"}
                 except ExamError as exc:
                     result = {"status": "error", "message": str(exc), "stop_queue": isinstance(exc, ExamServiceError)}
+                    if isinstance(exc, ExamServiceError):
+                        result["failure_class"] = "transient"
                 status = result["status"]
                 if status not in ("submitted", "saved", "preview"):
                     log_paper = logger.error if status in ("error", "ai_error") else logger.warning
-                    log_paper("答题未完成 · %s · 课程「%s」· 试卷「%s」· 状态：%s · %s",
-                              pname, course_name, name, status, result.get("message") or "无详情")
-                    if status not in ("ai_error", "waiting"):
+                    log_paper("答题未完成 · %s · 课程「%s」· 试卷「%s」· 状态：%s · %s%s",
+                              pname, course_name, name, status, result.get("message") or "无详情",
+                              " · 类别：%s" % result["failure_class"] if result.get("failure_class") else "")
+                    # Only real gaps reach「适配上报」: deadlines, 503s, captchas and AI
+                    # trouble stay in the run log. A result without a class is a gap.
+                    if status not in ("ai_error", "waiting") and should_report_failure(result.get("failure_class")):
                         code = ("paper_skipped" if status == "skipped"
                                 else "paper_unknown" if status == "submission_unknown"
                                 else "paper_error")
@@ -1422,13 +1428,22 @@ class Studia:
                             if platform.id == "mooc"
                             else ("id", "answerCount", "frequency", "zhs")
                         )
-                        job.setdefault("findings", []).append(make_finding(
-                            code,
-                            name=name,
-                            kind=kind_label,
-                            detail=result.get("message") or status,
-                            fields=core.log.summarize_fields(item, keys=field_keys),
-                        ))
+                        fields = core.log.summarize_fields(item, keys=field_keys)
+                        runner_findings = [f for f in result.get("findings") or () if isinstance(f, dict)]
+                        if runner_findings:
+                            # The runner already split the paper by cause, each with its snapshot.
+                            job.setdefault("findings", []).extend(
+                                dict(f, code=f.get("code") or code, name=f.get("name") or name,
+                                     kind=f.get("kind") or kind_label, fields=f.get("fields") or fields)
+                                for f in runner_findings)
+                        else:
+                            job.setdefault("findings", []).append(make_finding(
+                                code,
+                                name=name,
+                                kind=kind_label,
+                                detail=result.get("message") or status,
+                                fields=fields,
+                            ))
                 if status == "ai_error":
                     self.store.save_ai_health(ai.config, "error", result.get("message", "AI 服务失败"))
                 # Before the event: the page reads the papers again on a handed-in one, and must get its new score.

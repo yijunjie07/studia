@@ -1078,7 +1078,7 @@ const VIEWS = {
         r.course_name, r.course_id, r.course_type, r.course_kind, r.headline, r.platform, PLAT_NAME[r.platform],
         r.source === "auto" ? "自动检测" : "成员上报",
         ...(r.reporters || []).map((x) => `${x.username} ${x.note || ""}`),
-        ...((r.payload?.items) || []).map((x) => `${x.label} ${x.name} ${x.kind} ${x.detail} ${x.fields}`),
+        ...((r.payload?.items) || []).map((x) => `${x.label} ${x.name} ${x.kind} ${x.detail} ${x.fields} ${x.reason_key || ""} ${issueEvidenceLine(x.evidence)}`),
       ].join(" ").toLowerCase();
       const found = reports.filter((r) => !q || matchText(r).includes(q));
       const { rows, counts } = facetFilter("reports", found, FACETS);
@@ -1101,7 +1101,8 @@ const VIEWS = {
             <div class="issue_item_head"><span class="pill ${ISSUE_PILL[it.bucket] || ""}">${esc(it.label || it.code)}</span>
               <b>${esc(it.name || "未命名")}</b>${it.kind ? `<code class="issue_kind">${esc(it.kind)}</code>` : ""}</div>
             ${it.detail ? `<p class="issue_desc">${esc(it.detail)}</p>` : ""}
-            ${it.fields ? `<code class="issue_fields">${esc(it.fields)}</code>` : ""}</div>`).join("") || '<p class="issue_desc">无条目明细</p>'}</div>
+            ${it.fields ? `<code class="issue_fields">${esc(it.fields)}</code>` : ""}
+            ${issueEvidenceHtml(it.evidence)}</div>`).join("") || '<p class="issue_desc">无条目明细</p>'}</div>
           ${(r.reporters || []).length ? `<div class="report_subhead">成员（${r.reporter_count} 人 · ${r.report_count} 次）</div>
             <div class="report_people">${r.reporters.slice(0, 10).map((u) => `<div class="report_person"><b>${esc(u.username)}</b>
               ${u.source === "auto" ? "" : '<span class="pill blue">上报</span>'}
@@ -1904,6 +1905,45 @@ function closeModal(dialog) {
 const ISSUE_PILL = { failed: "red", unverified: "wait", unknown: "wait", skipped: "" };
 const SHARE_LABEL = { progress: "学习", habit: "习惯", interactive: "互动", knowledge: "掌握度", test: "测试", meet: "见面课", final: "期末" };
 
+// Same wording as _format_evidence_summary in core/observability/findings.py.
+function issueEvidenceLine(ev) {
+  if (!ev || typeof ev !== "object" || Array.isArray(ev)) return "";
+  const has = (v) => v != null && v !== "";
+  const parts = [];
+  if (ev.stage) parts.push(`阶段=${ev.stage}`);
+  if (ev.question_no) parts.push(`题号=${ev.question_no}`);
+  const tname = ev.type_name || "";
+  if (has(ev.type_id) && tname) parts.push(`题型=${ev.type_id}（${tname}）`);
+  else if (has(ev.type_id)) parts.push(`题型=${ev.type_id}`);
+  else if (tname) parts.push(`题型=${tname}`);
+  if (ev.title) parts.push(`题干=${ev.title}`);
+  const api = [];
+  if (ev.endpoint) api.push(String(ev.endpoint));
+  if (has(ev.http_status)) api.push(`HTTP ${ev.http_status}`);
+  if (has(ev.biz_code)) api.push(`biz=${ev.biz_code}`);
+  if (api.length) parts.push(`接口=${api.join(" ")}`);
+  return parts.join(", ");
+}
+
+// Key-sorted compact JSON, byte-for-byte what Python's json.dumps(sort_keys=True) gives;
+// "" for an absent or empty snapshot.
+function snapshotJson(snap) {
+  if (snap == null || snap === "" || (typeof snap === "object" && !Object.keys(snap).length)) return "";
+  const enc = (x) => Array.isArray(x) ? `[${x.map(enc).join(",")}]`
+    : x && typeof x === "object" ? `{${Object.keys(x).sort().map((k) => `${JSON.stringify(k)}:${enc(x[k])}`).join(",")}}`
+    : JSON.stringify(x) ?? "null";
+  try { return enc(snap); } catch { return ""; }
+}
+
+function issueEvidenceHtml(ev) {
+  const line = issueEvidenceLine(ev);
+  const snap = snapshotJson(ev?.snapshot);
+  let pretty = "";
+  if (snap) { try { pretty = JSON.stringify(JSON.parse(snap), null, 2); } catch { pretty = snap; } }
+  return (line ? `<p class="issue_evidence">${esc(line)}</p>` : "")
+    + (pretty ? `<details class="issue_snap"><summary>结构快照</summary><pre>${esc(pretty)}</pre></details>` : "");
+}
+
 function formatIssueMarkdown(check, note = "") {
   const lines = [
     "### 课程适配问题诊断",
@@ -1923,6 +1963,13 @@ function formatIssueMarkdown(check, note = "") {
     lines.push(`${idx + 1}. [${it.label || it.code}] ${it.name || "未命名"}${it.kind ? `（类型：\`${it.kind}\`）` : ""}`);
     if (it.detail) lines.push(`   - 说明：${it.detail}`);
     if (it.fields) lines.push(`   - 字段：\`${it.fields}\``);
+    const ev = it.evidence;
+    if (ev && typeof ev === "object" && !Array.isArray(ev)) {
+      const line = issueEvidenceLine(ev);
+      if (line) lines.push(`   - 证据：${line}`);
+      const snap = snapshotJson(ev.snapshot);
+      if (snap) lines.push("   - 结构快照：", "     ```json", `     ${snap}`, "     ```");
+    }
   });
   const logs = check.logs || [];
   if (logs.length) {
