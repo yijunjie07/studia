@@ -1046,8 +1046,8 @@ const VIEWS = {
       const reports = data.reports?.reports || [];
       const gaps = data.reports?.gaps || [];
       const enabled = data.reports?.enabled !== false;
-      const STATUS_META = { open: ["wait", "待处理"], fixing: ["blue", "处理中"], resolved: ["", "已处理"], ignored: ["", "已忽略"] };
-      const TIMELINE_WORD = { open: "发现", fixing: "处理中", resolved: "已处理", ignored: "已忽略" };
+      const STATUS_META = Object.fromEntries(Object.entries(ADAPT_STATUS).map(([k, [, word]]) => [k, [{ open: "wait", fixing: "blue" }[k] || "", word]]));
+      const TIMELINE_WORD = { open: "发现", fixing: "处理中", resolved: "已修好", ignored: "不支持" };
       const PLAT_NAME = { mooc: "MOOC", zhs: "智慧树" };
       const gapTagOf = (platform, item) => `${platform}|${item?.kind || item?.code || "job_error"}`;
       const gapOptions = [];
@@ -1069,7 +1069,7 @@ const VIEWS = {
         }
       }
       const FACETS = [
-        ["status", "状态", [["open", "待处理"], ["fixing", "处理中"], ["resolved", "已处理"], ["ignored", "已忽略"]].map(([k, name]) => [k, name, (r) => r.status === k])],
+        ["status", "状态", Object.keys(ADAPT_STATUS).map((k) => [k, ADAPT_STATUS[k][1]]).map(([k, name]) => [k, name, (r) => r.status === k])],
         ["source", "来源", [["manual", "成员上报", (r) => (r.source || "manual") === "manual"], ["auto", "自动检测", (r) => r.source === "auto"]]],
         ...(gapOptions.length ? [["gap", "缺口", gapOptions]] : []),
         ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"]].map(([k, name]) => [k, name, (r) => r.platform === k])],
@@ -1098,6 +1098,13 @@ const VIEWS = {
         ].filter(Boolean).join(" · ");
         const timeline = (r.timeline || []).map((e) =>
           `${e.event === "regressed" ? "又出现" : TIMELINE_WORD[e.status] || e.status} ${shortTime(e.at)}`).join(" → ");
+        const memberNote = r.status === "ignored" ? [...(r.timeline || [])].reverse().find((e) => e.status === "ignored")?.note || "" : "";
+        const noteForm = state.reportNote === r.id ? `<form class="report_note" data-report-note="${esc(r.id)}">
+            <input class="row_input" name="note" maxlength="120" required autocomplete="off" value="${esc(memberNote)}"
+              placeholder="告诉成员怎么办，比如：附件作业需要在平台上传文件" aria-label="给成员的说明">
+            <button class="btn small primary">${r.status === "ignored" ? "保存说明" : "设为不支持"}</button>
+            <button type="button" class="btn small" data-report-note-cancel>取消</button></form>`
+          : memberNote ? `<p class="report_member_note">给成员的说明：${esc(memberNote)}<button class="link" data-report-note-edit="${esc(r.id)}">修改</button></p>` : "";
         return `<div class="report_detail" data-report-detail="${esc(r.id)}">
           <div class="report_meta">${esc(metaLine)}</div>
           ${timeline ? `<div class="report_meta">${esc(timeline)}</div>` : ""}
@@ -1116,6 +1123,7 @@ const VIEWS = {
           ${logs.length ? `<div class="report_subhead">日志</div>
             <div class="report_logs">${logs.slice(0, 12).map((l) => `<div class="line ${l.level === "error" ? "err" : l.level === "warn" ? "warn" : ""}">
               <time>${esc(l.time || "")}</time><span class="lv"></span><span class="msg">${esc(l.text || "")}</span></div>`).join("")}</div>` : ""}
+          ${noteForm}
           <div class="report_actions">
             <div class="tabs seg report_status" role="radiogroup" aria-label="处理状态">${["open", "fixing", "resolved", "ignored"].map((k) =>
               `<button class="tab" role="radio" aria-checked="${r.status === k}" data-report-status="${esc(r.id)}" data-to-status="${k}">${STATUS_META[k][1]}</button>`).join("")}</div>
@@ -1369,12 +1377,28 @@ const VIEWS = {
       navigator.clipboard?.writeText(JSON.stringify(JSON.parse(fx), null, 2) + "\n").then(
         () => toast("已复制测试数据，存进 tests/fixtures/adaptation/ 即可回放"), () => toast("复制失败，请用「复制诊断」"));
     });
+    // 不支持 asks for a note to members first (an inline field above the status switch).
+    const openNote = (id) => {
+      state.reportNote = id;
+      VIEWS.admin("local", tab).then(() => page.querySelector(`[data-report-note="${CSS.escape(id)}"] input`)?.focus());
+    };
     on("[data-report-status]", (el) => {
       if (el.getAttribute("aria-checked") === "true") return;
       const to = el.dataset.toStatus;
-      const word = { open: "已改回待处理", fixing: "已标记处理中", resolved: "已标记处理完成，碰到过的成员登录后会收到提示", ignored: "已忽略" }[to] || "已更新";
+      if (to === "ignored") return openNote(el.dataset.reportStatus);
+      state.reportNote = null;
+      const word = { open: "已改回待处理", fixing: "已标记处理中", resolved: "已标记已修好，碰到过的成员登录后会收到提示" }[to] || "已更新";
       act(`/api/admin/reports/${el.dataset.reportStatus}/status`, { status: to }, word);
     });
+    on("[data-report-note-edit]", (el) => openNote(el.dataset.reportNoteEdit));
+    on("[data-report-note-cancel]", () => { state.reportNote = null; VIEWS.admin("local", tab); });
+    page.querySelectorAll("[data-report-note]").forEach((form) => (form.onsubmit = (e) => {
+      e.preventDefault();
+      const note = form.elements.note.value.trim();
+      if (!note) return form.elements.note.focus();
+      state.reportNote = null;
+      act(`/api/admin/reports/${form.dataset.reportNote}/status`, { status: "ignored", note }, "已标记不支持，成员能看到这句说明");
+    }));
     on("[data-report-delete]", (el) => {
       if (state.reportOpen === el.dataset.reportDelete) state.reportOpen = null;
       act(`/api/admin/reports/${el.dataset.reportDelete}/delete`, {}, "已删除上报记录");
@@ -2225,9 +2249,10 @@ function progressBar(run) {
 
 // One answer-sheet cell says where a problem is: waiting (marker), being fixed (filling), fixed (inked), not
 // supported (dashed). Members get just that; the evidence and the work stay in 管理后台 · 适配上报.
+// The same four words on both sides: the admin panel, 适配进度 and the task history.
 const ADAPT_STATUS = {
-  open: ["waiting", "等待处理", "waiting"], fixing: ["running", "处理中", ""],
-  resolved: ["done", "已修好", "done"], ignored: ["skipped", "暂不支持", "stopped"],
+  open: ["waiting", "待处理", "waiting"], fixing: ["running", "处理中", ""],
+  resolved: ["done", "已修好", "done"], ignored: ["skipped", "不支持", "stopped"],
 };
 // "12-01 13:14". (Not named when: Chrome has a global when() of its own, and a missing helper would silently call it.)
 const shortTime = (t) => {
@@ -2264,7 +2289,7 @@ function adaptItem(r, withWhen = true) {
   const what = first ? [first.name, first.detail || first.label].filter(Boolean).join(" · ") : "";
   const more = (r.items?.length || 0) > 1 ? ` 等 ${r.items.length} 项` : "";
   return `<div class="adapt_item" data-key="${esc(r.id)}"><i class="cell ${cell}"></i>
-      <span class="t1">${esc(r.course_name)}<small>${esc(what + more)}</small></span>
+      <span class="t1">${esc(r.course_name)}<small>${esc(what + more)}</small>${r.status === "ignored" && r.note ? `<small class="adapt_note">${esc(r.note)}</small>` : ""}</span>
       <span class="state ${tone}">${word}</span>${withWhen ? `<span class="when">${ago(lastAt(r))}</span>` : ""}</div>`;
 }
 
@@ -2310,7 +2335,7 @@ function fixButtons(j, i) {
   // On a site the problem is already recorded: say where it is. A settled one links to 适配进度; an open one opens
   // the check, where a note can still be added. Locally (nothing recorded) it is the plain report button.
   const known = reportOf(j.issue_check?.fingerprint);
-  const word = known && { open: "已记录", fixing: "适配中", resolved: "已修好", ignored: "暂不支持" }[known.status];
+  const word = known && ADAPT_STATUS[known.status]?.[1];
   const issueBtn = !(state.issueReport && j.issue_check?.items?.length) ? ""
     : word && (known.status === "resolved" || known.status === "ignored") ? `<button class="btn small" data-go="#/adapt">${word}</button>`
     : `<button class="btn small" data-history-issue="${i}">${word || (j.issue_check.reported ? "已上报" : "上报问题")}</button>`;

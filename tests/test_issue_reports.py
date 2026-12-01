@@ -560,7 +560,7 @@ class IssueReportStorageAndSettingsTest(unittest.TestCase):
             self.assertEqual(rows[0]["reporter_count"], 3)
 
             # Ignored stays ignored when reported again
-            accounts.set_issue_report_status(res1["id"], "ignored")
+            accounts.set_issue_report_status(res1["id"], "ignored", "需要在平台手动完成")
             accounts.submit_issue_report(self._sample_check(job_id="j4"), uid="u4", username="dave")
             self.assertEqual(accounts.issue_reports()[0]["status"], "ignored")
 
@@ -615,7 +615,7 @@ class IssueReportStorageAndSettingsTest(unittest.TestCase):
             accounts.submit_issue_report(self._sample_check(job_id="j5"), uid="u3", username="carol", source="auto")
             self.assertEqual(accounts.issue_reports()[0]["status"], "open")
 
-            accounts.set_issue_report_status(auto1["id"], "ignored")
+            accounts.set_issue_report_status(auto1["id"], "ignored", "需要在平台手动完成")
             accounts.submit_issue_report(self._sample_check(job_id="j6"), uid="u4", username="dave", source="auto")
             self.assertEqual(accounts.issue_reports()[0]["status"], "ignored")
 

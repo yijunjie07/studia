@@ -26,10 +26,12 @@ NO_PASSWORD = "!"  # sentinel for OAuth-only accounts; never matches check_passw
 SESSION_TTL = 7 * 86400
 INVITE_TTL = 7 * 86400
 RESET_TTL = 30 * 60
-# open → fixing (someone is on it) → resolved; or ignored. Every change is kept in the report's timeline,
-# which members see on their「适配进度」page.
+# 待处理 open → 处理中 fixing → 已修好 resolved; or 不支持 ignored (we won't adapt it), which always carries a
+# note telling members what to do instead. Every change is kept in the report's timeline, which members see
+# on their「适配进度」page.
 ISSUE_REPORT_STATUSES = ("open", "fixing", "resolved", "ignored")
 MAX_REPORT_TIMELINE = 30
+MAX_MEMBER_NOTE = 120
 ISSUE_REPORT_SOURCES = ("auto", "manual")
 MAX_REPORT_REPORTERS = 50
 
@@ -511,14 +513,25 @@ class Accounts:
     @classmethod
     def _public_timeline(cls, row):
         found = {"status": "open", "at": row["created"], "event": "found"}
-        return [found] + [{key: entry[key] for key in ("status", "at", "event") if key in entry} for entry in cls._timeline(row)]
+        return [found] + [{key: entry[key] for key in ("status", "at", "event", "note") if key in entry}
+                          for entry in cls._timeline(row)]
 
     @classmethod
-    def _timeline_with(cls, row, status, at, event=None):
+    def _timeline_with(cls, row, status, at, event=None, note=""):
         entry = {"status": status, "at": at}
         if event:
             entry["event"] = event
+        if note:
+            entry["note"] = note
         return json.dumps((cls._timeline(row) + [entry])[-MAX_REPORT_TIMELINE:], ensure_ascii=False)
+
+    @classmethod
+    def _member_note(cls, row):
+        """The explanation members see for a 不支持 report: the latest one given with that status."""
+        if row["status"] != "ignored":
+            return ""
+        return next((str(entry.get("note") or "") for entry in reversed(cls._timeline(row))
+                     if entry.get("status") == "ignored"), "")
 
     @staticmethod
     def _reporter_key(entry):
@@ -777,19 +790,23 @@ class Accounts:
         ))
         return items
 
-    def set_issue_report_status(self, report_id, status):
+    def set_issue_report_status(self, report_id, status, note=""):
+        """Move a report along; 不支持 needs a note for members (sending it again with a new note edits it)."""
         if status not in ISSUE_REPORT_STATUSES:
-            raise AccountError("上报状态只能是待处理、处理中、已处理或已忽略")
+            raise AccountError("状态只能是待处理、处理中、已修好或不支持")
+        note = self._clean_note(note)[:MAX_MEMBER_NOTE] if status == "ignored" else ""
+        if status == "ignored" and not note:
+            raise AccountError("设为不支持时，请写一句给成员的说明")
         with self.transaction():
             row = self.db.execute("SELECT * FROM issue_reports WHERE id = ?", (str(report_id or ""),)).fetchone()
             if row is None:
                 raise AccountError("这条上报记录不存在")
-            if row["status"] == status:
+            if row["status"] == status and note == self._member_note(row):
                 return
             now = time.time()
             self.db.execute(
                 "UPDATE issue_reports SET status = ?, timeline_json = ?, updated = ? WHERE id = ?",
-                (status, self._timeline_with(row, status, now), now, row["id"]),
+                (status, self._timeline_with(row, status, now, note=note), now, row["id"]),
             )
 
     def member_issue_reports(self, uid):
@@ -816,6 +833,7 @@ class Accounts:
                 "platform": row["platform"],
                 "course_name": row["course_name"],
                 "status": row["status"],
+                "note": self._member_note(row),  # what to do instead, for 不支持
                 "timeline": self._public_timeline(row),
                 "items": items,
                 "reported": entry.get("source") == "manual",

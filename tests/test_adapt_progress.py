@@ -9,6 +9,7 @@ from core.issue_check import build_issue_check, make_finding
 from tests.test_issue_reports import StudiaJobCheckAndHostedFlowTest
 from web.accounts import AccountError, Accounts
 from web.hosting import HostedAccess, Hub
+from web.server import HttpError
 
 run_stub_job = StudiaJobCheckAndHostedFlowTest._run_stub_job
 
@@ -59,6 +60,23 @@ class ReportTimelineTest(unittest.TestCase):
         self.assertFalse(any(r["reported"] for r in bob))
         self.assertEqual(self.accounts.member_issue_reports(""), [])
 
+    def test_not_supported_needs_a_note_that_members_see_and_that_can_be_edited(self):
+        rid = self.accounts.submit_issue_report(check(), uid="u1", username="alice", source="auto")["id"]
+        with self.assertRaises(AccountError):
+            self.accounts.set_issue_report_status(rid, "ignored")
+        with self.assertRaises(AccountError):
+            self.accounts.set_issue_report_status(rid, "ignored", "   ")
+        self.accounts.set_issue_report_status(rid, "ignored", "附件作业需要在平台上传文件")
+        self.accounts.set_issue_report_status(rid, "ignored", "附件作业需要在平台上传文件")  # unchanged: no new entry
+        self.accounts.set_issue_report_status(rid, "ignored", "请在平台的「作业」页上传附件")
+        [mine] = self.accounts.member_issue_reports("u1")
+        self.assertEqual((mine["status"], mine["note"]), ("ignored", "请在平台的「作业」页上传附件"))
+        self.assertEqual([(e["status"], e.get("note")) for e in mine["timeline"]],
+                         [("open", None), ("ignored", "附件作业需要在平台上传文件"), ("ignored", "请在平台的「作业」页上传附件")])
+        self.accounts.set_issue_report_status(rid, "fixing", "不会记下")
+        [mine] = self.accounts.member_issue_reports("u1")
+        self.assertEqual((mine["status"], mine["note"]), ("fixing", ""))
+        self.assertNotIn("不会记下", json.dumps(mine, ensure_ascii=False))
 
 class MemberProgressTest(unittest.TestCase):
     def test_my_reports_lists_own_problems_with_how_to_retry_and_remembers_the_notice(self):
@@ -79,6 +97,9 @@ class MemberProgressTest(unittest.TestCase):
             self.assertEqual((report["status"], report["reported"], report["course_name"]), ("open", False, "大学英语"))
 
             ctx_admin = {"app": hub.app(admin_id), "user": hub.accounts.user(admin_id), "session": {"csrf": "c"}, "token": "t"}
+            with self.assertRaises(HttpError) as missing:
+                access.private(req, "POST", "/api/admin/reports/%s/status" % report["id"], {}, {"status": "ignored"}, ctx_admin)
+            self.assertEqual(missing.exception.status, 400)
             for status in ("fixing", "resolved"):
                 access.private(req, "POST", "/api/admin/reports/%s/status" % report["id"], {}, {"status": status}, ctx_admin)
             fixed = access.private(req, "GET", "/api/my/reports", {}, {}, ctx)["reports"][0]

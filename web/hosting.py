@@ -1308,7 +1308,10 @@ class HostedAccess:
             return {"reports": reports, "gaps": summarize_issue_gaps(reports), "enabled": hub.issue_report()}
         match = re.fullmatch(r"/api/admin/reports/([\w-]+)/status", path)
         if method == "POST" and match:
-            hub.accounts.set_issue_report_status(match[1], str(body.get("status") or ""))
+            try:
+                hub.accounts.set_issue_report_status(match[1], str(body.get("status") or ""), str(body.get("note") or ""))
+            except AccountError as exc:
+                raise HttpError(400, str(exc))
             return {"ok": True}
         match = re.fullmatch(r"/api/admin/reports/([\w-]+)/delete", path)
         if method == "POST" and match:
