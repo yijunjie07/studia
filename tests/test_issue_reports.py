@@ -370,6 +370,58 @@ class IssueReportStorageAndSettingsTest(unittest.TestCase):
             accounts.submit_issue_report(self._sample_check(job_id="j6"), uid="u4", username="dave", source="auto")
             self.assertEqual(accounts.issue_reports()[0]["status"], "ignored")
 
+    def test_same_user_retries_and_repeated_manual_reports_collapse_into_one_reporter_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            accounts = Accounts(directory)
+            # Replay: Suiyue runs 3 failing jobs, clicks manual report on the first two; cc runs 1 failing job.
+            accounts.submit_issue_report(self._sample_check(job_id="j1"), uid="u1", username="Suiyue", source="auto")
+            accounts.submit_issue_report(self._sample_check(job_id="j1"), uid="u1", username="Suiyue", note="第67题报错", source="manual")
+            accounts.submit_issue_report(self._sample_check(job_id="j2"), uid="u1", username="Suiyue", source="auto")
+            dup_manual = accounts.submit_issue_report(self._sample_check(job_id="j2"), uid="u1", username="Suiyue", note="", source="manual")
+            self.assertTrue(dup_manual["already_reported"])
+            accounts.submit_issue_report(self._sample_check(job_id="j3"), uid="u1", username="Suiyue", source="auto")
+            accounts.submit_issue_report(self._sample_check(job_id="j4"), uid="u2", username="cc", source="auto")
+
+            row = accounts.issue_reports()[0]
+            self.assertEqual(row["report_count"], 4)
+            self.assertEqual(row["reporter_count"], 2)
+            self.assertEqual(row["manual_count"], 1)
+            self.assertEqual(len(row["reporters"]), 2)
+            by_name = {r["username"]: r for r in row["reporters"]}
+            self.assertEqual(by_name["Suiyue"]["source"], "manual")
+            self.assertEqual(by_name["Suiyue"]["count"], 3)
+            self.assertEqual(by_name["Suiyue"]["note"], "第67题报错")
+            self.assertEqual(by_name["cc"]["source"], "auto")
+            self.assertEqual(by_name["cc"]["count"], 1)
+
+    def test_legacy_duplicate_reporters_in_db_merge_on_read(self):
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            accounts = Accounts(directory)
+            created = accounts.submit_issue_report(self._sample_check(job_id="j1"), uid="u1", username="Suiyue", source="auto")
+            legacy = [
+                {"uid": "u2", "username": "cc", "job_id": "j4", "at": 400.0, "note": "", "source": "auto"},
+                {"uid": "u1", "username": "Suiyue", "job_id": "j3", "at": 300.0, "note": "", "source": "auto"},
+                {"uid": "u1", "username": "Suiyue", "job_id": "j2", "at": 200.0, "note": "旧备注", "source": "manual"},
+                {"uid": "u1", "username": "Suiyue", "job_id": "j1", "at": 100.0, "note": "", "source": "manual"},
+            ]
+            with accounts.transaction():
+                accounts.db.execute(
+                    "UPDATE issue_reports SET report_count = 4, source = 'manual', reporters_json = ? WHERE id = ?",
+                    (json.dumps(legacy, ensure_ascii=False), created["id"]),
+                )
+            row = accounts.issue_reports()[0]
+            self.assertEqual(row["report_count"], 4)
+            self.assertEqual(row["reporter_count"], 2)
+            self.assertEqual(len(row["reporters"]), 2)
+            self.assertEqual(row["reporters"][0]["username"], "cc")
+            self.assertEqual(row["reporters"][0]["count"], 1)
+            self.assertEqual(row["reporters"][1]["username"], "Suiyue")
+            self.assertEqual(row["reporters"][1]["source"], "manual")
+            self.assertEqual(row["reporters"][1]["count"], 3)
+            self.assertEqual(row["reporters"][1]["at"], 300.0)
+            self.assertEqual(row["reporters"][1]["note"], "旧备注")
+
 
 class StudiaJobCheckAndHostedFlowTest(unittest.TestCase):
     def _run_stub_job(self, app, target, *, findings=None, state_cancel=False):

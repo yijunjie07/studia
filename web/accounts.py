@@ -496,15 +496,84 @@ class Accounts:
         except (ValueError, TypeError):
             return default
 
+    @staticmethod
+    def _reporter_key(entry):
+        return str(entry.get("uid") or entry.get("username") or "")
+
+    @staticmethod
+    def _reporter_count(entry):
+        try:
+            return max(1, int(entry.get("count") or 1))
+        except (TypeError, ValueError):
+            return 1
+
+    @staticmethod
+    def _reporter_job_ids(entry):
+        raw = entry.get("job_ids")
+        ids = [str(x) for x in raw if x] if isinstance(raw, list) else []
+        jid = str(entry.get("job_id") or "")
+        if jid and jid not in ids:
+            ids.append(jid)
+        return ids[-20:]
+
+    @classmethod
+    def _merge_reporters(cls, reporters):
+        """Keep at most one row per member: sticky manual flag, latest timestamp, summed hit count."""
+        merged = []
+        by_key = {}
+        for raw in reporters or ():
+            if not isinstance(raw, dict):
+                continue
+            key = cls._reporter_key(raw)
+            if not key:
+                continue
+            count = cls._reporter_count(raw)
+            source = str(raw.get("source") or "manual")
+            if source not in ISSUE_REPORT_SOURCES:
+                source = "manual"
+            at = raw.get("at")
+            note = str(raw.get("note") or "")
+            job_ids = cls._reporter_job_ids(raw)
+            existing = by_key.get(key)
+            if existing is None:
+                item = {
+                    "uid": str(raw.get("uid") or ""),
+                    "username": str(raw.get("username") or "成员")[:64],
+                    "job_id": str(raw.get("job_id") or (job_ids[-1] if job_ids else "")),
+                    "job_ids": job_ids,
+                    "count": count,
+                    "at": at,
+                    "note": note,
+                    "source": source,
+                }
+                by_key[key] = item
+                merged.append(item)
+            else:
+                existing["count"] += count
+                if source == "manual":
+                    existing["source"] = "manual"
+                if at is not None and (existing["at"] is None or float(at) > float(existing["at"])):
+                    existing["at"] = at
+                    if raw.get("job_id"):
+                        existing["job_id"] = str(raw["job_id"])
+                    if note:
+                        existing["note"] = note
+                elif not existing["note"] and note:
+                    existing["note"] = note
+                for jid in job_ids:
+                    if jid not in existing["job_ids"]:
+                        existing["job_ids"].append(jid)
+                existing["job_ids"] = existing["job_ids"][-20:]
+        return merged
+
     @classmethod
     def _report_public(cls, row):
-        reporters = cls._parse_json(row["reporters_json"], [])
+        reporters = cls._merge_reporters(cls._parse_json(row["reporters_json"], []))
         payload = cls._parse_json(row["payload_json"], {})
-        distinct_uids = {entry.get("uid") or entry.get("username") for entry in reporters if isinstance(entry, dict)}
         manual_uids = {
-            entry.get("uid") or entry.get("username")
+            cls._reporter_key(entry)
             for entry in reporters
-            if isinstance(entry, dict) and (entry.get("source") or "manual") == "manual"
+            if (entry.get("source") or "manual") == "manual"
         }
         public_reporters = [
             {
@@ -512,8 +581,9 @@ class Accounts:
                 "at": entry.get("at"),
                 "note": str(entry.get("note") or ""),
                 "source": str(entry.get("source") or "manual"),
+                "count": cls._reporter_count(entry),
             }
-            for entry in reporters if isinstance(entry, dict)
+            for entry in reporters
         ]
         raw_source = row["source"] if "source" in row.keys() else None
         source = raw_source if raw_source in ISSUE_REPORT_SOURCES else ("manual" if manual_uids else "auto")
@@ -531,7 +601,7 @@ class Accounts:
             "source": source,
             "manual_count": len(manual_uids),
             "report_count": int(row["report_count"] or 1),
-            "reporter_count": max(1, len(distinct_uids)),
+            "reporter_count": max(1, len(reporters)),
             "reporters": public_reporters,
             "payload": payload,
             "created": row["created"],
@@ -559,6 +629,8 @@ class Accounts:
             "uid": str(uid or ""),
             "username": str(username or "成员")[:64],
             "job_id": job_id,
+            "job_ids": [job_id] if job_id else [],
+            "count": 1,
             "at": now,
             "note": clean_note,
             "source": source,
@@ -590,33 +662,36 @@ class Accounts:
                     "source": source,
                 }
 
-            reporters = [r for r in self._parse_json(existing["reporters_json"], []) if isinstance(r, dict)]
-            dup = next(
-                (r for r in reporters
-                 if r.get("uid") == entry["uid"] and ((job_id and r.get("job_id") == job_id)
-                                                      or (not job_id and now - float(r.get("at") or 0) < 60))),
-                None,
+            reporters = self._merge_reporters(self._parse_json(existing["reporters_json"], []))
+            entry_key = self._reporter_key(entry)
+            same_user = next((r for r in reporters if self._reporter_key(r) == entry_key), None)
+            same_job = (
+                same_user is not None
+                and (
+                    (job_id and job_id in same_user["job_ids"])
+                    or (not job_id and now - float(same_user.get("at") or 0) < 60)
+                )
             )
             report_count = int(existing["report_count"] or 1)
             status = existing["status"]
             row_source = existing["source"] if existing["source"] in ISSUE_REPORT_SOURCES else "manual"
-            if dup is not None:
-                dup_source = dup.get("source") or "manual"
+            if same_job:
+                dup_source = same_user.get("source") or "manual"
                 if source == "manual" and dup_source == "auto":
-                    dup["source"] = "manual"
-                    dup["at"] = now
+                    same_user["source"] = "manual"
+                    same_user["at"] = now
                     if clean_note:
-                        dup["note"] = clean_note
-                    reporters.remove(dup)
-                    reporters.insert(0, dup)
+                        same_user["note"] = clean_note
+                    reporters.remove(same_user)
+                    reporters.insert(0, same_user)
                     row_source = "manual"
                     if status == "resolved":
                         status = "open"
                     already_reported = False
                 else:
                     if source == "manual" and clean_note:
-                        dup["note"] = clean_note
-                        dup["at"] = now
+                        same_user["note"] = clean_note
+                        same_user["at"] = now
                     already_reported = True
             else:
                 report_count += 1
@@ -625,19 +700,23 @@ class Accounts:
                     status = "open"
                 if source == "manual":
                     row_source = "manual"
-                    reporters.insert(0, entry)
-                    del reporters[MAX_REPORT_REPORTERS:]
+                if same_user is not None:
+                    same_user["count"] = self._reporter_count(same_user) + 1
+                    same_user["at"] = now
+                    if job_id:
+                        same_user["job_id"] = job_id
+                        if job_id not in same_user["job_ids"]:
+                            same_user["job_ids"] = (same_user["job_ids"] + [job_id])[-20:]
+                    if source == "manual":
+                        same_user["source"] = "manual"
+                        if clean_note:
+                            same_user["note"] = clean_note
+                    reporters.remove(same_user)
+                    reporters.insert(0, same_user)
                 else:
-                    # Keep at most one auto-detected row per user so retries increment hit counts without flooding.
-                    prior_auto = next(
-                        (r for r in reporters if r.get("uid") == entry["uid"] and r.get("source") == "auto"),
-                        None,
-                    )
-                    if prior_auto is not None:
-                        reporters.remove(prior_auto)
                     reporters.insert(0, entry)
                     del reporters[MAX_REPORT_REPORTERS:]
-            distinct_uids = {r.get("uid") or r.get("username") for r in reporters}
+            distinct_uids = {self._reporter_key(r) for r in reporters}
             self.db.execute(
                 "UPDATE issue_reports SET course_name = ?, course_type = ?, course_kind = ?, "
                 "headline = ?, status = ?, source = ?, report_count = ?, reporters_json = ?, payload_json = ?, updated = ? "

@@ -4,7 +4,10 @@ import unittest
 
 from core.auth import PlatformUnavailable
 from core.task_capabilities import task_availability
-from zhs.answer import ZHSAnswerRunner, catalog, catalog_shared, encode, exam_entry_check, prepare_shared
+from zhs.answer import (
+    ZHSAnswerRunner, catalog, catalog_shared, encode, exam_entry_check,
+    prepare_shared, prepare_shared_items,
+)
 from zhs.api import CaptchaRequired, ZHSApiError
 
 
@@ -17,6 +20,35 @@ def shared_question(eid, kind=1, name="1+1=?", options=None):
     if options is None:
         options = [{"id": 101, "content": "1"}, {"id": 102, "content": "2"}]
     return {"eid": eid, "name": name, "questionType": kind, "questionOptions": options}
+
+
+_DEFAULT_CHILDREN = object()
+
+
+def shared_cloze_question(eid="p1", name="<p>阅读材料：国防是国家生存与发展的安全保障。</p>",
+                          children=_DEFAULT_CHILDREN, **extra):
+    if children is _DEFAULT_CHILDREN:
+        children = [
+            {"id": 601, "eid": "c1", "name": "<p>材料体现的国防地位是？</p>",
+             "questionType": {"id": 1, "name": "单选题"},
+             "questionOptions": [{"id": 201, "content": "安全保障"}, {"id": 202, "content": "次要环节"}]},
+            {"id": 602, "eid": "c2", "name": "<p>国防关系到哪些方面？</p>",
+             "questionType": {"id": 2, "name": "多选题"},
+             "questionOptions": [{"id": 301, "content": "国家生存"}, {"id": 302, "content": "国家发展"},
+                                 {"id": 303, "content": "个人娱乐"}]},
+        ]
+    row = {
+        "id": 600,
+        "eid": eid,
+        "name": name,
+        "questionType": {"id": 9, "name": "阅读理解（选择）/完型填空"},
+        "questionOptions": [],
+        "questionDatas": [],
+        "listenData": None,
+        "questionChildrens": children,
+    }
+    row.update(extra)
+    return row
 
 
 class FakeAI:
@@ -182,6 +214,72 @@ class PrepareSharedTest(unittest.TestCase):
                          "102,101")
         fill = prepare_shared(shared_question("e3", kind=3, options=[{}, {}]))
         self.assertEqual(encode(fill, ["x", "y"], fill_sep="/"), ["x/y"])
+
+
+class PrepareSharedItemsTest(unittest.TestCase):
+    def test_type_9_expands_single_and_multi_children_with_parent_context(self):
+        items = prepare_shared_items(shared_cloze_question())
+        self.assertEqual(len(items), 2)
+        first_raw, first = items[0]
+        second_raw, second = items[1]
+        self.assertEqual(first_raw["eid"], "c1")
+        self.assertEqual(first["qid"], "c1")
+        self.assertEqual(first["kind"], 1)
+        self.assertEqual(first["public"]["type"], "单选题")
+        self.assertEqual(first["public"]["title"], "材料体现的国防地位是？")
+        self.assertEqual(first["public"]["context"], "阅读材料：国防是国家生存与发展的安全保障。")
+        self.assertEqual(second_raw["eid"], "c2")
+        self.assertEqual(second["qid"], "c2")
+        self.assertEqual(second["kind"], 2)
+        self.assertEqual(second["public"]["type"], "多选题")
+        self.assertEqual(second["public"]["context"], "阅读材料：国防是国家生存与发展的安全保障。")
+
+    def test_type_9_child_empty_name_uses_numbered_fallback(self):
+        raw = shared_cloze_question(children=[
+            {"eid": "c1", "name": "", "questionType": {"id": 1, "name": "单选题"},
+             "questionOptions": [{"id": 1, "content": "甲"}, {"id": 2, "content": "乙"}]},
+            {"eid": "c2", "name": "<p>&nbsp;</p>", "questionType": {"id": 1, "name": "单选题"},
+             "questionOptions": [{"id": 3, "content": "丙"}, {"id": 4, "content": "丁"}]},
+        ])
+        items = prepare_shared_items(raw)
+        self.assertEqual([prep["public"]["title"] for _, prep in items], ["第 1 小题", "第 2 小题"])
+        self.assertTrue(all(prep["public"]["context"] for _, prep in items))
+
+    def test_type_9_child_media_still_rejected(self):
+        raw = shared_cloze_question(children=[
+            {"eid": "c1", "name": '<img src="a.png">', "questionType": {"id": 1, "name": "单选题"},
+             "questionOptions": [{"id": 1, "content": "甲"}, {"id": 2, "content": "乙"}]},
+        ])
+        with self.assertRaisesRegex(ValueError, "图片或音视频"):
+            prepare_shared_items(raw)
+
+    def test_type_9_rejects_empty_children(self):
+        for bad in ([], None, "bad"):
+            with self.subTest(children=bad):
+                with self.assertRaisesRegex(ValueError, "子题"):
+                    prepare_shared_items(shared_cloze_question(children=bad))
+
+    def test_type_9_rejects_unsupported_child_type(self):
+        for child_kind in (3, 4, 14):
+            with self.subTest(child_kind=child_kind):
+                raw = shared_cloze_question(children=[
+                    {"eid": "c1", "name": "子题", "questionType": {"id": child_kind, "name": "其他"},
+                     "questionOptions": [{"id": 1, "content": "甲"}, {"id": 2, "content": "乙"}]},
+                ])
+                with self.assertRaisesRegex(ValueError, "第 1 小题.*暂不支持题型 %d" % child_kind):
+                    prepare_shared_items(raw)
+
+    def test_type_9_rejects_parent_media_attachments_or_empty_stem(self):
+        cases = [
+            shared_cloze_question(name=""),
+            shared_cloze_question(name='<p>看图<img src="x.png"></p>'),
+            shared_cloze_question(questionDatas=[{"url": "https://x/a.pdf", "suffix": "pdf"}]),
+            shared_cloze_question(listenData={"url": "https://x/a.mp3"}),
+        ]
+        for raw in cases:
+            with self.subTest(raw=raw.get("name")):
+                with self.assertRaises(ValueError):
+                    prepare_shared_items(raw)
 
 
 class SharedHomeworkFlowTest(unittest.TestCase):
@@ -371,6 +469,44 @@ class SharedExamFlowTest(unittest.TestCase):
         self.assertEqual(result["status"], "error")
         self.assertIn("身份验证", result["message"])
         self.assertNotIn("shared_do_exam", client.names())
+
+    def test_exam_with_type_9_saves_children_and_submits_top_level_count(self):
+        client = FakeSharedClient([
+            shared_question("e1"),
+            shared_cloze_question("p1"),
+        ])
+        ai = FakeAI(["B", "A", ["A", "B"]])
+        run = ZHSAnswerRunner(client, ai, auto_submit=True,
+                              sleep=lambda seconds: None, rng=FixedRng(), max_workers=1)
+        result = run.run_paper(COURSE, exam_item(), 2)
+        self.assertEqual(result["status"], "submitted", result)
+        self.assertEqual(len(ai.asked), 3)
+        self.assertNotIn("context", ai.asked[0])
+        self.assertEqual(ai.asked[1]["context"], "阅读材料：国防是国家生存与发展的安全保障。")
+        self.assertEqual(ai.asked[2]["context"], "阅读材料：国防是国家生存与发展的安全保障。")
+        saved = [call["item"] for call in client.call("shared_save_answer")]
+        self.assertEqual([item["eid"] for item in saved], ["e1", "c1", "c2"])
+        self.assertEqual([item["questionType"] for item in saved], [1, 1, 2])
+        self.assertEqual([item["answer"] for item in saved], ["102", "201", "301,302"])
+        # achieveCount tracks top-level problemNum (2), not expanded child count (3).
+        self.assertEqual(client.call("shared_submit_exam"), [2])
+
+    def test_shared_parse_failure_aborts_before_calling_ai(self):
+        client = FakeSharedClient([
+            shared_question("e1"),
+            shared_cloze_question("p1", children=[
+                {"eid": "c1", "name": "简答子题", "questionType": {"id": 4, "name": "问答题"},
+                 "questionOptions": []},
+            ]),
+        ])
+        ai = FakeAI(["B"])
+        result = runner(client, ai).run_paper(COURSE, exam_item(), 2)
+        self.assertEqual(result["status"], "error")
+        self.assertIn("第 2 题第 1 小题", result["message"])
+        self.assertIn("暂不支持题型 4", result["message"])
+        self.assertEqual(ai.asked, [])
+        self.assertNotIn("shared_save_answer", client.names())
+        self.assertNotIn("shared_submit_exam", client.names())
 
 
 

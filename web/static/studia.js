@@ -1105,6 +1105,7 @@ const VIEWS = {
           ${(r.reporters || []).length ? `<div class="report_subhead">成员（${r.reporter_count} 人 · ${r.report_count} 次）</div>
             <div class="report_people">${r.reporters.slice(0, 10).map((u) => `<div class="report_person"><b>${esc(u.username)}</b>
               ${u.source === "auto" ? "" : '<span class="pill blue">上报</span>'}
+              ${u.count > 1 ? `<span class="when">${u.count} 次</span>` : ""}
               <span class="when">${u.at ? ago(u.at) : ""}</span>${u.note ? `<span class="report_note">${esc(u.note)}</span>` : ""}</div>`).join("")}</div>` : ""}
           ${logs.length ? `<div class="report_subhead">日志</div>
             <div class="report_logs">${logs.slice(0, 12).map((l) => `<div class="line ${l.level === "error" ? "err" : l.level === "warn" ? "warn" : ""}">

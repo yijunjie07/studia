@@ -35,6 +35,8 @@ class AnswerMemory:
                               for option in public.get("options") or []),
             "blanks": prepared.get("blank_count") or 0,
         }
+        if public.get("context"):
+            payload["context"] = public["context"]
         if prepared.get("scope"):
             # Scoped to one course (see Scoped).
             payload["scope"] = prepared["scope"]

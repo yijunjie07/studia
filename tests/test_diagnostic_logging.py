@@ -363,6 +363,74 @@ class ZhsDiagnosticLoggingTest(unittest.TestCase):
         self.assertIn("暂不支持题型 9", warnings)
         self.assertIn("附件上传题", warnings)
 
+    def test_zhs_parse_failure_keeps_question_type_name_before_extra_keys_when_sanitized(self):
+        from core.issue_check import _sanitize_logs
+        from tests.test_zhs_shared_answer import FakeSharedClient, COURSE, exam_item
+
+        client = FakeSharedClient([{
+            "id": 999,
+            "parentId": None,
+            "eid": "d0D6cRJGwAnp95Hel4+MoA==",
+            "name": "听力题材料",
+            "questionType": {"id": 10, "name": "听力理解题"},
+            "listenId": 1,
+            "listenData": {"url": "https://example.com/a.mp3"},
+            "questionOptions": [],
+            "questionDatas": [],
+            "questionChildrens": [],
+            "questionScore": 10,
+            "comments": None,
+            "result": None,
+            "source": 1,
+            "isFrame": 0,
+        }])
+        runner = ZHSAnswerRunner(client, Mock(), auto_submit=True, sleep=lambda _: None)
+        log, handler = _capture("zhs.answer")
+        try:
+            result = runner.run_paper(
+                dict(COURSE, courseName="军事理论-综合版"),
+                dict(exam_item(), name="军事理论-综合版教程考试"),
+                2,
+            )
+        finally:
+            log.removeHandler(handler)
+
+        self.assertEqual(result["status"], "error")
+        self.assertIn("暂不支持题型 10", result["message"])
+        parse_line = next(r.getMessage() for r in handler.records if "解析失败" in r.getMessage())
+        sanitized = _sanitize_logs([{"time": "13:14", "level": "warn", "text": parse_line}])
+        self.assertIn("题型名=听力理解题", sanitized[0]["text"])
+        self.assertIn("题干=听力题材料", sanitized[0]["text"])
+
+    def test_zhs_parse_failure_cleans_html_and_truncates_long_stem(self):
+        from core.issue_check import _sanitize_logs
+        from tests.test_zhs_shared_answer import FakeSharedClient, COURSE, exam_item
+
+        long_stem = "<p>阅读下面关于现代国防建设的材料，回答相关问题：" + ("军事理论" * 25) + "</p>"
+        client = FakeSharedClient([{
+            "id": 999,
+            "eid": "e999",
+            "name": long_stem,
+            "questionType": {"id": 10, "name": "听力理解题"},
+            "questionOptions": [],
+            "questionDatas": [],
+            "questionChildrens": [],
+        }])
+        runner = ZHSAnswerRunner(client, Mock(), auto_submit=True, sleep=lambda _: None)
+        log, handler = _capture("zhs.answer")
+        try:
+            runner.run_paper(dict(COURSE, courseName="军事理论-综合版"),
+                             dict(exam_item(), name="军事理论-综合版教程考试"), 2)
+        finally:
+            log.removeHandler(handler)
+
+        parse_line = next(r.getMessage() for r in handler.records if "解析失败" in r.getMessage())
+        self.assertNotIn("<p>", parse_line)
+        self.assertIn("题干=阅读下面关于现代国防建设的材料", parse_line)
+        sanitized = _sanitize_logs([{"time": "13:14", "level": "warn", "text": parse_line}])[0]["text"]
+        self.assertIn("题型名=听力理解题", sanitized)
+        self.assertIn("题干=阅读下面关于现代国防建设的材料", sanitized)
+
     def test_zhs_catalog_ai_warnings_include_course_name(self):
         client = Mock()
         client.ai_course_basic.return_value = {

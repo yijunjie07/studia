@@ -98,6 +98,16 @@ class MemoryStoreTest(unittest.TestCase):
         self.assertEqual(AnswerMemory.key(forward), AnswerMemory.key(reverse))
         self.assertNotEqual(AnswerMemory.key(forward), AnswerMemory.key(other))
 
+    def test_key_includes_parent_context_without_changing_plain_question_keys(self):
+        plain = prepare(raw_question(1, content="第 1 小题", options=[
+            {"id": 1, "content": "甲"}, {"id": 2, "content": "乙"}]))
+        with_empty_context = {**plain, "public": {**plain["public"], "context": ""}}
+        with_a = {**plain, "public": {**plain["public"], "context": "材料甲"}}
+        with_b = {**plain, "public": {**plain["public"], "context": "材料乙"}}
+        self.assertEqual(AnswerMemory.key(plain), AnswerMemory.key(with_empty_context))
+        self.assertNotEqual(AnswerMemory.key(plain), AnswerMemory.key(with_a))
+        self.assertNotEqual(AnswerMemory.key(with_a), AnswerMemory.key(with_b))
+
     def test_round_trip_and_permissions(self):
         memory = AnswerMemory(self.path)
         question = prepared()
@@ -382,6 +392,47 @@ class ReuseFlowTest(unittest.TestCase):
                                  "questionOptions": [{"id": 101, "content": "1"},
                                                      {"id": 102, "content": "2"}]})
         self.assertEqual(memory.lookup(shared), {"correct": None, "wrong": []})
+
+    def test_shared_homework_type_9_remembers_and_reuses_child_answers(self):
+        from zhs.answer import prepare_shared_items
+        from tests.test_zhs_shared_answer import FakeSharedClient, homework_item, shared_cloze_question
+        memory = in_course(AnswerMemory(self.path), "shared/3")
+        cloze = shared_cloze_question("p1", children=[
+            {"id": 601, "eid": "c1", "name": "", "questionType": {"id": 1, "name": "单选题"},
+             "questionOptions": [{"id": 201, "content": "安全保障"}, {"id": 202, "content": "次要环节"}]},
+            {"id": 602, "eid": "c2", "name": "", "questionType": {"id": 1, "name": "单选题"},
+             "questionOptions": [{"id": 301, "content": "甲"}, {"id": 302, "content": "乙"}]},
+        ])
+
+        class SharedClient(FakeSharedClient):
+            def shared_look_homework(self, recruit_id, stu_exam_id, exam_id, school_id,
+                                     course_id):
+                self._record("shared_look_homework")
+                return {"examBase": {"workExamParts": [{"questionDtos": [cloze]}]}}
+
+            def shared_answer_info(self, recruit_id, stu_exam_id, exam_id, school_id,
+                                   course_id, question_ids):
+                self._record("shared_answer_info", question_ids)
+                return {"601": {"isCurrent": "1", "answer": "201"},
+                        "602": {"isCurrent": "0", "answer": "301"}}
+
+        course = {"courseName": "共享课", "zhs": {"kind": "shared", "recruitId": 9, "courseId": 3}}
+        client = SharedClient([cloze])
+        result = runner(client, FakeAI(["A", "A"]), memory).run_paper(course, homework_item(), 1)
+        self.assertEqual(result["status"], "submitted", result)
+        self.assertEqual(client.call("shared_answer_info"), [[601, 602]])
+        prepared_children = [prep for _, prep in prepare_shared_items(cloze)]
+        self.assertEqual(memory.lookup(prepared_children[0])["correct"], ["安全保障"])
+        self.assertEqual(memory.lookup(prepared_children[1])["wrong"], [["甲"]])
+
+        # Re-answering reuses confirmed child 1 and eliminates wrong option for child 2 without AI.
+        again = SharedClient([cloze])
+        ai = FakeAI([])
+        result2 = runner(again, ai, memory, auto_submit=False).run_paper(course, homework_item(), 1)
+        self.assertEqual(result2["status"], "preview", result2)
+        self.assertEqual(ai.asked, [])
+        saved = [call["item"] for call in again.call("shared_save_answer")]
+        self.assertEqual([item["answer"] for item in saved], ["201", "302"])
 
 
 class MemoryPathTest(unittest.TestCase):

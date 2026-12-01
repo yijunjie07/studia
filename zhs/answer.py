@@ -27,6 +27,8 @@ JOIN = "#@#"
 FILL_HOMEWORK = "#@#"
 FILL_EXAM = "/"
 OPTION_TYPES = {1, 2, 14}
+CLOZE_TYPE = 9
+CLOZE_CHILD_TYPES = {1, 2}
 MEDIA = re.compile(r"<(img|audio|video|iframe)\b", re.I)
 IMAGE = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*['\"]?([^'\" >]+)[^>]*>", re.I)
 
@@ -134,15 +136,79 @@ def _fetch_image(name, url, get):
         response.close()
 
 
-def prepare_shared(raw):
+class _ChildParseError(ValueError):
+    """A child of a composite shared-course question failed validation."""
+    def __init__(self, child_index, child_raw, exc):
+        self.child_index = child_index
+        self.child_raw = child_raw
+        self.exc = exc
+        super().__init__("第 %d 小题：%s" % (child_index, exc))
+
+
+def _has_attachments(raw):
+    datas = raw.get("questionDatas")
+    has_datas = any(datas) if isinstance(datas, list) else bool(datas)
+    return has_datas or bool(raw.get("listenData"))
+
+
+def prepare_shared(raw, *, context="", fallback_title=""):
     """Shared-course questions use eid / name / questionOptions instead of the AI shape."""
     if not isinstance(raw, dict):
         raise ValueError("题目数据格式异常")
     if raw.get("eid") in (None, ""):
         raise ValueError("题目缺少平台 ID")
-    return prepare({"id": raw["eid"], "content": raw.get("name") or "",
-                    "questionType": raw.get("questionType"),
-                    "optionVos": raw.get("questionOptions")})
+    kind = _kind(raw)
+    if kind not in OPTION_TYPES and kind != 3:
+        raise ValueError("暂不支持题型 %s" % kind)
+    if _has_attachments(raw):
+        raise ValueError("包含附件或音视频，需要人工处理")
+    content = raw.get("name") or ""
+    if fallback_title and not _text({"content": content}):
+        content = fallback_title
+    prepared = prepare({"id": raw["eid"], "content": content,
+                        "questionType": kind,
+                        "optionVos": raw.get("questionOptions")})
+    if context:
+        prepared["public"]["context"] = context
+    return prepared
+
+
+def prepare_shared_items(raw, *, fallback_eid=False):
+    """Expand one shared-course question into [(source_raw, prepared), ...].
+
+    Ordinary questions yield one item. Type 9 (阅读理解（选择）/完型填空, clozetest)
+    expands its questionChildrens (single/multi choice) with the parent passage as
+    context; each child saves independently under its own eid and questionType.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("题目数据格式异常")
+    kind = _kind(raw)
+    if kind != CLOZE_TYPE:
+        source = dict(raw, eid=raw.get("eid") or raw.get("id")) if fallback_eid else raw
+        return [(raw, prepare_shared(source))]
+    if _has_attachments(raw):
+        raise ValueError("包含附件或音视频，需要人工处理")
+    parent_text = _text({"content": raw.get("name") or ""})
+    if not parent_text:
+        raise ValueError("题干为空")
+    children = raw.get("questionChildrens")
+    if not isinstance(children, list) or not children:
+        raise ValueError("复合题缺少子题")
+    items = []
+    for child_index, child in enumerate(children, 1):
+        try:
+            if not isinstance(child, dict):
+                raise ValueError("题目数据格式异常")
+            child_kind = _kind(child)
+            if child_kind not in CLOZE_CHILD_TYPES:
+                raise ValueError("暂不支持题型 %s" % child_kind)
+            source = dict(child, eid=child.get("eid") or child.get("id")) if fallback_eid else child
+            prepared = prepare_shared(source, context=parent_text,
+                                      fallback_title="第 %d 小题" % child_index)
+        except ValueError as exc:
+            raise _ChildParseError(child_index, child, exc) from exc
+        items.append((child, prepared))
+    return items
 
 
 def encode(prepared, answer, *, fill_sep):
@@ -526,12 +592,12 @@ class ZHSAnswerRunner:
             parts = rt["examBase"]["workExamParts"]
         except (KeyError, TypeError):
             return self._result(name, "error", "试卷题目格式异常")
-        sheet = []
+        raw_sheet = []
         for part in parts or []:
             if isinstance(part, dict):
-                sheet.extend(q for q in (part.get("questionDtos") or []) if isinstance(q, dict))
-        total = len(sheet)
-        if total == 0:
+                raw_sheet.extend(q for q in (part.get("questionDtos") or []) if isinstance(q, dict))
+        top_total = len(raw_sheet)
+        if top_total == 0:
             return self._result(name, "error", "试卷题目为空")
 
         def save_one(entry, prepared, encoded):
@@ -553,9 +619,9 @@ class ZHSAnswerRunner:
 
         def submit():
             if is_exam:
-                rt = self.client.shared_submit_exam(recruit_id, exam_id, stu_exam_id, total) or {}
+                rt = self.client.shared_submit_exam(recruit_id, exam_id, stu_exam_id, top_total) or {}
             else:
-                rt = self.client.shared_submit_homework(recruit_id, exam_id, stu_exam_id, total) or {}
+                rt = self.client.shared_submit_homework(recruit_id, exam_id, stu_exam_id, top_total) or {}
             score = rt.get("score")
             total_score = rt.get("totalScore")
             if score in (None, ""):
@@ -572,18 +638,58 @@ class ZHSAnswerRunner:
                                       questions, answers, name)
             return outcome
 
-        result = self._run(name, exam_id, stu_exam_id, sheet, fill_sep="/",
-                           save_one=save_one, submit=submit, heartbeat=False,
-                           fetch=lambda entry: entry, after_submit=after_submit)
+        prepared_sheet, parse_error = self._prepare_shared_sheet(name, raw_sheet)
+        if parse_error is not None:
+            result = parse_error
+        else:
+            result = self._run(name, exam_id, stu_exam_id, prepared_sheet, fill_sep="/",
+                               save_one=save_one, submit=submit, heartbeat=False,
+                               preprepared=True, after_submit=after_submit)
         if redo and result.get("status") in ("error", "ai_error"):
             result["message"] = "%s（已消耗一次重做机会，未交卷；该作业已重置，再次选择它作答不会再消耗重做次数）" % result.get("message", "")
         return result
+
+    @staticmethod
+    def _parse_failure_extra(raw):
+        if not isinstance(raw, dict):
+            return ""
+        qt = raw.get("questionType")
+        qt_name = qt.get("name") if isinstance(qt, dict) else raw.get("questionTypeName")
+        parts = []
+        if qt_name:
+            parts.append("题型名=%s" % qt_name)
+        raw_stem = raw.get("name") if raw.get("name") not in (None, "") else raw.get("content")
+        stem = " ".join(clean_html_text(str(raw_stem)).split()) if raw_stem not in (None, "") else ""
+        if stem:
+            if len(stem) > 60:
+                stem = stem[:60] + "…"
+            parts.append("题干=%s" % stem)
+        parts.append("原始题目字段：%s" % summarize_fields(
+            raw, keys=("id", "eid", "questionType", "questionTypeName", "typeName")))
+        return " · " + " · ".join(parts)
+
+    def _prepare_shared_sheet(self, name, raw_sheet):
+        items = []
+        for index, raw in enumerate(raw_sheet, 1):
+            try:
+                items.extend(prepare_shared_items(raw))
+            except _ChildParseError as exc:
+                extra = self._parse_failure_extra(exc.child_raw)
+                logger.warning("%s · 第 %d 题第 %d 小题解析失败：%s%s",
+                               self._label(name), index, exc.child_index, exc.exc, extra)
+                return None, self._result(
+                    name, "error", "第 %d 题第 %d 小题：%s" % (index, exc.child_index, exc.exc))
+            except Exception as exc:
+                extra = self._parse_failure_extra(raw)
+                logger.warning("%s · 第 %d 题解析失败：%s%s", self._label(name), index, exc, extra)
+                return None, self._result(name, "error", "第 %d 题：%s" % (index, exc))
+        return items, None
 
     # ------------------------------------------------------------------ 流程
 
     def _run(self, name, test_id, paper_id, sheet, *, fill_sep, save_one=None,
              item_of=None, flush=None, submit=None, after_submit=None,
-             heartbeat=True, fetch=None, allow_images=False):
+             heartbeat=True, preprepared=False, allow_images=False):
         if not isinstance(sheet, list):
             return self._result(name, "error", "答题卡格式异常")
         total = len(sheet)
@@ -599,6 +705,14 @@ class ZHSAnswerRunner:
             questions = []
 
             def fetch_all():
+                if preprepared:
+                    for entry, prepared in sheet:
+                        if self.cancel_event.is_set():
+                            raise KeyboardInterrupt
+                        self._raise_heartbeat_error()
+                        questions.append((entry, prepared))
+                        yield entry, prepared
+                    return
                 fetched = False
                 for index, entry in enumerate(sheet, 1):
                     if self.cancel_event.is_set():
@@ -606,27 +720,16 @@ class ZHSAnswerRunner:
                     self._raise_heartbeat_error()
                     raw = None
                     try:
-                        if fetch is not None:
-                            raw = fetch(entry)
-                        else:
-                            if fetched:
-                                self.sleep(self.rng.uniform(0.5, 1) * self.gap)
-                            raw = self.client.exam_question(
-                                test_id, paper_id, entry["questionId"], entry["version"])
-                            fetched = True
-                        prepared = prepare_shared(raw) if fetch is not None else prepare(raw, allow_images)
+                        if fetched:
+                            self.sleep(self.rng.uniform(0.5, 1) * self.gap)
+                        raw = self.client.exam_question(
+                            test_id, paper_id, entry["questionId"], entry["version"])
+                        fetched = True
+                        prepared = prepare(raw, allow_images)
                     except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt):
                         raise
                     except Exception as exc:
-                        extra = ""
-                        if isinstance(raw, dict):
-                            qt = raw.get("questionType")
-                            qt_name = qt.get("name") if isinstance(qt, dict) else raw.get("questionTypeName")
-                            qt_info = ("，题型名=%s" % qt_name) if qt_name else ""
-                            extra = " · 原始题目字段：%s%s" % (
-                                summarize_fields(raw, keys=("id", "eid", "questionType", "questionTypeName", "typeName")),
-                                qt_info,
-                            )
+                        extra = self._parse_failure_extra(raw)
                         logger.warning("%s · 第 %d 题解析失败：%s%s", self._label(name), index, exc, extra)
                         raise _FetchFailed("第 %d 题：%s" % (index, exc)) from exc
                     questions.append((entry, prepared))
@@ -945,21 +1048,26 @@ class ZHSAnswerRunner:
                                 if isinstance(q, dict))
             if not rows:
                 return
-            ids = [row.get("id") for row in rows if row.get("id") not in (None, "")]
-            if not ids:
+            items = []
+            for row in rows:
+                try:
+                    expanded = prepare_shared_items(row, fallback_eid=True)
+                except ValueError:
+                    continue
+                for leaf, prepared in expanded:
+                    if leaf.get("id") not in (None, ""):
+                        items.append((leaf, prepared))
+            if not items:
                 return
+            ids = [leaf["id"] for leaf, _ in items]
             info = self.client.shared_answer_info(
                 recruit_id, stu_exam_id, exam_id, school, course_id, question_ids=ids) or {}
             changed = False
-            for row in rows:
-                if row.get("id") in (None, ""):
-                    continue
-                prepared = prepare_shared(dict(row, eid=row.get("eid") or row.get("id")))
-                key = str(row.get("id"))
-                entry = info.get(key) if isinstance(info, dict) else None
+            for leaf, prepared in items:
+                entry = info.get(str(leaf["id"])) if isinstance(info, dict) else None
                 if not isinstance(entry, dict):
                     continue
-                texts = _shared_texts(prepared, entry, (row.get("questionOptions") or []))
+                texts = _shared_texts(prepared, entry, (leaf.get("questionOptions") or []))
                 if not texts:
                     continue
                 if str(entry.get("isCurrent")) == "1":
