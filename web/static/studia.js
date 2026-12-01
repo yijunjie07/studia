@@ -2283,14 +2283,17 @@ function markFixedSeen() {
   renderSidebar();
 }
 
-function adaptItem(r, withWhen = true) {
+// Course, then one line: what failed, or for 不支持 what to do instead (the admin's note, never cut off).
+function adaptItem(r) {
   const [cell, word, tone] = ADAPT_STATUS[r.status] || ["", r.status, ""];
   const first = r.items?.[0];
-  const what = first ? [first.name, first.detail || first.label].filter(Boolean).join(" · ") : "";
-  const more = (r.items?.length || 0) > 1 ? ` 等 ${r.items.length} 项` : "";
+  const note = r.status === "ignored" && r.note;
+  const line = note ? [first?.name, note].filter(Boolean).join("：")
+    : (first ? [first.name, first.detail || first.label].filter(Boolean).join(" · ") : "")
+      + ((r.items?.length || 0) > 1 ? ` 等 ${r.items.length} 项` : "");
   return `<div class="adapt_item" data-key="${esc(r.id)}"><i class="cell ${cell}"></i>
-      <span class="t1">${esc(r.course_name)}<small>${esc(what + more)}</small>${r.status === "ignored" && r.note ? `<small class="adapt_note">${esc(r.note)}</small>` : ""}</span>
-      <span class="state ${tone}">${word}</span>${withWhen ? `<span class="when">${ago(lastAt(r))}</span>` : ""}</div>`;
+      <span class="t1">${esc(r.course_name)}<small${note ? ' class="adapt_note"' : ""}>${esc(line)}</small></span>
+      <span class="state ${tone}">${word}</span></div>`;
 }
 
 function paintAdapt() {
@@ -2319,7 +2322,7 @@ function noticeFixed(tries = 0) {
   dialog.innerHTML = `<form method="dialog">
       <h3 id="fixed-modal-title" tabindex="-1" autofocus>适配好了</h3>
       <p class="sub">你之前遇到的问题已经修好</p>
-      <div class="runs">${fixed.slice(0, 5).map((r) => adaptItem(r, false)).join("")}</div>
+      <div class="runs">${fixed.slice(0, 5).map((r) => adaptItem(r)).join("")}</div>
       ${fixed.length > 5 ? `<p class="issue_more">还有 ${fixed.length - 5} 项，见「我的 · 适配进度」</p>` : ""}
       <div class="modal_btns"><span class="grow"></span><button type="button" class="btn primary" data-fixed-close>知道了</button></div></form>`;
   document.body.appendChild(dialog);
