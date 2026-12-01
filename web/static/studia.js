@@ -2307,9 +2307,13 @@ function noticeFixed(tries = 0) {
 
 function fixButtons(j, i) {
   const type = TYPE_OF[j.title];
+  // On a site the problem is already recorded: say where it is. A settled one links to 适配进度; an open one opens
+  // the check, where a note can still be added. Locally (nothing recorded) it is the plain report button.
+  const known = reportOf(j.issue_check?.fingerprint);
+  const word = known && { open: "已记录", fixing: "适配中", resolved: "已修好", ignored: "暂不支持" }[known.status];
   const issueBtn = !(state.issueReport && j.issue_check?.items?.length) ? ""
-    : reportOf(j.issue_check.fingerprint)?.status === "resolved" ? `<button class="btn small" data-go="#/adapt">已修好</button>`
-    : `<button class="btn small" data-history-issue="${i}">${j.issue_check.reported ? "已上报" : "上报问题"}</button>`;
+    : word && (known.status === "resolved" || known.status === "ignored") ? `<button class="btn small" data-go="#/adapt">${word}</button>`
+    : `<button class="btn small" data-history-issue="${i}">${word || (j.issue_check.reported ? "已上报" : "上报问题")}</button>`;
   // An update stopped it and it was not restarted on its own (answering, or interrupted too long ago).
   if (j.state === "stopped" && j.summary === "更新时中断" && i === state.history.findIndex((x) => x.course === j.course && x.title === j.title)) {
     return type === "answer" ? `<button class="btn small" data-go="#/course/${j.platform}/${j.course}/answer">重新作答</button>`

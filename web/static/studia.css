@@ -770,11 +770,11 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .modal { width: 432px; max-width: calc(100% - 32px); padding: 24px 24px 18px; border: 0; border-radius: 12px; background: var(--card); color: var(--text);
          box-shadow: inset 0 2px 0 var(--indigo), 0 0 0 1px var(--line), 0 22px 48px rgb(20 24 30 / .18); overflow: hidden; }
 .modal.model_modal { width: 480px; }
-.modal.issue_modal { width: 512px; max-height: min(86vh, 720px); }
-.modal.issue_modal[open] { display: flex; flex-direction: column; }
-.modal.issue_modal > form { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-.issue_body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin: 0 -4px; padding: 0 4px 2px; }
-.modal.issue_modal .modal_btns { flex: none; margin-top: 14px; }
+.modal.issue_modal { width: 512px; max-height: min(86vh, 720px); overflow-y: auto; }  /* a very short screen scrolls the whole dialog */
+/* Plain block layout: only the middle scrolls, at a height of its own. (A flex column sized by the dialog's
+   max-height collapsed the form to nothing in Safari, leaving just the title.) */
+.issue_body { max-height: min(56vh, 480px); overflow-y: auto; overscroll-behavior: contain; margin: 0 -4px; padding: 0 4px 2px; }
+.modal.issue_modal .modal_btns { margin-top: 14px; }
 .issue_card { border-radius: 9px; background: var(--well); box-shadow: inset 0 0 0 1px var(--line); overflow: hidden; margin-bottom: 14px; }
 .issue_course { display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: var(--card); border-bottom: 1px solid var(--line); }
 .issue_list { display: grid; gap: 8px; padding: 12px 14px; max-height: 220px; overflow-y: auto; }
