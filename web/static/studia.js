@@ -1097,7 +1097,7 @@ const VIEWS = {
           shares ? `考核：${shares}` : "",
         ].filter(Boolean).join(" · ");
         const timeline = (r.timeline || []).map((e) =>
-          `${e.event === "regressed" ? "又出现" : TIMELINE_WORD[e.status] || e.status} ${when(e.at)}`).join(" → ");
+          `${e.event === "regressed" ? "又出现" : TIMELINE_WORD[e.status] || e.status} ${shortTime(e.at)}`).join(" → ");
         return `<div class="report_detail" data-report-detail="${esc(r.id)}">
           <div class="report_meta">${esc(metaLine)}</div>
           ${timeline ? `<div class="report_meta">${esc(timeline)}</div>` : ""}
@@ -1117,12 +1117,10 @@ const VIEWS = {
             <div class="report_logs">${logs.slice(0, 12).map((l) => `<div class="line ${l.level === "error" ? "err" : l.level === "warn" ? "warn" : ""}">
               <time>${esc(l.time || "")}</time><span class="lv"></span><span class="msg">${esc(l.text || "")}</span></div>`).join("")}</div>` : ""}
           <div class="report_actions">
-            <button class="btn small" data-report-copy="${esc(r.id)}">复制诊断</button>
-            ${r.status === "open" ? `<button class="btn small" data-report-status="${esc(r.id)}" data-to-status="fixing">开始处理</button>` : ""}
-            ${r.status !== "resolved" ? `<button class="btn small primary" data-report-status="${esc(r.id)}" data-to-status="resolved">已处理</button>` : ""}
-            ${r.status !== "open" ? `<button class="btn small" data-report-status="${esc(r.id)}" data-to-status="open">重开</button>` : ""}
-            ${r.status !== "ignored" ? `<button class="btn small" data-report-status="${esc(r.id)}" data-to-status="ignored">忽略</button>` : ""}
+            <div class="tabs seg report_status" role="radiogroup" aria-label="处理状态">${["open", "fixing", "resolved", "ignored"].map((k) =>
+              `<button class="tab" role="radio" aria-checked="${r.status === k}" data-report-status="${esc(r.id)}" data-to-status="${k}">${STATUS_META[k][1]}</button>`).join("")}</div>
             <span class="grow"></span>
+            <button class="btn small" data-report-copy="${esc(r.id)}">复制诊断</button>
             <button class="btn small danger" data-report-delete="${esc(r.id)}" data-confirm="确认删除">删除</button>
           </div></div>`;
       };
@@ -1372,8 +1370,9 @@ const VIEWS = {
         () => toast("已复制测试数据，存进 tests/fixtures/adaptation/ 即可回放"), () => toast("复制失败，请用「复制诊断」"));
     });
     on("[data-report-status]", (el) => {
+      if (el.getAttribute("aria-checked") === "true") return;
       const to = el.dataset.toStatus;
-      const word = { open: "已重新打开", fixing: "已标记处理中，成员能看到", resolved: "已标记处理完成，碰到过的成员会收到提示", ignored: "已忽略" }[to] || "已更新";
+      const word = { open: "已改回待处理", fixing: "已标记处理中", resolved: "已标记处理完成，碰到过的成员登录后会收到提示", ignored: "已忽略" }[to] || "已更新";
       act(`/api/admin/reports/${el.dataset.reportStatus}/status`, { status: to }, word);
     });
     on("[data-report-delete]", (el) => {
@@ -1521,11 +1520,6 @@ const VIEWS = {
       const j = state.history[el.dataset.historyIssue];
       if (j?.issue_check) openIssueModal(j.issue_check);
     }));
-    page.querySelectorAll("[data-adapt-job]").forEach((el) => (el.onclick = () => {
-      const j = state.history[el.dataset.adaptJob];
-      const retry = j?.issue_check?.retry;
-      retryAdapted(retry?.type ? { platform: j.platform, course: j.course, ...retry } : reportOf(j?.issue_check?.fingerprint)?.retry);
-    }));
   },
 
   home() {
@@ -1569,7 +1563,7 @@ const VIEWS = {
         `<span class="plat ${p.id}">${INITIAL[p.id]}</span>`, p.name, platformStatus(p),
         p.rescan || qaSoon(p) ? '<span class="lrow_go">扫码</span>' : p.logged_in ? ICON.chev : '<span class="lrow_go">登录</span>')).join("")}</div>
       ${adaptVisible() ? `<div class="lrows" style="margin-top:14px">${row('data-go="#/adapt"', ICON.cells, "适配进度",
-        unseenFixed().length ? `${unseenFixed().length} 项已适配` : "")}</div>` : ""}
+        unseenFixed().length ? `${unseenFixed().length} 项已修好` : "")}</div>` : ""}
       <div class="section"><h2>设置</h2></div>
       <div class="lrows">${row('data-go="#/settings/models"', ICON.spark, "AI 模型")}${row('data-go="#/settings/study"', ICON.gear, "偏好")}${me?.role === "admin" ? row('data-go="#/admin"', ICON.shield, "管理后台") : ""}</div>
       <div class="lrows" style="margin-top:14px">${row("data-toggle-theme", ICON.moon, "夜读模式", "", '<span class="switch" aria-hidden="true"></span>')}</div>
@@ -2227,21 +2221,27 @@ function progressBar(run) {
   const { pct, label } = progressOf(run);
   return pct == null ? "进行中" : `<span class="bar"><i style="width:${pct}%"></i></span><span class="mono">${esc(label)}</span>`;
 }
-/* ---------------------------------------------------------------- 适配进度 (hosted): the problems this person ran into */
+/* ---------------------------------------------------------------- 适配进度 (members, hosted): the problems they ran into */
 
-// Member words for a report's status (the admin side says 待处理 / 处理中 / 已处理 / 已忽略).
-const ADAPT_STATUS = { open: ["wait", "待适配"], fixing: ["blue", "适配中"], resolved: ["", "已适配"], ignored: ["", "暂不支持"] };
-const when = (t) => {
+// One answer-sheet cell says where a problem is: waiting (marker), being fixed (filling), fixed (inked), not
+// supported (dashed). Members get just that; the evidence and the work stay in 管理后台 · 适配上报.
+const ADAPT_STATUS = {
+  open: ["waiting", "等待处理", "waiting"], fixing: ["running", "处理中", ""],
+  resolved: ["done", "已修好", "done"], ignored: ["skipped", "暂不支持", "stopped"],
+};
+// "12-01 13:14". (Not named when: Chrome has a global when() of its own, and a missing helper would silently call it.)
+const shortTime = (t) => {
   const d = new Date(t * 1000), two = (n) => String(n).padStart(2, "0");
   return `${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
 };
-const lastAt = (r, status) => [...(r.timeline || [])].reverse().find((e) => e.status === status)?.at || 0;
+const lastAt = (r, status) => [...(r.timeline || [])].reverse().find((e) => !status || e.status === status)?.at || 0;
 const reportOf = (fingerprint) => (fingerprint && (state.myReports || []).find((r) => r.fingerprint === fingerprint)) || null;
 const unseenFixed = () => (state.myReports || []).filter((r) => r.status === "resolved" && lastAt(r, "resolved") > state.myReportsSeen);
-const adaptVisible = () => session.mode === "hosted" && Boolean(session.user) && state.issueReport;
+// Administrators already see every report, with its evidence, in the admin panel.
+const adaptVisible = () => session.mode === "hosted" && Boolean(session.user) && session.user.role !== "admin" && state.issueReport;
 
 async function loadMyReports() {
-  if (session.mode !== "hosted" || !session.user) return null;
+  if (!adaptVisible()) return null;
   try {
     const data = await api("/api/my/reports");
     state.myReports = data.reports || [];
@@ -2258,51 +2258,25 @@ function markFixedSeen() {
   renderSidebar();
 }
 
-// Run it again once fixed: learning starts right away; answering goes back to the course with the papers that
-// failed already ticked, since an exam may need its picture code and submitting is the person's call.
-function retryAdapted(retry) {
-  if (!retry?.platform || !retry.course) return;
-  if (retry.type === "answer") {
-    if (retry.tasks?.length) state.selected[key(retry.platform, retry.course)] = new Set(retry.tasks);
-    go(`#/course/${retry.platform}/${retry.course}/answer`);
-    if (retry.tasks?.length) toast("已勾选上次没完成的试卷");
-    return;
-  }
-  startJob({ platform: retry.platform, course: retry.course, type: retry.type || "study" });
-}
-
-function adaptRow(r) {
-  const [cls, word] = ADAPT_STATUS[r.status] || ["", r.status];
-  const found = r.timeline?.[0]?.at;
-  const regressed = r.status === "open" && r.timeline?.at(-1)?.event === "regressed";
-  const step = (cell, label, at, todo) =>
-    `<span class="adapt_step${todo ? " todo" : ""}"><i class="cell ${cell}"></i><b>${label}</b>${at ? `<time>${when(at)}</time>` : ""}</span>`;
-  const first = step("done", r.reported ? "已上报" : "已发现", found);
-  const track = r.status === "ignored" ? first + step("skipped", "暂不支持", lastAt(r, "ignored"))
-    : r.status === "resolved" ? first + step("done", "适配", lastAt(r, "fixing")) + step("done", "已适配", lastAt(r, "resolved"))
-    : r.status === "fixing" ? first + step("running", "适配中", lastAt(r, "fixing")) + step("", "已适配", 0, true)
-    : first + step("waiting", regressed ? "修复后又出现" : "等待适配", regressed ? r.timeline.at(-1).at : 0) + step("", "已适配", 0, true);
-  const items = (r.items || []).slice(0, 3).map((it) => `<li>${esc([it.name, it.detail || it.label].filter(Boolean).join(" · "))}</li>`).join("");
-  const more = (r.items || []).length > 3 ? `<li>还有 ${r.items.length - 3} 项</li>` : "";
-  return `<div class="adapt_row" data-key="${esc(r.id)}">
-      <div class="adapt_head"><span class="plat ${esc(r.platform)}">${INITIAL[r.platform] || "?"}</span>
-        <span class="m1"><b>${esc(r.course_name)}</b><small class="sans">${esc([LABEL[r.job_kind] || r.job_kind, r.course_type].filter(Boolean).join(" · "))}</small></span>
-        <span class="pill ${cls}">${word}</span></div>
-      <div class="adapt_track">${track}</div>
-      <ul class="adapt_items">${items}${more}</ul>
-      ${r.status === "resolved" ? `<div class="adapt_foot"><button class="btn small primary" data-adapt-retry="${esc(r.id)}">重新开始</button></div>` : ""}
-    </div>`;
+function adaptItem(r, withWhen = true) {
+  const [cell, word, tone] = ADAPT_STATUS[r.status] || ["", r.status, ""];
+  const first = r.items?.[0];
+  const what = first ? [first.name, first.detail || first.label].filter(Boolean).join(" · ") : "";
+  const more = (r.items?.length || 0) > 1 ? ` 等 ${r.items.length} 项` : "";
+  return `<div class="adapt_item" data-key="${esc(r.id)}"><i class="cell ${cell}"></i>
+      <span class="t1">${esc(r.course_name)}<small>${esc(what + more)}</small></span>
+      <span class="state ${tone}">${word}</span>${withWhen ? `<span class="when">${ago(lastAt(r))}</span>` : ""}</div>`;
 }
 
 function paintAdapt() {
   const list = state.myReports || [];
-  const fixed = list.filter((r) => r.status === "resolved").length;
-  const head = `<h1 class="title">适配进度</h1>${list.length ? `<p class="sub">${list.length} 项 · ${fixed} 项已适配</p>` : ""}`;
+  const head = `<h1 class="title">适配进度</h1>`;
   if (!state.adaptOn) return setPage(`${head}<div class="empty">管理员已关闭适配上报</div>`);
   if (!list.length) return setPage(`${head}<div class="empty">还没有遇到需要适配的问题</div>`);
-  setPage(`${head}<div class="adapt_list">${list.map(adaptRow).join("")}</div>`);
-  page.querySelectorAll("[data-adapt-retry]").forEach((el) => (el.onclick = () =>
-    retryAdapted(list.find((r) => r.id === el.dataset.adaptRetry)?.retry)));
+  const group = (title, rows) => rows.length ? `<div class="section"><h2>${title}</h2><span class="aside">${rows.length}</span></div>
+      <div class="runs">${rows.map((r) => adaptItem(r)).join("")}</div>` : "";
+  setPage(head + group("未解决", list.filter((r) => r.status === "open" || r.status === "fixing"))
+    + group("已解决", list.filter((r) => r.status === "resolved" || r.status === "ignored")));
   markFixedSeen();
 }
 
@@ -2319,28 +2293,22 @@ function noticeFixed(tries = 0) {
   dialog.setAttribute("aria-labelledby", "fixed-modal-title");
   dialog.innerHTML = `<form method="dialog">
       <h3 id="fixed-modal-title" tabindex="-1" autofocus>适配好了</h3>
-      <p class="sub">之前遇到的问题已经修好，可以重新开始</p>
-      <div class="issue_card"><div class="issue_list">${fixed.slice(0, 4).map((r) => `<div class="issue_item">
-        <div class="issue_item_head"><span class="plat ${esc(r.platform)}">${INITIAL[r.platform] || "?"}</span><b>${esc(r.course_name)}</b></div>
-        ${r.items?.[0] ? `<p class="issue_desc">${esc([r.items[0].label, r.items[0].name].filter(Boolean).join(" · "))}</p>` : ""}</div>`).join("")}
-        ${fixed.length > 4 ? `<p class="issue_more">还有 ${fixed.length - 4} 项</p>` : ""}</div></div>
-      <div class="modal_btns"><button type="button" class="btn" data-fixed-close>知道了</button><span class="grow"></span>
-        <button type="button" class="btn primary" data-fixed-open>查看适配进度</button></div></form>`;
+      <p class="sub">你之前遇到的问题已经修好</p>
+      <div class="runs">${fixed.slice(0, 5).map((r) => adaptItem(r, false)).join("")}</div>
+      ${fixed.length > 5 ? `<p class="issue_more">还有 ${fixed.length - 5} 项，见「我的 · 适配进度」</p>` : ""}
+      <div class="modal_btns"><span class="grow"></span><button type="button" class="btn primary" data-fixed-close>知道了</button></div></form>`;
   document.body.appendChild(dialog);
   dialog.addEventListener("cancel", (e) => { e.preventDefault(); closeModal(dialog); });
   dialog.addEventListener("close", () => dialog.remove());
   $("[data-fixed-close]", dialog).onclick = () => closeModal(dialog);
-  $("[data-fixed-open]", dialog).onclick = () => { closeModal(dialog); go("#/adapt"); };
   markFixedSeen();
   dialog.showModal();
 }
 
 function fixButtons(j, i) {
   const type = TYPE_OF[j.title];
-  const report = reportOf(j.issue_check?.fingerprint);
-  if (report?.status === "resolved") return `<button class="btn small primary" data-adapt-job="${i}">已修复 · 重新开始</button>`;
   const issueBtn = !(state.issueReport && j.issue_check?.items?.length) ? ""
-    : report?.status === "fixing" ? `<button class="btn small" data-go="#/adapt">适配中</button>`
+    : reportOf(j.issue_check.fingerprint)?.status === "resolved" ? `<button class="btn small" data-go="#/adapt">已修好</button>`
     : `<button class="btn small" data-history-issue="${i}">${j.issue_check.reported ? "已上报" : "上报问题"}</button>`;
   // An update stopped it and it was not restarted on its own (answering, or interrupted too long ago).
   if (j.state === "stopped" && j.summary === "更新时中断" && i === state.history.findIndex((x) => x.course === j.course && x.title === j.title)) {
@@ -3793,7 +3761,7 @@ async function refreshState(catchUp = false) {
     }
     state.jobs = live;
     state.siteJobs = typeof data.site_jobs === "number" ? data.site_jobs : 0;
-    if (session.mode === "hosted" && session.user && state.myReports === null && !state.myReportsLoading) {
+    if (adaptVisible() && state.myReports === null && !state.myReportsLoading) {
       state.myReportsLoading = true;
       loadMyReports().then(() => { state.myReportsLoading = false; renderSidebar(); setTimeout(noticeFixed, 1500); });
     }

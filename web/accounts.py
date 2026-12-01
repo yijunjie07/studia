@@ -812,21 +812,13 @@ class Accounts:
                      if isinstance(item, dict)][:30]
             mine.append({
                 "id": row["id"],
-                "fingerprint": row["fingerprint"],
+                "fingerprint": row["fingerprint"],  # matches the issue check on their task history
                 "platform": row["platform"],
-                "course_id": row["course_id"],
                 "course_name": row["course_name"],
-                "course_type": row["course_type"],
-                "job_kind": row["job_kind"],
-                "headline": row["headline"],
                 "status": row["status"],
                 "timeline": self._public_timeline(row),
                 "items": items,
                 "reported": entry.get("source") == "manual",
-                "count": self._reporter_count(entry),
-                "last_at": entry.get("at"),
-                "job_ids": list(entry.get("job_ids") or []),
-                "updated": row["updated"],
             })
         return mine
 

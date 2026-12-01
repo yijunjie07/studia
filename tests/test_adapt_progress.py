@@ -2,16 +2,13 @@
 import json
 import os
 import tempfile
-import threading
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from core.issue_check import build_issue_check, make_finding
-from core.settings import SettingsStore
 from tests.test_issue_reports import StudiaJobCheckAndHostedFlowTest
 from web.accounts import AccountError, Accounts
 from web.hosting import HostedAccess, Hub
-from web.server import JOBS, Studia, _task_id
 
 run_stub_job = StudiaJobCheckAndHostedFlowTest._run_stub_job
 
@@ -79,8 +76,7 @@ class MemberProgressTest(unittest.TestCase):
             mine = access.private(req, "GET", "/api/my/reports", {}, {}, ctx)
             self.assertEqual((mine["enabled"], mine["seen_at"]), (True, 0))
             [report] = mine["reports"]
-            self.assertEqual((report["status"], report["reported"]), ("open", False))
-            self.assertEqual(report["retry"], {"platform": "mooc", "course": "c1", "type": "study", "tasks": []})
+            self.assertEqual((report["status"], report["reported"], report["course_name"]), ("open", False, "大学英语"))
 
             ctx_admin = {"app": hub.app(admin_id), "user": hub.accounts.user(admin_id), "session": {"csrf": "c"}, "token": "t"}
             for status in ("fixing", "resolved"):
@@ -95,31 +91,6 @@ class MemberProgressTest(unittest.TestCase):
             access.private(req, "POST", "/api/admin/settings", {}, {"issue_report": False}, ctx_admin)
             self.assertEqual(access.private(req, "GET", "/api/my/reports", {}, {}, ctx),
                              {"enabled": False, "reports": [], "seen_at": 0})
-
-    def test_an_answer_run_remembers_which_papers_to_pick_again(self):
-        from ai.client import AIConfig
-
-        with tempfile.TemporaryDirectory() as directory:
-            app = Studia(SettingsStore(directory))
-            platform = app.platform("mooc")
-            platform.client = Mock(access_token="tok")
-            app._ai = Mock(return_value=Mock(session=Mock(), config=AIConfig("https://api.example.com/v1", "gpt-test", "sk-test")))
-            course = {"courseId": "c1", "courseName": "高等数学"}
-            items = [{"id": "p%d" % i, "name": "测验%d" % i, "typeId": 1} for i in (1, 2, 3)]
-            runner = Mock()
-            runner.run_paper.side_effect = [
-                {"status": "submitted", "message": "ok"},
-                {"status": "error", "message": "第 2 题：暂不支持题型 12", "failure_class": "adaptation"},
-                {"status": "skipped", "message": "已截止", "failure_class": "eligibility"},
-            ]
-            job = {"id": "ans9", "kind": "answer", "title": "AI 答题", "course": "c1", "course_name": "高等数学",
-                   "platform": "mooc", "cancel": threading.Event(), "state": "running", "summary": "", "started": 100.0,
-                   "ended": None, "lines": [], "progress": {}, "findings": [], "_course_meta": None}
-            app.jobs[job["id"]] = job
-            JOBS[job["id"]] = app
-            with patch("web.server.AnswerRunner", return_value=runner):
-                app._run_job(job, lambda: app._answer(platform, [(course, item, 3) for item in items], True, job), None)
-            self.assertEqual(job["issue_check"]["retry"], {"type": "answer", "tasks": [_task_id("mooc", items[1], 3)]})
 
 
 if __name__ == "__main__":
