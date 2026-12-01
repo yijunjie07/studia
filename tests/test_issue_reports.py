@@ -4,7 +4,16 @@ import threading
 import unittest
 from unittest.mock import Mock
 
-from core.issue_check import build_issue_check, format_issue_markdown, make_finding, summarize_issue_gaps
+from core.issue_check import (
+    FAILURE_CLASSES,
+    REPORTABLE_FAILURE_CLASSES,
+    _fingerprint,
+    build_issue_check,
+    format_issue_markdown,
+    make_finding,
+    should_report_failure,
+    summarize_issue_gaps,
+)
 from core.settings import SettingsError, SettingsStore
 from mooc.main import AIMoocHandler
 from web.accounts import AccountError, Accounts
@@ -162,6 +171,190 @@ class IssueCheckCoreTest(unittest.TestCase):
         self.assertEqual(top["manual_count"], 1)
         self.assertEqual(top["auto_count"], 1)
         self.assertEqual(top["sample_course"], "智能制造导论")
+
+    def test_failure_class_taxonomy_and_should_report_failure(self):
+        self.assertEqual(FAILURE_CLASSES, ("adaptation", "protocol", "transient", "risk", "eligibility", "ai"))
+        self.assertEqual(REPORTABLE_FAILURE_CLASSES, frozenset({"adaptation", "protocol"}))
+        self.assertTrue(should_report_failure("adaptation"))
+        self.assertTrue(should_report_failure("protocol"))
+        self.assertTrue(should_report_failure(None))
+        self.assertTrue(should_report_failure(""))
+        for non_reportable in ("transient", "risk", "eligibility", "ai"):
+            self.assertFalse(should_report_failure(non_reportable))
+
+    def test_make_finding_preserves_reason_key_and_evidence_and_renders_markdown(self):
+        from core.observability import normalize_evidence
+        from core.observability.findings import make_finding as obs_make_finding
+
+        long_title = "<p>阅读材料：" + ("测试文本" * 30) + "</p>"
+        f = obs_make_finding(
+            "paper_error",
+            name="期末考试",
+            kind="考试",
+            detail="第 67 题：暂不支持题型 9",
+            reason_key="qtype:9",
+            evidence={
+                "stage": "parse_question",
+                "question_no": "67",
+                "type_id": 9,
+                "type_name": "阅读理解（选择）/完型填空",
+                "title": "材料题",
+                "endpoint": "https://api.example.test/exam/get?token=secret-tok",
+                "http_status": 200,
+                "biz_code": 0,
+                "ignored_secret": "do-not-keep",
+                "snapshot": {"questionType": {"id": 9}, "cookie": "secret-cookie"},
+            },
+        )
+        self.assertEqual(f["reason_key"], "qtype:9")
+        ev = f["evidence"]
+        self.assertEqual(ev["stage"], "parse_question")
+        self.assertEqual(ev["question_no"], "67")
+        self.assertEqual(ev["type_id"], 9)
+        self.assertEqual(ev["type_name"], "阅读理解（选择）/完型填空")
+        self.assertEqual(ev["title"], "材料题")
+        self.assertEqual(ev["http_status"], 200)
+        self.assertEqual(ev["biz_code"], 0)
+        self.assertNotIn("ignored_secret", ev)
+        self.assertNotIn("secret-tok", ev["endpoint"])
+        self.assertEqual(ev["snapshot"]["questionType"], {"id": 9})
+        self.assertEqual(ev["snapshot"]["cookie"], "[hidden]")
+
+        # Verify HTML stripping & length cap on title <= 80, other text <= 120
+        norm_long = normalize_evidence({"title": long_title, "stage": "x" * 200})
+        self.assertNotIn("<p>", norm_long["title"])
+        self.assertLessEqual(len(norm_long["title"]), 80)
+        self.assertLessEqual(len(norm_long["stage"]), 120)
+
+        # Legacy finding without evidence/reason_key omits empty evidence key
+        plain = make_finding("unknown_type", name="旧项", kind="h5")
+        self.assertNotIn("evidence", plain)
+
+        job = {
+            "id": "j9",
+            "kind": "answer",
+            "title": "AI 答题",
+            "platform": "zhs",
+            "course": "shared-1",
+            "course_name": "军事理论",
+            "state": "error",
+            "summary": "发现未适配题型",
+            "lines": [],
+        }
+        check = build_issue_check(job, findings=[f])
+        md = format_issue_markdown(check)
+        self.assertIn("证据：", md)
+        self.assertIn("parse_question", md)
+        self.assertIn("67", md)
+        self.assertIn("阅读理解（选择）/完型填空", md)
+        self.assertIn("材料题", md)
+        self.assertIn("```json", md)
+        self.assertIn('"questionType"', md)
+        self.assertNotIn("secret-cookie", md)
+
+    def test_fingerprint_splits_by_reason_key_and_preserves_legacy_when_empty(self):
+        f_q9 = make_finding("paper_error", name="期末考试", kind="考试", detail="第 67 题", reason_key="qtype:9")
+        f_q10 = make_finding("paper_error", name="期末考试", kind="考试", detail="第 68 题", reason_key="qtype:10")
+        fp_q9 = _fingerprint("zhs", "shared", "c1", "answer", [f_q9])
+        fp_q10 = _fingerprint("zhs", "shared", "c1", "answer", [f_q10])
+        self.assertNotEqual(fp_q9, fp_q10)
+
+        legacy_item = {"code": "unknown_type", "kind": "vr_lab"}
+        empty_rk_item = make_finding("unknown_type", name="互动实验", kind="vr_lab", reason_key="")
+        self.assertEqual(
+            _fingerprint("mooc", "mooc", "c1", "study", [legacy_item]),
+            _fingerprint("mooc", "mooc", "c1", "study", [empty_rk_item]),
+        )
+
+    def test_summarize_issue_gaps_splits_by_reason_key_and_supports_legacy(self):
+        reports = [
+            {
+                "id": "r1",
+                "platform": "zhs",
+                "course_id": "c1",
+                "course_name": "课程A",
+                "status": "open",
+                "source": "auto",
+                "report_count": 2,
+                "reporter_count": 2,
+                "reporters": [{"username": "alice"}, {"username": "bob"}],
+                "updated": 100.0,
+                "payload": {
+                    "items": [
+                        {"code": "paper_error", "bucket": "failed", "label": "试卷未能完成", "kind": "考试", "reason_key": "qtype:9"},
+                    ]
+                },
+            },
+            {
+                "id": "r2",
+                "platform": "zhs",
+                "course_id": "c1",
+                "course_name": "课程A",
+                "status": "open",
+                "source": "manual",
+                "report_count": 1,
+                "reporter_count": 1,
+                "reporters": [{"username": "carol"}],
+                "updated": 200.0,
+                "payload": {
+                    "items": [
+                        {"code": "paper_error", "bucket": "failed", "label": "试卷未能完成", "kind": "考试", "reason_key": "qtype:10"},
+                    ]
+                },
+            },
+            {
+                "id": "r3",
+                "platform": "mooc",
+                "course_id": "c2",
+                "course_name": "旧版课程",
+                "status": "open",
+                "source": "manual",
+                "report_count": 1,
+                "reporter_count": 1,
+                "reporters": [{"username": "dave"}],
+                "updated": 50.0,
+                "payload": {
+                    "items": [
+                        {"code": "unknown_type", "bucket": "unknown", "label": "未适配资源类型", "kind": "vr_lab"},
+                    ]
+                },
+            },
+        ]
+        gaps = summarize_issue_gaps(reports)
+        by_key = {g["key"]: g for g in gaps}
+        self.assertIn("zhs|paper_error|考试|qtype:9", by_key)
+        self.assertIn("zhs|paper_error|考试|qtype:10", by_key)
+        self.assertIn("mooc|unknown_type|vr_lab", by_key)
+        self.assertEqual(by_key["zhs|paper_error|考试|qtype:9"]["reason_key"], "qtype:9")
+        self.assertEqual(by_key["zhs|paper_error|考试|qtype:10"]["reason_key"], "qtype:10")
+        self.assertEqual(by_key["mooc|unknown_type|vr_lab"]["reason_key"], "")
+
+    def test_format_issue_markdown_legacy_check_omits_empty_evidence_and_json_blocks(self):
+        legacy_check = {
+            "platform": "mooc",
+            "platform_name": "MOOC",
+            "course_id": "c1",
+            "course_name": "旧版课程",
+            "course_kind": "mooc",
+            "job_title": "自动学习",
+            "job_state": "done",
+            "items": [
+                {
+                    "code": "unknown_type",
+                    "bucket": "unknown",
+                    "label": "未适配资源类型",
+                    "name": "老节点",
+                    "kind": "h5",
+                    "detail": "暂不支持",
+                    "fields": "id=u1",
+                }
+            ],
+            "logs": [],
+        }
+        md = format_issue_markdown(legacy_check)
+        self.assertIn("老节点", md)
+        self.assertNotIn("证据", md)
+        self.assertNotIn("```json", md)
 
 
 class MoocStudyCheckTest(unittest.TestCase):

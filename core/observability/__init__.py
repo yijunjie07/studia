@@ -2,6 +2,20 @@
 """Unified observability package for Studia."""
 from __future__ import annotations
 
+from core.observability.findings import (
+    FAILURE_CLASSES,
+    FINDING_META,
+    MAX_FINDINGS,
+    MAX_LOGS,
+    PLATFORM_NAMES,
+    REPORTABLE_FAILURE_CLASSES,
+    build_issue_check,
+    format_issue_markdown,
+    make_finding,
+    normalize_evidence,
+    should_report_failure,
+    summarize_issue_gaps,
+)
 from core.observability.redact import (
     clean_message,
     redact,
@@ -28,14 +42,26 @@ __all__ = [
     "DEFAULT_RETENTION_DAYS",
     "DailyFileHandler",
     "EXPORT_LIMIT",
+    "FAILURE_CLASSES",
+    "FINDING_META",
     "Logger",
+    "MAX_FINDINGS",
+    "MAX_LOGS",
+    "PLATFORM_NAMES",
+    "REPORTABLE_FAILURE_CLASSES",
     "RedactFilter",
+    "build_issue_check",
     "clean_message",
     "export_logs",
+    "format_issue_markdown",
     "is_dev_mode",
     "line_context",
+    "make_finding",
+    "normalize_evidence",
     "redact",
+    "should_report_failure",
     "snapshot",
     "summarize_fields",
+    "summarize_issue_gaps",
     "type_shape",
 ]
