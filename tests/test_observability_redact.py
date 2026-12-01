@@ -203,3 +203,30 @@ class RedactLayersTest(unittest.TestCase):
         capped = snapshot(snap, max_items=1)
         self.assertEqual(capped["questionChildrens"]["_list"], 3)
         self.assertEqual(len(capped["questionChildrens"]["sample"]), 1)
+
+
+class RedactionReviewGapsTest(unittest.TestCase):
+    def test_prefixed_mobiles_are_hidden_in_plain_text(self):
+        for text in ("电话 +8613800138000", "电话 86 13800138000", "8613800138000", "+86-13800138000"):
+            with self.subTest(text=text):
+                self.assertNotIn("13800138000", redact(text))
+        self.assertIn("shared-1000011214", redact("course shared-1000011214"))
+
+    def test_student_numbers_accounts_and_digit_string_ids_never_reach_a_snapshot(self):
+        raw = {"stuNo": "2021123456", "tel": "+8613800138000", "userId": "20211234567",
+               "userAccount": "s2021123456", "realName": "张三", "id_card": "x",
+               "courseId": "1000011214", "name": "第 1 题", "score": "100"}
+        snap = snapshot(raw)
+        text = json.dumps(snap, ensure_ascii=False)
+        for secret in ("2021123456", "13800138000", "20211234567", "张三"):
+            self.assertNotIn(secret, text)
+        self.assertEqual(snap["courseId"], "1000011214")
+        self.assertEqual(snap["userId"], "[num]")
+        self.assertEqual(snap["score"], "100")
+        self.assertEqual(snapshot(snap), snap)
+
+    def test_summarize_fields_gives_only_the_shape_of_eid(self):
+        raw = {"id": 102, "eid": "e2-secret-eid-value-1234", "name": "题"}
+        for line in (summarize_fields(raw, keys=("id", "eid")), summarize_fields(raw)):
+            self.assertIn("eid=str(len=24)", line)
+            self.assertNotIn("secret", line)

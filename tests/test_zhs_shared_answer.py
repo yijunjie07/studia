@@ -1027,5 +1027,42 @@ class SharedObservabilityTest(unittest.TestCase):
         self.assertNotIn("secret-eid-save-2", json.dumps(r_api, ensure_ascii=False))
 
 
+class ReviewFollowUpTest(unittest.TestCase):
+    def test_unreadable_platform_answers_are_protocol_and_still_never_resubmit(self):
+        from core.auth import PlatformResponseError
+
+        client = FakeSharedClient([shared_question("e1")])
+        client.shared_do_exam = lambda *a: (_ for _ in ()).throw(PlatformResponseError("智慧树返回 HTTP 404，请稍后重试"))
+        res = runner(client, FakeAI(["B"])).run_paper(COURSE, exam_item(), 2)
+        self.assertEqual((res["status"], res["failure_class"]), ("error", "protocol"))
+
+        client = FakeSharedClient([shared_question("e1")])
+        calls = []
+
+        def submit(*a):
+            calls.append(a)
+            raise PlatformResponseError("智慧树交卷结果返回格式异常，请稍后重试")
+        client.shared_submit_exam = submit
+        res = runner(client, FakeAI(["B"])).run_paper(COURSE, exam_item(), 2)
+        self.assertEqual((res["status"], res["failure_class"]), ("submission_unknown", "protocol"))
+        self.assertEqual(len(calls), 1)
+
+    def test_option_without_platform_id_keeps_its_own_reason_key(self):
+        from zhs.answer import _reason_key_for_parse_error
+
+        self.assertEqual(_reason_key_for_parse_error({}, ValueError("选项缺少平台 ID")), "missing_option_id")
+        self.assertEqual(_reason_key_for_parse_error({}, ValueError("题目缺少平台 ID")), "missing_eid")
+
+    def test_parse_failure_logs_never_carry_the_raw_eid(self):
+        client = FakeSharedClient([shared_question("e1"), shared_question("e2-secret-eid-value-1234", kind=10)])
+        ai = FakeAI(["B"])
+        with self.assertLogs("zhs.answer", "WARNING") as logs:
+            res = runner(client, ai).run_paper(COURSE, exam_item(), 2)
+        self.assertEqual(res["failure_class"], "adaptation")
+        text = "\n".join(logs.output) + repr(res)
+        self.assertIn("eid=str(len=24)", text)
+        self.assertNotIn("e2-secret-eid-value-1234", text)
+
+
 if __name__ == "__main__":
     unittest.main()

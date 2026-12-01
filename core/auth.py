@@ -7,7 +7,13 @@ class AuthenticationExpired(RuntimeError):
 
 
 class PlatformUnavailable(RuntimeError):
-    pass
+    """The platform could not be reached or is down (timeouts, 5xx, 429): worth a later retry."""
+    failure_class = "transient"
+
+
+class PlatformResponseError(PlatformUnavailable):
+    """The platform answered, but with a 4xx or a shape we do not understand: an adapter gap."""
+    failure_class = "protocol"
 
 
 def authenticated_get(client, endpoint, params=None):

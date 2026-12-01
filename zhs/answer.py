@@ -479,19 +479,24 @@ def _reason_key_for_parse_error(raw, exc):
         return "media"
     if "复合题缺少子题" in msg:
         return "qtype:9.empty_children"
+    if "选项缺少平台 ID" in msg:  # before the plain "缺少平台 ID", which it contains
+        return "missing_option_id"
     if "缺少平台 ID" in msg:
         return "missing_eid"
     if "题干为空" in msg:
         return "empty_stem"
     if "选项不足" in msg:
         return "bad_options"
-    if "选项缺少平台 ID" in msg:
-        return "missing_option_id"
     if "数据格式异常" in msg:
         return "bad_shape"
     if child_prefix:
         return "qtype:9.child:%s" % (tid if tid not in (None, "") else type(inner).__name__)
     return "qtype:%s" % tid if tid not in (None, "") else type(inner).__name__
+
+
+def _platform_failure_class(exc):
+    """transient for timeouts/5xx/429, protocol for a 4xx or an unreadable answer (PlatformResponseError)."""
+    return getattr(exc, "failure_class", None) or "transient"
 
 
 # 快速节奏：拿题、保存之间的停顿缩到四分之一（0.1–0.5 秒）。更快，也更可能触发滑块验证。
@@ -556,7 +561,7 @@ class ZHSAnswerRunner:
         except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt):
             raise
         except (PlatformUnavailable, requests.RequestException) as exc:
-            return self._result(name, "error", "打开试卷失败：%s" % exc, failure_class="transient")
+            return self._result(name, "error", "打开试卷失败：%s" % exc, failure_class=_platform_failure_class(exc))
         except ZHSApiError as exc:
             return self._result(name, "error", "打开试卷失败：%s" % exc, failure_class="protocol")
         except Exception as exc:
@@ -943,7 +948,7 @@ class ZHSAnswerRunner:
                         logger.warning("%s · 第 %d 题解析失败：%s%s", self._label(name), index, exc, extra)
                         msg = "第 %d 题：%s" % (index, exc)
                         if isinstance(exc, (PlatformUnavailable, requests.RequestException)):
-                            raise _FetchFailed(msg, failure_class="transient") from exc
+                            raise _FetchFailed(msg, failure_class=_platform_failure_class(exc)) from exc
                         if isinstance(exc, ZHSApiError):
                             finding = make_finding(
                                 "paper_error", name=name, kind=paper_kind, detail=msg,
@@ -1020,13 +1025,13 @@ class ZHSAnswerRunner:
                     outcome = submit()
                 except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt):
                     raise
-                except (PlatformUnavailable, requests.RequestException):
+                except (PlatformUnavailable, requests.RequestException) as exc:
                     # Never resubmit: a duplicate attempt is worse than an unknown result.
                     self.reporter.detail("%s · 提交请求失败" % name)
                     return finish(self._result(
                         name, "submission_unknown",
                         "提交结果未知，请到平台核对；未重试",
-                        failure_class="transient",
+                        failure_class=_platform_failure_class(exc),
                     ))
                 except Exception:
                     self.reporter.detail("%s · 提交请求失败" % name)
@@ -1386,7 +1391,7 @@ class ZHSAnswerRunner:
 
     def _save_failure_result(self, name, paper_kind, message, exc, *, question_no=None, prepared=None):
         if isinstance(exc, (PlatformUnavailable, requests.RequestException)):
-            return self._result(name, "error", message, failure_class="transient")
+            return self._result(name, "error", message, failure_class=_platform_failure_class(exc))
         evidence = {"stage": "save_answer"}
         if question_no:
             evidence["question_no"] = question_no

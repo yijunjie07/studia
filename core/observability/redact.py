@@ -20,7 +20,7 @@ _QUERY_PARAM_RE = re.compile(
 )
 _URL_WITH_QUERY_RE = re.compile(r"(https?://[^\s?#\"'<>]+)\?[^\s\"'<>]+")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-_MOBILE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_MOBILE_RE = re.compile(r"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)")
 
 # Layer 2: strict upstream untrusted text redaction (matches zhs/api.py policy)
 _STRICT_SENSITIVE_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+|\d{7,}|[A-Za-z0-9+/=_-]{16,}")
@@ -28,10 +28,12 @@ _STRICT_SENSITIVE_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+|\d{7,}|[A-Za-z0
 # Layer 3: key-aware redaction & snapshot rules
 _SENSITIVE_KEY = re.compile(
     r"(?i)token|cookie|password|passwd|secret|authorization|api_?key|"
-    r"ticket|session|phone|mobile|email|idcard|student_?no|uuid"
+    r"ticket|session|phone|mobile|email|id_?card|student_?(?:no|num|code)|stu_?(?:no|num)|"
+    r"user_?account|login_?name|real_?name|uuid"
 )
 _HIGH_ENTROPY_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=._-]{24,}")
 _EID_SNAPSHOT_RE = re.compile(r"str\(len=\d+\)")
+_DIGITS_RE = re.compile(r"[0-9]{7,}")
 
 _INVISIBLE_CHARS = (
     "\u200b", "\u200c", "\u200d", "\ufeff",
@@ -226,6 +228,9 @@ def _snapshot_str(
     cleaned = _redact_snapshot_text(value, key=key, strip_html=True)
     if cleaned == "[token]":
         return cleaned
+    # A long all-digit string is a number in disguise (学号, 账号, userId): same rule as int values.
+    if _DIGITS_RE.fullmatch(cleaned) and (key or "").lower() not in _NUMERIC_WHITELIST_KEYS:
+        return "[num]"
     if len(cleaned) > max_text:
         return cleaned[:max_text] + "…"
     return cleaned
@@ -487,9 +492,15 @@ def summarize_fields(
 
         parts = []
         shown = set()
+        def _pair(key: Any) -> str:
+            val = data[key]
+            if str(key).lower() == "eid":  # the platform's per-account ciphertext: shape only
+                return "%s=str(len=%d)" % (key, len(str(val)))
+            return "%s=%s" % (key, _fmt(val))
+
         for key in (keys or ()):
             if key in data and data[key] not in (None, "") and not _SENSITIVE_KEY.search(str(key)):
-                parts.append("%s=%s" % (key, _fmt(data[key])))
+                parts.append(_pair(key))
                 shown.add(key)
         extras = [
             str(k)
@@ -499,7 +510,7 @@ def summarize_fields(
         if not keys:
             for key in extras[:max_keys]:
                 if data[key] not in (None, ""):
-                    parts.append("%s=%s" % (key, _fmt(data[key])))
+                    parts.append(_pair(key))
         elif extras:
             shown_extras = extras[:max_keys]
             suffix = "…" if len(extras) > max_keys else ""

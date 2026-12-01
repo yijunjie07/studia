@@ -11,7 +11,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 
 from core.log import Logger
-from core.auth import AuthenticationExpired, PlatformUnavailable
+from core.auth import AuthenticationExpired, PlatformResponseError, PlatformUnavailable
 from core.observability.events import record_upstream_failure
 from core.observability.redact import clean_message, type_shape
 from core.task_metrics import nonnegative_number
@@ -263,7 +263,10 @@ class ZHSApi:
                 status=response.status_code,
                 elapsed_ms=elapsed_ms,
             )
-            raise PlatformUnavailable(f"智慧树返回 HTTP {response.status_code}，请稍后重试")
+            # 5xx/408/429 come and go; any other 4xx means the request itself no longer fits.
+            passing = response.status_code >= 500 or response.status_code in (408, 425, 429)
+            raise (PlatformUnavailable if passing else PlatformResponseError)(
+                f"智慧树返回 HTTP {response.status_code}，请稍后重试")
         if not expect_json:
             return response
         try:
@@ -278,7 +281,7 @@ class ZHSApi:
                 message="响应不是 JSON",
                 elapsed_ms=elapsed_ms,
             )
-            raise PlatformUnavailable("智慧树响应无法解析，请稍后重试") from None
+            raise PlatformResponseError("智慧树响应无法解析，请稍后重试") from None
         if not isinstance(result, dict):
             record_upstream_failure(
                 logger,
@@ -289,7 +292,7 @@ class ZHSApi:
                 message="响应是 %s，不是对象" % type_shape(result),
                 elapsed_ms=elapsed_ms,
             )
-            raise PlatformUnavailable("智慧树返回了未知格式，请稍后重试")
+            raise PlatformResponseError("智慧树返回了未知格式，请稍后重试")
         result = _Json(result)
         result.http_status = response.status_code
         result.elapsed_ms = elapsed_ms
@@ -443,7 +446,7 @@ class ZHSApi:
             )
             data = result.get("result")
             if not isinstance(data, dict) or not isinstance(data.get("courseOpenDtos"), list):
-                raise PlatformUnavailable("智慧树课程列表返回格式异常，请稍后重试")
+                raise PlatformResponseError("智慧树课程列表返回格式异常，请稍后重试")
             if page == 1:
                 try:
                     total = int(data.get("totalCount") or 0)
@@ -466,7 +469,7 @@ class ZHSApi:
         )
         rule = result.get("scoreAssessRuleDto")
         if not isinstance(rule, dict):
-            raise PlatformUnavailable("智慧树考核规则返回格式异常")
+            raise PlatformResponseError("智慧树考核规则返回格式异常")
         return {name: _percent(rule.get(field)) or 0 for name, field in SCORE_SHARES}
 
     def score_earned(self, course_id, recruit_id):
@@ -477,7 +480,7 @@ class ZHSApi:
                                  data=dict(courseId=course_id, recruitId=recruit_id, **extra), origin=STUONLINE)
         ssd = read("loadStuLearnReport/", stuRankType="classRank").get("ssd")
         if not isinstance(ssd, dict):
-            raise PlatformUnavailable("智慧树成绩返回格式异常")
+            raise PlatformResponseError("智慧树成绩返回格式异常")
         habit = read("loadStuHabit/", type="l", courseTypeEs=1)
         forum = read("loadCourseForum/", type="l", courseTypeEs=1)
         number = lambda value: float(nonnegative_number(value) or 0)
@@ -506,7 +509,7 @@ class ZHSApi:
         )
         courses = result.get("rt")
         if not isinstance(courses, list):
-            raise PlatformUnavailable("智慧树课程列表返回格式异常，请稍后重试")
+            raise PlatformResponseError("智慧树课程列表返回格式异常，请稍后重试")
         return courses
 
     def my_course_list(self, page_size=9999, strict=False):
@@ -675,7 +678,7 @@ class ZHSApi:
         )["data"]
         resources = data.get("resourceList") if isinstance(data, dict) else None
         if not isinstance(resources, list):
-            raise PlatformUnavailable("智慧树课程资源返回格式异常，请稍后重试")
+            raise PlatformResponseError("智慧树课程资源返回格式异常，请稍后重试")
         return resources
 
     def ai_complete(self, course_id, class_id, knowledge_id, resources_uid):
@@ -777,7 +780,7 @@ class ZHSApi:
             as_json=True,
         ).get("data")
         if not isinstance(data, dict):
-            raise PlatformUnavailable("智慧树作业信息返回格式异常，请稍后重试")
+            raise PlatformResponseError("智慧树作业信息返回格式异常，请稍后重试")
         return data
 
     def ai_exam_tasks(self, course_id):
@@ -789,7 +792,7 @@ class ZHSApi:
             as_json=True,
         ).get("data")
         if not isinstance(data, list):
-            raise PlatformUnavailable("智慧树考试任务返回格式异常，请稍后重试")
+            raise PlatformResponseError("智慧树考试任务返回格式异常，请稍后重试")
         return [task for task in data if isinstance(task, dict) and task.get("taskType") == 1]
 
     def ai_exam_pull_paper(self, course_id, class_id, exam_test_id):
@@ -987,13 +990,13 @@ class ZHSApi:
              "pageSize": 200, "pageNum": 0},
         ).get("rt")
         if not isinstance(rt, dict):
-            raise PlatformUnavailable("智慧树作业列表返回格式异常，请稍后重试")
+            raise PlatformResponseError("智慧树作业列表返回格式异常，请稍后重试")
         # An empty page is {"next": ...} with no list at all, not an empty list.
         rows = rt.get("studentHomeworkList")
         if rows is None:
             return []
         if not isinstance(rows, list):
-            raise PlatformUnavailable("智慧树作业列表返回格式异常，请稍后重试")
+            raise PlatformResponseError("智慧树作业列表返回格式异常，请稍后重试")
         return rows
 
     def shared_exam_list(self, recruit_id, course_id, flag):
@@ -1002,7 +1005,7 @@ class ZHSApi:
             {"courseId": course_id, "recruitId": recruit_id, "flag": flag},
         ).get("rt")
         if not isinstance(rt, list):
-            raise PlatformUnavailable("智慧树考试列表返回格式异常，请稍后重试")
+            raise PlatformResponseError("智慧树考试列表返回格式异常，请稍后重试")
         return rt
 
     def shared_school_id(self):
@@ -1021,7 +1024,7 @@ class ZHSApi:
         try:
             return int(state)
         except (TypeError, ValueError):
-            raise PlatformUnavailable("智慧树答案锁状态返回异常，请稍后重试") from None
+            raise PlatformResponseError("智慧树答案锁状态返回异常，请稍后重试") from None
 
     # What the platform's exam list asks before it shows the entry picture code, in its order (stuExamWeb
     # bindstateChangeLeft → checkLocationAndFace → checkFaceAndGoExam, 2026-11-25). See zhs.answer.exam_entry_check.
@@ -1052,7 +1055,7 @@ class ZHSApi:
 
     def _exam_image(self, url, label):
         if not isinstance(url, str) or not url.strip():
-            raise PlatformUnavailable("智慧树%s返回格式异常，请稍后重试" % label)
+            raise PlatformResponseError("智慧树%s返回格式异常，请稍后重试" % label)
         url = url.strip()
         if url.startswith("data:"):
             try:
@@ -1068,7 +1071,7 @@ class ZHSApi:
             url = EXAM_PAGE + url
         parsed = urllib.parse.urlsplit(url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise PlatformUnavailable("智慧树%s返回格式异常，请稍后重试" % label)
+            raise PlatformResponseError("智慧树%s返回格式异常，请稍后重试" % label)
         image = self._request("GET", url, expect_json=False, origin=EXAM_PAGE).content
         if not image:
             raise PlatformUnavailable("智慧树%s是空的，请换一张" % label)
@@ -1096,7 +1099,7 @@ class ZHSApi:
         url = rt.get("url") if isinstance(rt, dict) else None
         key = rt.get("keyCaptchaKey") if isinstance(rt, dict) else None
         if not isinstance(url, str) or not url or not key:
-            raise PlatformUnavailable("智慧树验证码返回格式异常，请稍后重试")
+            raise PlatformResponseError("智慧树验证码返回格式异常，请稍后重试")
         return self._exam_image(url, "验证码图片"), key
 
     def shared_exam_captcha_check(self, code, key, stu_exam_id):
@@ -1188,7 +1191,7 @@ class ZHSApi:
              "achieveCount": str(count)},
         ).get("rt")
         if not isinstance(rt, dict):
-            raise PlatformUnavailable("智慧树交卷结果返回格式异常，请稍后重试")
+            raise PlatformResponseError("智慧树交卷结果返回格式异常，请稍后重试")
         # Platform's doExamination apiSubmitExam: statu 1 = submitted (score hidden),
         # statu 0 with score = submitted and immediately graded (nowScore = rt.score).
         statu = str(rt.get("statu"))

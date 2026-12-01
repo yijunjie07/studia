@@ -748,5 +748,36 @@ class SharedExamApiTest(unittest.TestCase):
         self.assertEqual(body["achieveCount"], "4")
 
 
+class ResponseErrorClassTest(unittest.TestCase):
+    """A 4xx or an unreadable answer is an adapter gap (protocol); outages stay transient."""
+
+    def call(self, response):
+        from core.auth import PlatformResponseError
+        client = make_api()
+        client.session.request.return_value = response
+        with self.assertLogs("zhs.api", "WARNING"), self.assertRaises(PlatformUnavailable) as ctx:
+            client.secure(FailureDiagnosticsTest.URL, {})
+        return ctx.exception.failure_class, isinstance(ctx.exception, PlatformResponseError)
+
+    def test_http_status_decides_the_class(self):
+        for status, expected in ((404, "protocol"), (400, "protocol"), (405, "protocol"),
+                                 (500, "transient"), (502, "transient"), (429, "transient"), (408, "transient")):
+            with self.subTest(status=status):
+                self.assertEqual(self.call(json_response({}, status)), (expected, expected == "protocol"))
+
+    def test_non_json_and_non_object_answers_are_protocol(self):
+        broken = json_response({})
+        broken.json.side_effect = ValueError("not json")
+        self.assertEqual(self.call(broken), ("protocol", True))
+        self.assertEqual(self.call(json_response([1, 2])), ("protocol", True))
+
+    def test_connection_failures_stay_transient(self):
+        client = make_api()
+        client.session.request.side_effect = requests.ConnectionError("reset")
+        with self.assertLogs("zhs.api", "WARNING"), self.assertRaises(PlatformUnavailable) as ctx:
+            client.secure(FailureDiagnosticsTest.URL, {})
+        self.assertEqual(ctx.exception.failure_class, "transient")
+
+
 if __name__ == "__main__":
     unittest.main()

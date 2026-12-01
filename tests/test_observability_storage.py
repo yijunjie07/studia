@@ -149,5 +149,23 @@ class LogRetentionAndAuditTest(unittest.TestCase):
             self.assertIn("……超过 20MB，后面的省略了，请缩短时间段", exported)
 
 
+class RetentionOverflowTest(unittest.TestCase):
+    def test_absurd_retention_values_never_stop_a_logger(self):
+        from core.observability.storage import MAX_RETENTION_DAYS, DailyFileHandler
+
+        with tempfile.TemporaryDirectory() as directory:
+            old = Path(directory) / "studia-log_2000-01-01.log"
+            old.write_text("old")
+            for value in (10 ** 7, 10 ** 30):
+                handler = DailyFileHandler(directory, retention_days=value)
+                self.assertEqual(handler.retention_days, MAX_RETENTION_DAYS)
+                handler.close()
+            with patch.dict(os.environ, {"STUDIA_LOG_RETENTION_DAYS": "1000000"}):
+                handler = DailyFileHandler(directory)
+                self.assertEqual(handler.retention_days, MAX_RETENTION_DAYS)
+                handler.close()
+            self.assertTrue(old.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

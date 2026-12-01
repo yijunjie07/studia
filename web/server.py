@@ -1155,7 +1155,8 @@ class Studia:
             non_adaptation_error = exc.status in (400, 401, 403, 429)
             state, summary = "waiting" if exc.status == 401 else "error", str(exc)
         except Exception as exc:
-            non_adaptation_error = isinstance(exc, (AIError, PlatformUnavailable, RequestRateLimited))
+            non_adaptation_error = (isinstance(exc, (AIError, PlatformUnavailable, RequestRateLimited))
+                                    and getattr(exc, "failure_class", "") != "protocol")
             logger.exception("网页任务失败 · %s · 课程「%s」（%s）· %s", pname, course_name, course_id, title)
             state, summary = "error", str(exc) or "任务失败"
         finally:

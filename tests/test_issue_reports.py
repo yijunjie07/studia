@@ -983,6 +983,21 @@ class StudiaJobCheckAndHostedFlowTest(unittest.TestCase):
                          [("paper_skipped", "试卷2"), ("paper_error", "试卷3")])
 
 
+    def test_job_level_unreadable_answers_are_reported_but_outages_are_not(self):
+        from core.auth import PlatformResponseError, PlatformUnavailable
+
+        def failing(exc):
+            def target():
+                raise exc
+            return target
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = Studia(SettingsStore(directory))
+            job, _ = self._run_stub_job(app, failing(PlatformUnavailable("智慧树返回 HTTP 503，请稍后重试")))
+            self.assertIsNone(job.get("issue_check"))
+            job, _ = self._run_stub_job(app, failing(PlatformResponseError("智慧树课程列表返回格式异常，请稍后重试")))
+            self.assertEqual([it["code"] for it in job["issue_check"]["items"]], ["job_error"])
+
 def _studia_js_functions(*names):
     """Top-level function declarations from studia.js, each ending at its column-0 closing brace."""
     src = (Path(__file__).resolve().parent.parent / "web" / "static" / "studia.js").read_text(encoding="utf-8")

@@ -16,6 +16,7 @@ from typing import Optional
 from core.observability.redact import redact
 
 DEFAULT_RETENTION_DAYS = 14
+MAX_RETENTION_DAYS = 36500
 AUDIT_MAX_BYTES = 10 * 1024 * 1024
 EXPORT_LIMIT = 20 * 1024 * 1024
 
@@ -46,14 +47,15 @@ _DEFAULT_LINE_CONTEXT = line_context
 
 
 def _resolve_retention_days(retention_days: Optional[int]) -> int:
-    if retention_days is not None:
-        return max(0, int(retention_days))
-    raw = os.environ.get("STUDIA_LOG_RETENTION_DAYS", "").strip()
-    if not raw:
-        return DEFAULT_RETENTION_DAYS
     try:
-        return max(0, int(raw))
-    except ValueError:
+        if retention_days is None:
+            raw = os.environ.get("STUDIA_LOG_RETENTION_DAYS", "").strip()
+            if not raw:
+                return DEFAULT_RETENTION_DAYS
+            retention_days = int(raw)
+        # Anything past a century means "keep forever"; date arithmetic overflows near 2.7 million years.
+        return min(max(0, int(retention_days)), MAX_RETENTION_DAYS)
+    except (TypeError, ValueError, OverflowError):
         return DEFAULT_RETENTION_DAYS
 
 
@@ -93,7 +95,7 @@ class DailyFileHandler(logging.FileHandler):
                             entry.unlink()
                     except OSError:
                         pass
-        except OSError:
+        except Exception:  # cleanup must never stop a logger from being created
             pass
 
     @staticmethod
