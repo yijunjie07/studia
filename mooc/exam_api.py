@@ -46,6 +46,10 @@ class ExamServiceError(ExamError):
 class TaskUnavailableError(ExamError):
     """The catalog window/type forbids opening this task; other tasks may run."""
 
+    def __init__(self, message, failure_class="eligibility"):
+        super().__init__(message)
+        self.failure_class = failure_class or "eligibility"
+
 
 def _passing(error):
     """Mark a failure that the same read may get past a moment later (code 500, 5xx, dropped connection)."""

@@ -1,18 +1,19 @@
 import base64
+from datetime import datetime, timedelta, timezone
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import unquote
 
 import requests
 
-from ai.client import AIClient, AIConfig, AIError, prompt_config
+from ai.client import AIClient, AIConfig, AIError, AIResponseError, prompt_config
 from ai.questions import answer_record, prepare_question
 from ai.runner import AnswerRunner, AttemptClock, report_path
-from mooc.exam_api import ExamAPI, ExamError, checked_list
+from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, checked_list
 
 
 def question(kind=1, qid="paper-question-1"):
@@ -334,6 +335,118 @@ class WorkflowTests(unittest.TestCase):
     def test_unverified_success_stays_unknown(self):
         self.api.verify_submitted.return_value = False
         self.assertEqual(self.run_paper()["status"], "submission_unknown")
+
+    def test_unsupported_question_populates_adaptation_findings_and_snapshot(self):
+        bad_q = {
+            "id": "file-q",
+            "typeId": 12,
+            "typeName": "文件上传题",
+            "title": "<p>请上传实验压缩包</p>",
+            "token": "secret-tok-123",
+            "dataJson": json.dumps([{"SortOrder": 0, "Content": "附件"}]),
+        }
+        self.api.paper.return_value["questions"].append(bad_q)
+        report = self.run_paper()
+        self.assertEqual(report["status"], "needs_review")
+        self.assertEqual(report["failure_class"], "adaptation")
+        findings = report.get("findings") or []
+        self.assertEqual(len(findings), 1)
+        f = findings[0]
+        self.assertEqual(f["code"], "paper_error")
+        self.assertEqual(f["reason_key"], "qtype:12")
+        ev = f.get("evidence") or {}
+        self.assertEqual(ev["stage"], "parse_question")
+        self.assertEqual(ev["question_no"], "2")
+        self.assertEqual(ev["type_id"], 12)
+        self.assertEqual(ev["type_name"], "文件上传题")
+        self.assertEqual(ev["title"], "请上传实验压缩包")
+        self.assertEqual(ev["snapshot"]["typeId"], 12)
+        self.assertEqual(ev["snapshot"]["token"], "[hidden]")
+        self.assertNotIn("secret-tok-123", json.dumps(report, ensure_ascii=False))
+
+    def test_duplicate_reason_keys_deduplicate_and_ai_needs_review_not_adaptation(self):
+        self.api.paper.return_value["questions"] = [
+            question(),
+            {"id": "f1", "typeId": 12, "typeName": "文件上传题", "title": "上传1"},
+            {"id": "f2", "typeId": 12, "typeName": "文件上传题", "title": "上传2"},
+            {"id": "f3", "typeId": 15, "typeName": "连线题", "title": "连线"},
+        ]
+        report = self.run_paper()
+        self.assertEqual(report["status"], "needs_review")
+        self.assertEqual(report["failure_class"], "adaptation")
+        findings = report.get("findings") or []
+        self.assertEqual([f["reason_key"] for f in findings], ["qtype:12", "qtype:15"])
+        self.assertEqual(findings[0]["evidence"]["question_no"], "2、3")
+
+        self.api.paper.return_value["questions"] = [question()]
+        self.api.paper.return_value["taskExamRecord"]["id"] = "task-ai-fail"
+        self.ai.answer.side_effect = AIError("AI failed")
+        ai_fail = self.run_paper()
+        self.assertEqual(ai_fail["status"], "needs_review")
+        self.assertEqual(ai_fail["failure_class"], "ai")
+        self.assertFalse(ai_fail.get("findings"))
+
+    def test_submit_failure_classification_transient_vs_protocol(self):
+        self.api.submit.side_effect = ExamServiceError("平台服务不可用（HTTP 503）")
+        transient = self.run_paper()
+        self.assertEqual(transient["status"], "submission_unknown")
+        self.assertEqual(transient["failure_class"], "transient")
+        self.assertTrue(transient.get("stop_queue"))
+        self.assertFalse(transient.get("findings"))
+
+        self.api.submit.side_effect = None
+        self.api.verify_submitted.return_value = False
+        self.api.paper.return_value["taskExamRecord"]["id"] = "task-proto"
+        runner = AnswerRunner(self.api, self.ai, self.temp.name, auto_submit=True, output=Mock(), clock_factory=FakeClock)
+        protocol = runner.run_paper(self.course, {"id": "exam-proto", "name": "测试测验"}, 3)
+        self.assertEqual(protocol["status"], "submission_unknown")
+        self.assertEqual(protocol["failure_class"], "protocol")
+        findings = protocol.get("findings") or []
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["code"], "paper_unknown")
+        self.assertEqual(findings[0]["evidence"]["stage"], "submit")
+
+    def test_run_paper_emits_record_paper_summary_info_log(self):
+        with self.assertLogs("ai.runner", "INFO") as captured:
+            report = self.run_paper()
+        self.assertEqual(report["status"], "submitted")
+        lines = [line for line in captured.output if "汇总：" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("MOOC", lines[0])
+        self.assertIn("测试音乐课", lines[0])
+        self.assertIn("测试测验", lines[0])
+        self.assertIn("汇总：submitted", lines[0])
+        self.assertIn("共 1 题（记忆复用 0 / AI 1 / 重试 0 / 兜底 0）", lines[0])
+
+    def test_run_paper_summary_counts_retries_and_guesses_and_in_run_unavailable(self):
+        self.api.paper.return_value["questions"] = [question(qid="q1"), question(qid="q2")]
+        self.ai.answer.side_effect = [
+            AIResponseError("临时错误"),
+            {"answer": "A", "confidence": 0.9, "explanation": "ok"},
+            {"answer": None, "confidence": 0.1, "explanation": "unsure"},
+        ]
+        self.ai.guess.return_value = {"answer": "B", "confidence": 0.3, "explanation": "guess"}
+        runner = AnswerRunner(self.api, self.ai, self.temp.name, auto_submit=True, output=Mock(), clock_factory=FakeClock)
+        with patch("ai.runner.time.sleep", return_value=None), self.assertLogs("ai.runner", "INFO") as captured:
+            report = runner.run_paper(self.course, {"id": "exam-metrics", "name": "统计测试"}, 3)
+        self.assertEqual(report["status"], "submitted")
+        lines = [line for line in captured.output if "汇总：" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("共 2 题（记忆复用 0 / AI 1 / 重试 1 / 兜底 1）", lines[0])
+
+        # TaskUnavailableError raised during _run_paper carries availability.failure_class onto report
+        item = {"id": "exam-late", "name": "即将截止", "endTime": "2026-10-10 15:00:00"}
+        now = [datetime(2026, 10, 10, 15, 0, 0, tzinfo=timezone(timedelta(hours=8)))]
+        def expire_on_records(_):
+            now[0] = now[0] + timedelta(seconds=1)
+            return []
+        self.api.records.side_effect = expire_on_records
+        with patch("core.task_capabilities.datetime") as clock:
+            clock.fromisoformat.side_effect = datetime.fromisoformat
+            clock.now.side_effect = lambda tz: now[0]
+            late = AnswerRunner(self.api, self.ai, self.temp.name, output=Mock()).run_paper(self.course, item, 3)
+        self.assertEqual(late["status"], "skipped")
+        self.assertEqual(late["failure_class"], "eligibility")
 
     def test_reports_scoped_to_account(self):
         first = report_path(self.temp.name, "one", self.course, "exam")

@@ -70,6 +70,40 @@ class AvailabilityTests(unittest.TestCase):
         self.assertEqual(self.check(dict(FUTURE,typeId=3)).label,'暂不支持')
         self.assertTrue(self.check({'status':205}).available)
 
+    def test_failure_class_distinguishes_adaptation_eligibility_and_risk(self):
+        self.assertEqual(capability.TaskAvailability(False,'自定义','原因').failure_class,'')
+        self.assertEqual(self.check(OPEN).failure_class,'')
+        for item in (dict(OPEN,typeId=3),dict(OPEN,typeId='3'),{'startTime':'not-a-date'},
+                     {'startTime':'2026-12-31','endTime':'2026-01-01'},
+                     {'_unavailable':('状态未知','未知')},{'_unavailable':('新状态','未知')}):
+            with self.subTest(adaptation=item):
+                state=self.check(item)
+                self.assertFalse(state.available)
+                self.assertEqual(state.failure_class,'adaptation')
+        for item in (FUTURE,CLOSED,dict(OPEN,status=-1),dict(OPEN,status=-2),dict(OPEN,answerCount=-1),
+                     {'startTime':'2026-12-28 00:00:00'},{'endTime':'2026-10-01 00:00:00'},
+                     {'_unavailable':('已满分','满分')},{'_unavailable':('无重做次数','用完')},
+                     {'_unavailable':('无剩余次数','用完')},{'_unavailable':('已提交','已交')},
+                     {'_unavailable':('禁止考试','禁止')}):
+            with self.subTest(eligibility=item):
+                state=self.check(item)
+                self.assertFalse(state.available)
+                self.assertEqual(state.failure_class,'eligibility')
+        risk_state=self.check({'_unavailable':('需要验证','去网页验证')})
+        self.assertFalse(risk_state.available)
+        self.assertEqual(risk_state.failure_class,'risk')
+
+    def test_task_unavailable_error_defaults_and_propagates_failure_class(self):
+        from mooc.exam_api import TaskUnavailableError
+        self.assertEqual(TaskUnavailableError('默认').failure_class,'eligibility')
+        with tempfile.TemporaryDirectory() as directory:
+            runner=AnswerRunner(Mock(),Mock(),directory)
+            for item,expected in ((dict(OPEN,typeId=3),'adaptation'),(FUTURE,'eligibility'),(CLOSED,'eligibility')):
+                with self.subTest(expected=expected):
+                    with self.assertRaises(TaskUnavailableError) as ctx:
+                        runner.run_paper(COURSE,item,2)
+                    self.assertEqual(ctx.exception.failure_class,expected)
+
 
 class AvailabilityWorkflowTests(unittest.TestCase):
     def view(self,answers=()):

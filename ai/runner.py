@@ -7,17 +7,142 @@ import time
 from pathlib import Path
 
 from mooc.exam_api import ExamError, ExamServiceError, TaskUnavailableError
-from mooc.export_questions import get_questions_from_paper, paper_display_name, paper_exam_id, safe_filename
+from mooc.export_questions import (
+    clean_html_text,
+    get_questions_from_paper,
+    paper_display_name,
+    paper_exam_id,
+    safe_filename,
+)
 from core.log import Logger, summarize_fields
+from core.observability.events import record_paper_summary
+from core.observability.findings import MAX_FINDINGS, make_finding, normalize_evidence
+from core.observability.redact import snapshot
 from core.reporting import Reporter, child_thread_name, log_callback
 from ai.memory import learn as learn_answers, remembered_value, scope as answer_scope
 from ai.client import AIError, AIServiceError
 from ai.concurrency import ParallelAnswers, prepared_items
 from core.concurrency import validate_workers
 from ai.questions import answer_record, model_question, question_fingerprint
-from core.task_capabilities import task_availability
+from core.task_capabilities import task_availability, task_type_label
 
 logger = Logger(__name__).get_log()
+
+
+class _PaperExamError(ExamError):
+    """Internal ExamError carrying failure classification and optional structured findings."""
+
+    def __init__(self, message, *, failure_class=None, findings=None):
+        super().__init__(message)
+        self.failure_class = failure_class
+        self.findings = findings
+
+
+def _extract_question_type(raw):
+    if not isinstance(raw, dict):
+        return None, ""
+    qt = raw.get("typeId")
+    if isinstance(qt, dict):
+        tid = qt.get("id")
+        tname = qt.get("name") or raw.get("typeName") or raw.get("questionTypeName")
+    else:
+        tid = qt
+        tname = raw.get("typeName") or raw.get("questionTypeName")
+    if tid not in (None, "") and not isinstance(tid, bool):
+        try:
+            tid = int(tid)
+        except (TypeError, ValueError):
+            tid = str(tid).strip() or None
+    else:
+        tid = None
+    return tid, str(tname or "").strip()
+
+
+def _question_evidence(stage, raw, *, question_no=""):
+    evidence = {"stage": stage}
+    if question_no not in (None, ""):
+        evidence["question_no"] = str(question_no)
+    if isinstance(raw, dict):
+        tid, tname = _extract_question_type(raw)
+        if tid not in (None, ""):
+            evidence["type_id"] = tid
+        if tname:
+            evidence["type_name"] = tname
+        raw_stem = raw.get("title") if raw.get("title") not in (None, "") else raw.get("content")
+        if raw_stem not in (None, ""):
+            title = " ".join(clean_html_text(str(raw_stem)).split())
+            if title:
+                evidence["title"] = title[:80]
+    if raw is not None:
+        evidence["snapshot"] = snapshot(raw)
+    return normalize_evidence(evidence) or {"stage": stage}
+
+
+def _reason_key_for_parse_error(raw, exc):
+    msg = str(exc)
+    tid, _ = _extract_question_type(raw)
+    if "暂不支持题型" in msg:
+        suffix = msg.split("暂不支持题型", 1)[1].strip()
+        key_id = tid if tid not in (None, "") else (suffix if suffix and suffix != "None" else "unknown")
+        return "qtype:%s" % key_id
+    if "题目格式未知" in msg:
+        return "bad_shape"
+    if "缺少平台试题 ID" in msg:
+        return "missing_id"
+    if "题干为空" in msg:
+        return "empty_stem"
+    if "选项内容为空" in msg:
+        return "empty_option"
+    if "选项" in msg and ("未知" in msg or "无效" in msg or "SortOrder" in msg):
+        return "bad_options"
+    if "无法确定填空数量" in msg:
+        return "bad_blanks"
+    if "重复试题 ID" in msg:
+        return "duplicate_id"
+    return "qtype:%s" % tid if tid not in (None, "") else type(exc).__name__
+
+
+def _assemble_preparation_findings(paper_name, kind_label, missing):
+    groups = {}
+    for row in missing:
+        reason_key = row.get("reason_key")
+        if not reason_key:
+            continue
+        qno = str(row.get("question_number") or "")
+        group = groups.get(reason_key)
+        if group is None:
+            if len(groups) >= MAX_FINDINGS:
+                continue
+            groups[reason_key] = {
+                "reason_key": reason_key,
+                "qnos": [qno] if qno else [],
+                "error": row.get("error") or "题目解析失败",
+                "evidence": dict(row.get("evidence") or {}),
+            }
+        elif qno and qno not in group["qnos"]:
+            group["qnos"].append(qno)
+    findings = []
+    for group in groups.values():
+        qnos = group["qnos"]
+        detail = (
+            "第 %s 题：%s" % ("、".join(qnos), group["error"])
+            if qnos
+            else group["error"]
+        )
+        evidence = dict(group["evidence"])
+        if qnos:
+            evidence["question_no"] = "、".join(qnos)
+        findings.append(
+            make_finding(
+                "paper_error",
+                name=paper_name,
+                kind=kind_label,
+                detail=detail,
+                reason_key=group["reason_key"],
+                evidence=evidence,
+            )
+        )
+    return findings
 
 
 
@@ -55,7 +180,7 @@ class AttemptClock:
                 raise self.error
             raise ExamError(self.error)
         if self.remaining is not None and self.elapsed >= self.remaining:
-            raise ExamError("试卷剩余时间已用尽，停止交卷；请在网页核对状态")
+            raise _PaperExamError("试卷剩余时间已用尽，停止交卷；请在网页核对状态", failure_class="eligibility")
 
     @property
     def elapsed(self):
@@ -259,7 +384,7 @@ class AnswerRunner:
     def run_paper(self, course, item, category):
         availability = task_availability(item, category)
         if not availability.available:
-            raise TaskUnavailableError(availability.reason)
+            raise TaskUnavailableError(availability.reason, availability.failure_class)
         self.reused = False
         self.progress.detail("准备试卷：" + paper_display_name(item))
         self.progress.questions("读取试卷", 0)
@@ -304,9 +429,20 @@ class AnswerRunner:
                   "auto_submit": self.auto_submit, "model": self.ai.config.model,
                   "task_id": previous.get("task_id"),
                   "submitted_task_ids": submitted_task_ids}
+        kind_label = task_type_label(item, category)
         clock = None
         parallel = None
+        started_at = time.monotonic()
         completed, question_total = 0, None
+        reuse_count = 0
+        memory_count = 0
+        ai_ok = 0
+        ai_retries = 0
+        guessed = 0
+
+        def note_retry(_retry=None):
+            nonlocal ai_retries
+            ai_retries += 1
         # Nothing below may touch the on-disk report until the fresh checkpoint is
         # fully prepared; the previous attempt stays readable for a later retry.
         fresh_checkpoint_ready = False
@@ -318,26 +454,41 @@ class AnswerRunner:
                                          if str(r.get("status")) == "2" and (r.get("id") or r.get("taskId"))])
             availability = task_availability(item, category)
             if not availability.available:
-                raise TaskUnavailableError(availability.reason)
+                raise TaskUnavailableError(availability.reason, availability.failure_class)
             paper = self.api.paper(exam_id)
             task = paper.get("taskExamRecord") or {}
             if str(paper.get("tjzt")) == "1" or str(task.get("status")) != "0":
-                raise ExamError("平台未提供新的可作答记录，本次无法再次作答；请检查剩余次数和开放状态")
+                raise _PaperExamError("平台未提供新的可作答记录，本次无法再次作答；请检查剩余次数和开放状态",
+                                      failure_class="eligibility")
             owner = task.get("userId") or task.get("studentId")
             if owner and str(owner) != str(self.api.user_id):
-                raise ExamError("作答记录与当前账号不匹配")
+                raise _PaperExamError("作答记录与当前账号不匹配", failure_class="protocol")
             task_id = task.get("id")
             if not task_id:
-                raise ExamError("未取得作答记录 ID，停止处理")
+                raise _PaperExamError("未取得作答记录 ID，停止处理", failure_class="protocol")
             if str(task_id) in submitted_task_ids or attempt_not_draft(records, task_id):
-                raise ExamError("平台未提供新的可作答记录，本次无法再次作答；请刷新任务状态")
+                raise _PaperExamError("平台未提供新的可作答记录，本次无法再次作答；请刷新任务状态",
+                                      failure_class="eligibility")
             if str(paper.get("typeId")) == "3" or str(paper.get("questionSettingMethod")) == "3":
                 logger.warning(
                     "MOOC · 课程「%s」· 试卷「%s」（exam_id=%s）· 附件或材料试卷暂不支持自动作答 · 原始字段：%s",
                     report["course"], report["paper"], exam_id,
                     summarize_fields(paper, keys=("id", "name", "typeId", "questionSettingMethod", "questionCount", "tjzt")),
                 )
-                raise ExamError("附件或材料试卷暂不支持自动作答")
+                raise _PaperExamError(
+                    "附件或材料试卷暂不支持自动作答",
+                    failure_class="adaptation",
+                    findings=[
+                        make_finding(
+                            "paper_error",
+                            name=report["paper"],
+                            kind=kind_label,
+                            detail="附件或材料试卷暂不支持自动作答",
+                            reason_key="attachment_paper",
+                            evidence={"stage": "open", "snapshot": snapshot(paper)},
+                        )
+                    ],
+                )
             raw_questions = get_questions_from_paper(paper)
             if not raw_questions:
                 logger.warning(
@@ -345,7 +496,20 @@ class AnswerRunner:
                     report["course"], report["paper"], exam_id,
                     summarize_fields(paper, keys=("id", "name", "typeId", "questionSettingMethod", "questionCount")),
                 )
-                raise ExamError("试卷为空或结构不受支持")
+                raise _PaperExamError(
+                    "试卷为空或结构不受支持",
+                    failure_class="adaptation",
+                    findings=[
+                        make_finding(
+                            "paper_error",
+                            name=report["paper"],
+                            kind=kind_label,
+                            detail="试卷为空或结构不受支持",
+                            reason_key="empty_or_unsupported_paper",
+                            evidence={"stage": "open", "snapshot": snapshot(paper)},
+                        )
+                    ],
+                )
             # Do not submit a parsed subset of a paper.
             count = paper.get("questionCount")
             if count is not None and int(count) != len(raw_questions):
@@ -354,14 +518,43 @@ class AnswerRunner:
                     report["course"], report["paper"], exam_id, count, len(raw_questions),
                     summarize_fields(paper, keys=("id", "name", "typeId", "questionSettingMethod", "questionCount")),
                 )
-                raise ExamError("试卷声明题数与解析题数不一致")
+                raise _PaperExamError(
+                    "试卷声明题数与解析题数不一致",
+                    failure_class="protocol",
+                    findings=[
+                        make_finding(
+                            "paper_error",
+                            name=report["paper"],
+                            kind=kind_label,
+                            detail="试卷声明题数 %s 与解析题数 %s 不一致" % (count, len(raw_questions)),
+                            reason_key="question_count_mismatch",
+                            evidence={"stage": "open", "snapshot": snapshot(paper)},
+                        )
+                    ],
+                )
             remaining = paper.get("surplusSecond")
             if remaining is not None:
                 remaining = int(remaining)
                 if remaining <= 0:
-                    raise ExamError("试卷已无剩余时间")
+                    raise _PaperExamError("试卷已无剩余时间", failure_class="eligibility")
             report["task_id"] = str(task_id)
-            items = prepared_items(raw_questions)
+            try:
+                items = prepared_items(raw_questions)
+            except (ValueError, TypeError) as exc:
+                raise _PaperExamError(
+                    str(exc),
+                    failure_class="adaptation",
+                    findings=[
+                        make_finding(
+                            "paper_error",
+                            name=report["paper"],
+                            kind=kind_label,
+                            detail=str(exc),
+                            reason_key="bad_sublist",
+                            evidence={"stage": "parse_question", "snapshot": snapshot(paper)},
+                        )
+                    ],
+                ) from exc
             report["status"] = "answering"
             entries, saved_answers = {}, {}
             question_total = len(items)
@@ -494,9 +687,14 @@ class AnswerRunner:
                             raise generated
                         answer = generated
                     else:
-                        answer = self.answer_question(model_question(q), clock,
-                            on_retry=lambda retry: self.progress.questions(
-                                stage + " · 重试 %s/2" % retry, completed, question_total))
+                        answer = self.answer_question(
+                            model_question(q),
+                            clock,
+                            on_retry=lambda retry: (
+                                note_retry(retry),
+                                self.progress.questions(stage + " · 重试 %s/2" % retry, completed, question_total),
+                            ),
+                        )
                     self.progress.questions(stage + " · 校验答案", completed, question_total)
                     try:
                         entry = answer_record(q, answer.get("answer"))
@@ -504,15 +702,27 @@ class AnswerRunner:
                         # 一道题空着整份卷就不交、一分没有：没把握（null）或格式不对，都再问一次，
                         # 要它给出最可能的答案；报告里标「推测」。
                         self.output("第 %s 题 AI 没给出可用答案（%s），改为让它给出最可能的答案" % (position + 1, exc))
-                        answer = dict(self.answer_question(model_question(q), clock, guess=True), guessed=True)
+                        answer = dict(
+                            self.answer_question(model_question(q), clock, on_retry=note_retry, guess=True),
+                            guessed=True,
+                        )
                         entry = answer_record(q, answer.get("answer"))
                     item_report.update(answer)
                     entries[position] = entry
                     item_report["record"] = entry
                     item_report["source"] = "ai"
                     item_report["question_fingerprint"] = question_fingerprint(q)
+                    if answer.get("guessed"):
+                        guessed += 1
+                    else:
+                        ai_ok += 1
                 except (ValueError, TypeError, AIError) as exc:
                     item_report["error"] = str(exc)
+                    if preparation_error is not None:
+                        item_report["reason_key"] = _reason_key_for_parse_error(value, preparation_error)
+                        item_report["evidence"] = _question_evidence(
+                            "parse_question", value, question_no=str(position + 1)
+                        )
                     logger.warning(
                         "MOOC · 课程「%s」· 试卷「%s」· 第 %s 题失败：%s · 原始题目字段：%s",
                         report["course"], report["paper"], position + 1, exc,
@@ -520,11 +730,11 @@ class AnswerRunner:
                     )
                     if isinstance(exc, AIServiceError):
                         save_answer(position, item_report)
-                        report.update(status="ai_error", message=str(exc))
+                        report.update(status="ai_error", message=str(exc), failure_class="ai")
                         return report
                     if parallel is not None and parallel.fatal_error is not None:
                         save_answer(position, item_report)
-                        report.update(status="ai_error", message=str(parallel.fatal_error))
+                        report.update(status="ai_error", message=str(parallel.fatal_error), failure_class="ai")
                         return report
                     # Unsupported or invalid questions are reported and kept in
                     # the local report; the paper is never submitted incomplete.
@@ -601,6 +811,12 @@ class AnswerRunner:
                                    for row in missing[:3])
                 report.update(status="needs_review", message="%s 题没答上（%s%s），仅保存本地报告，未交卷"
                               % (len(missing), reasons, " 等" if len(missing) > 3 else ""))
+                prep_findings = _assemble_preparation_findings(report["paper"], kind_label, missing)
+                if prep_findings:
+                    report["failure_class"] = "adaptation"
+                    report["findings"] = prep_findings
+                else:
+                    report["failure_class"] = "ai"
             elif not self.auto_submit:
                 report.update(status="preview", message="答案已保存到本地，未向平台保存或提交答案")
             else:
@@ -631,11 +847,11 @@ class AnswerRunner:
                 # Recheck this attempt, not the entire history. A browser may
                 # have submitted this same draft while AI was still answering.
                 if attempt_not_draft(self.api.records(exam_id), task_id):
-                    raise ExamError("本轮作答状态已变化，停止交卷")
+                    raise _PaperExamError("本轮作答状态已变化，停止交卷", failure_class="eligibility")
                 clock.check()
                 availability = task_availability(item, category)
                 if not availability.available:
-                    raise TaskUnavailableError(availability.reason)
+                    raise TaskUnavailableError(availability.reason, availability.failure_class)
                 payload = {
                     "courseId": course["courseId"], "courseInfoId": course.get("id") or course.get("courseInfoId"),
                     "examId": exam_id, "examName": paper.get("name") or report["paper"],
@@ -654,14 +870,51 @@ class AnswerRunner:
                     report.update(status="submitted", message="平台作答记录已确认交卷")
                     self.learn(course, exam_id, [str(task_id)])
                 else:
-                    report.update(status="submission_unknown", message="请求已发送但未确认已交卷状态，请在网页核对；不会自动重发")
+                    detail = "请求已发送但未确认已交卷状态，请在网页核对；不会自动重发"
+                    report.update(
+                        status="submission_unknown",
+                        message=detail,
+                        failure_class="protocol",
+                        findings=[
+                            make_finding(
+                                "paper_unknown",
+                                name=report["paper"],
+                                kind=kind_label,
+                                detail=detail,
+                                reason_key="verify_submitted_false",
+                                evidence={"stage": "submit"},
+                            )
+                        ],
+                    )
         except TaskUnavailableError as exc:
-            report.update(status="skipped", message=str(exc))
+            report.update(status="skipped", message=str(exc), failure_class=exc.failure_class)
         except (ExamError, ValueError, TypeError, KeyError) as exc:
             state = "submission_unknown" if report["status"] == "submitting" else "error"
             report.update(status=state, message=str(exc))
             if isinstance(exc, ExamServiceError):
+                report["failure_class"] = "transient"
                 report["stop_queue"] = True
+            elif state == "submission_unknown":
+                report["failure_class"] = "protocol"
+                report["findings"] = [
+                    make_finding(
+                        "paper_unknown",
+                        name=report["paper"],
+                        kind=kind_label,
+                        detail=str(exc),
+                        reason_key="submit_rejected",
+                        evidence={"stage": "submit"},
+                    )
+                ]
+            else:
+                fc = getattr(exc, "failure_class", None)
+                if not fc and isinstance(exc, (ValueError, TypeError, KeyError)):
+                    fc = "protocol"
+                if fc:
+                    report["failure_class"] = fc
+                exc_findings = getattr(exc, "findings", None)
+                if exc_findings:
+                    report["findings"] = list(exc_findings)
         finally:
             if parallel is not None:
                 parallel.close()
@@ -686,4 +939,18 @@ class AnswerRunner:
                     report["course"], report["paper"], exam_id, report["status"],
                     report.get("message") or "无详情",
                 )
+            record_paper_summary(
+                logger,
+                platform="MOOC",
+                course=report["course"] or "未知课程",
+                paper=report["paper"],
+                status=report["status"],
+                total=question_total or 0,
+                reused=reuse_count + memory_count,
+                ai_ok=ai_ok,
+                ai_retries=ai_retries,
+                guessed=guessed,
+                elapsed_s=time.monotonic() - started_at,
+                message=report.get("message") or "",
+            )
         return report

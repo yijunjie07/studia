@@ -331,6 +331,75 @@ class MoocDiagnosticLoggingTest(unittest.TestCase):
         self.assertIn("暂不支持题型 12", warnings)
         self.assertIn("文件上传题", warnings)
 
+    def test_mooc_unknown_node_type_attaches_reason_key_and_evidence_snapshot(self):
+        client = Mock()
+        client.study_design_list.return_value = [{"id": "ch1", "name": "第一章"}]
+        client.study_record_list.side_effect = [[], []]
+        client.get_cell_list.return_value = [
+            {
+                "id": "node-vr-1",
+                "courseId": "c1",
+                "courseInfoId": "ci1",
+                "name": "虚拟仿真实验",
+                "fileType": "vr_lab",
+                "cellType": 8,
+                "token": "secret-node-token",
+                "fileUrl": '{"url":"https://cdn.example.test/lab.zip?auth_key=xyz123"}',
+            }
+        ]
+        client.study_record.return_value = {"code": 200, "msg": "ok"}
+
+        with patch("mooc.main.time.sleep", return_value=None):
+            handler = AIMoocHandler(
+                client=client,
+                course_rows=[{"id": "ci1", "courseId": "c1", "courseName": "工程实训", "studySpeed": 10}],
+                max_workers=1,
+            )
+
+        by_code = {f["code"]: f for f in handler.findings}
+        self.assertIn("unknown_type", by_code)
+        uf = by_code["unknown_type"]
+        self.assertEqual(uf["reason_key"], "resource:vr_lab")
+        ev = uf.get("evidence") or {}
+        self.assertEqual(ev.get("stage"), "study_unit")
+        self.assertEqual(ev.get("type_name"), "vr_lab")
+        self.assertEqual(ev.get("title"), "虚拟仿真实验")
+        snap = ev.get("snapshot") or {}
+        self.assertEqual(snap.get("fileType"), "vr_lab")
+        self.assertEqual(snap.get("token"), "[hidden]")
+        self.assertEqual(snap.get("fileUrl", {}).get("url"), "https://cdn.example.test/lab.zip?[redacted]")
+
+        self.assertIn("unverified_unit", by_code)
+        uv = by_code["unverified_unit"]
+        self.assertEqual(uv["reason_key"], "resource:vr_lab")
+        self.assertEqual(uv["evidence"]["stage"], "study_unit")
+        self.assertEqual(uv["evidence"]["snapshot"]["fileType"], "vr_lab")
+
+    def test_mooc_skipped_and_error_nodes_attach_reason_key_and_evidence_snapshot(self):
+        client = Mock()
+        client.study_design_list.return_value = [{"id": "ch1", "name": "第一章"}]
+        client.study_record_list.side_effect = [[], []]
+        client.get_cell_list.return_value = [
+            {"id": "fold-1", "courseId": "c1", "courseInfoId": "ci1", "name": "资料文件夹", "fileType": "文件夹"},
+            {"id": "err-1", "courseId": "c1", "courseInfoId": "ci1", "name": "上传报告", "fileType": "文件提交"},
+        ]
+        client.study_record.return_value = {"code": 500, "msg": "需要手动上传"}
+
+        with patch("mooc.main.time.sleep", return_value=None):
+            handler = AIMoocHandler(
+                client=client,
+                course_rows=[{"id": "ci1", "courseId": "c1", "courseName": "实验课", "studySpeed": 10}],
+                max_workers=1,
+            )
+
+        by_code = {f["code"]: f for f in handler.findings}
+        self.assertEqual(by_code["skipped_unit"]["reason_key"], "resource:文件夹")
+        self.assertEqual(by_code["skipped_unit"]["evidence"]["stage"], "study_unit")
+        self.assertEqual(by_code["skipped_unit"]["evidence"]["snapshot"]["fileType"], "文件夹")
+        self.assertEqual(by_code["resource_error"]["reason_key"], "resource:文件提交")
+        self.assertEqual(by_code["resource_error"]["evidence"]["stage"], "study_unit")
+        self.assertEqual(by_code["resource_error"]["evidence"]["snapshot"]["fileType"], "文件提交")
+
 
 class ZhsDiagnosticLoggingTest(unittest.TestCase):
     def test_zhs_answer_runner_logs_course_name_and_raw_question_type_on_unsupported_question(self):

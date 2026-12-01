@@ -5,12 +5,28 @@ from datetime import datetime, timedelta, timezone
 
 PLATFORM_TIMEZONE = timezone(timedelta(hours=8))
 
+_UNAVAILABLE_FAILURE_CLASS = {
+    "暂不支持": "adaptation",
+    "时间未知": "adaptation",
+    "状态未知": "adaptation",
+    "次数用完": "eligibility",
+    "未开始": "eligibility",
+    "已截止": "eligibility",
+    "已满分": "eligibility",
+    "无重做次数": "eligibility",
+    "无剩余次数": "eligibility",
+    "已提交": "eligibility",
+    "禁止考试": "eligibility",
+    "需要验证": "risk",
+}
+
 
 @dataclass(frozen=True)
 class TaskAvailability:
     available: bool
     label: str = ""
     reason: str = ""
+    failure_class: str = ""
 
 
 def _platform_time(value):
@@ -45,29 +61,39 @@ def task_availability(item, category, *, now=None):
     Naive platform timestamps are Beijing time, regardless of host timezone.
     """
     if is_attachment_task(item, category):
-        return TaskAvailability(False, "暂不支持", "附件作业请在平台完成。")
+        return TaskAvailability(False, "暂不支持", "附件作业请在平台完成。", failure_class="adaptation")
     unavailable = item.get("_unavailable")
     if unavailable:
-        return TaskAvailability(False, unavailable[0], unavailable[1])
+        label = unavailable[0]
+        return TaskAvailability(
+            False,
+            label,
+            unavailable[1],
+            failure_class=_UNAVAILABLE_FAILURE_CLASS.get(label, "adaptation"),
+        )
     if str(item.get("answerCount")) == "-1":  # the catalog's "no attempt left", for every category
-        return TaskAvailability(False, "次数用完", "答题次数已用完。")
+        return TaskAvailability(False, "次数用完", "答题次数已用完。", failure_class="eligibility")
     server_label = {"-1": "未开始", "-2": "已截止"}.get(str(item.get("status")))
     if server_label:
-        return TaskAvailability(False, server_label,
-                                server_label + "；" + (task_time_hint(item) or "请刷新或在平台核对开放时间。"))
+        return TaskAvailability(
+            False,
+            server_label,
+            server_label + "；" + (task_time_hint(item) or "请刷新或在平台核对开放时间。"),
+            failure_class="eligibility",
+        )
     try:
         start, end = (_platform_time(item.get(key)) for key in ("startTime", "endTime"))
         if start and end and start > end:
             raise ValueError("Reversed catalog window")
     except ValueError:
-        return TaskAvailability(False, "时间未知", "起止时间无法识别，请刷新或在平台核对。")
+        return TaskAvailability(False, "时间未知", "起止时间无法识别，请刷新或在平台核对。", failure_class="adaptation")
     now = now or datetime.now(PLATFORM_TIMEZONE)
     if now.tzinfo is None:
         now = now.replace(tzinfo=PLATFORM_TIMEZONE)
     if start and now < start:
-        return TaskAvailability(False, "未开始", "未开始；" + task_time_hint(item))
+        return TaskAvailability(False, "未开始", "未开始；" + task_time_hint(item), failure_class="eligibility")
     if end and now > end:
-        return TaskAvailability(False, "已截止", "已截止；" + task_time_hint(item))
+        return TaskAvailability(False, "已截止", "已截止；" + task_time_hint(item), failure_class="eligibility")
     return TaskAvailability(True)
 
 

@@ -11,6 +11,7 @@ from core.study import run_resources, check_study_response
 from core.reporting import Reporter
 from core.issue_check import make_finding
 from core.log import Logger, summarize_fields
+from core.observability.redact import snapshot
 from mooc.api import AIMoocApi
 from mooc.activities import CourseActivities
 from mooc.rules import (
@@ -153,6 +154,15 @@ class AIMoocHandler:
         else:
             findings.append(item)
 
+    @staticmethod
+    def _study_unit_evidence(file_type, resource_name, node):
+        return {
+            "stage": "study_unit",
+            "type_name": file_type,
+            "title": resource_name,
+            "snapshot": snapshot(node),
+        }
+
     def process_course(self, course: Dict[str, Any]) -> None:
         """处理单个课程"""
         course_name = course.get("courseName", "未知课程")
@@ -190,6 +200,8 @@ class AIMoocHandler:
                         name=course_name,
                         kind="mooc",
                         detail="未读取到课程章节目录，当前进度未满 100%",
+                        reason_key="empty_units:mooc",
+                        evidence=self._study_unit_evidence("mooc", course_name, course),
                     )
 
             def resources():
@@ -202,7 +214,14 @@ class AIMoocHandler:
             self.run_activities(course)
         else:
             self.logging.warning(f" 课程 {course_name} 缺少 CourseInfoId，跳过")
-            self._record_finding("empty_units", name=course_name, kind="mooc", detail="课程缺少 courseInfoId")
+            self._record_finding(
+                "empty_units",
+                name=course_name,
+                kind="mooc",
+                detail="课程缺少 courseInfoId",
+                reason_key="empty_units:missing_course_info_id",
+                evidence=self._study_unit_evidence("mooc", course_name, course),
+            )
 
     def _verify_attempted(self, course_info_id, course_id):
         if self.cancel_event.is_set():
@@ -219,7 +238,9 @@ class AIMoocHandler:
         if not isinstance(latest, (list, tuple)):
             return
         done_ids = set(latest)
-        for source_id, resource_name, file_type, fields in attempted:
+        for entry in attempted:
+            source_id, resource_name, file_type, fields = entry[:4]
+            node_snap = entry[4] if len(entry) > 4 else None
             if source_id not in done_ids:
                 self.logging.warning(
                     "MOOC · 课程「%s」· 资源「%s」（类型：%s）提交后回查仍未完成 · 字段：%s",
@@ -231,6 +252,8 @@ class AIMoocHandler:
                     kind=file_type,
                     detail="学习记录接口返回成功，但回查已完成列表仍未出现",
                     fields=fields,
+                    reason_key="resource:%s" % (file_type or "unknown"),
+                    evidence=self._study_unit_evidence(file_type, resource_name, node_snap),
                 )
 
     def run_activities(self, course: Dict[str, Any]) -> None:
@@ -248,7 +271,19 @@ class AIMoocHandler:
         except Exception as error:
             self._course_failed = True
             self.logging.error("课程讨论/评价处理失败: %s", error)
-            self._record_finding("activity_error", name="课程讨论/评价", kind="activity", detail=str(error))
+            self._record_finding(
+                "activity_error",
+                name="课程讨论/评价",
+                kind="activity",
+                detail=str(error),
+                reason_key="activity:error",
+                evidence={
+                    "stage": "activity",
+                    "type_name": "activity",
+                    "title": course_name,
+                    "snapshot": snapshot(course),
+                },
+            )
             return
         label = {"submitted": "已提交五星评价", "evaluated": "已评价，跳过",
                  "failed": "失败", "skipped": "跳过"}.get(summary["evaluation"], summary["evaluation"])
@@ -263,9 +298,28 @@ class AIMoocHandler:
                 name="课程主题讨论",
                 kind="discussion",
                 detail="有 %d 个讨论未能完成" % summary["discussion_failed"],
+                reason_key="activity:discussion",
+                evidence={
+                    "stage": "activity",
+                    "type_name": "discussion",
+                    "title": course_name,
+                    "snapshot": snapshot(summary),
+                },
             )
         if summary["evaluation"] == "failed":
-            self._record_finding("activity_error", name="课程评价", kind="evaluation", detail="课程评价提交失败")
+            self._record_finding(
+                "activity_error",
+                name="课程评价",
+                kind="evaluation",
+                detail="课程评价提交失败",
+                reason_key="activity:evaluation",
+                evidence={
+                    "stage": "activity",
+                    "type_name": "evaluation",
+                    "title": course_name,
+                    "snapshot": snapshot(summary),
+                },
+            )
         self._course_processed |= summary["discussion_posted"] > 0 or summary["evaluation"] == "submitted"
         self._course_failed |= summary["discussion_failed"] > 0 or summary["evaluation"] == "failed" or self.cancel_event.is_set()
 
@@ -315,6 +369,8 @@ class AIMoocHandler:
                     kind=file_type,
                     detail=rule.label or "该节点类型暂无法展开或自动完成",
                     fields=node_fields,
+                    reason_key="resource:%s" % (file_type or "unknown"),
+                    evidence=self._study_unit_evidence(file_type, resource_name, node),
                 )
             return "skipped"
 
@@ -330,6 +386,8 @@ class AIMoocHandler:
                 kind=file_type,
                 detail=rule.label,
                 fields=node_fields,
+                reason_key="resource:%s" % (file_type or "unknown"),
+                evidence=self._study_unit_evidence(file_type, resource_name, node),
             )
 
         try:
@@ -368,7 +426,7 @@ class AIMoocHandler:
             attempted = getattr(self, "_attempted_nodes", None)
             if source_id is not None and attempted is not None:
                 lock = getattr(self, "_findings_lock", None)
-                entry = (source_id, resource_name, file_type, node_fields)
+                entry = (source_id, resource_name, file_type, node_fields, snapshot(node))
                 if lock is not None:
                     with lock:
                         attempted.append(entry)
@@ -392,5 +450,7 @@ class AIMoocHandler:
                 kind=file_type,
                 detail=str(e),
                 fields=node_fields,
+                reason_key="resource:%s" % (file_type or "unknown"),
+                evidence=self._study_unit_evidence(file_type, resource_name, node),
             )
             return "error"
