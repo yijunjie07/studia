@@ -111,3 +111,36 @@ class RedactLayersTest(unittest.TestCase):
         self.assertIn("题干：", snap["title"])
         self.assertEqual(snap["nested"]["a"]["b"]["c"], "{keys:1}")
         self.assertEqual(snapshot(raw, max_depth=2)["nested"]["a"]["b"], "{keys:1}")
+
+    def test_signed_cdn_and_oss_urls_redacted_in_redact_and_snapshot(self):
+        cdn_line = (
+            "GET https://cdn.example.com/a.mp3?OSSAccessKeyId=LTAI5tKey&Expires=1700000000"
+            "&Signature=SigVal123&auth_key=Auth999&sign=Sign888"
+            "&X-Amz-Signature=AmzSig&X-Oss-Signature=OssSig&courseId=42"
+        )
+        redacted = redact(cdn_line)
+        self.assertIn("courseId=42", redacted)
+        self.assertIn("https://cdn.example.com/a.mp3", redacted)
+        for secret in ("LTAI5tKey", "1700000000", "SigVal123", "Auth999", "Sign888", "AmzSig", "OssSig"):
+            self.assertNotIn(secret, redacted)
+
+        raw = {
+            "id": 7,
+            "fileUrl": "https://cdn.example.com/v.mp4?sign=short-sig&customParam=secret-val",
+            "listenData": {
+                "url": "http://oss.example.com/a.mp3?OSSAccessKeyId=LTAI5tKey&Signature=xyz123",
+                "plainUrl": "https://example.com/plain.mp3",
+            },
+            "title": "请看附件 https://cdn.example.com/doc.pdf?auth_key=1700-0-0-deadbeef 详情",
+        }
+        snap_default = snapshot(raw)
+        self.assertEqual(snap_default["fileUrl"], "https://cdn.example.com/v.mp4?[redacted]")
+        self.assertNotIn("short-sig", json.dumps(snap_default, ensure_ascii=False))
+        snap = snapshot(raw, max_text=120)
+        self.assertEqual(snap["fileUrl"], "https://cdn.example.com/v.mp4?[redacted]")
+        self.assertEqual(snap["listenData"]["url"], "http://oss.example.com/a.mp3?[redacted]")
+        self.assertEqual(snap["listenData"]["plainUrl"], "https://example.com/plain.mp3")
+        self.assertEqual(snap["title"], "请看附件 https://cdn.example.com/doc.pdf?[redacted] 详情")
+        dumped = json.dumps(snap, ensure_ascii=False)
+        for secret in ("short-sig", "secret-val", "LTAI5tKey", "xyz123", "1700-0-0-deadbeef"):
+            self.assertNotIn(secret, dumped)

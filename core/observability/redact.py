@@ -15,8 +15,10 @@ _CREDENTIAL_KV_RE = re.compile(
     r"[\"']?\s*[:=]\s*[\"']?)([^\s,\"'&}\]]+)"
 )
 _QUERY_PARAM_RE = re.compile(
-    r"(?i)([?&](?:token|ticket|pwd|secretStr|access_token|refresh_token|password|secret|api_?key)=)([^&\s\"']+)"
+    r"(?i)([?&](?:token|ticket|pwd|secretStr|access_token|refresh_token|password|secret|api_?key|"
+    r"sign|signature|auth_key|ossaccesskeyid|expires|x-amz-signature|x-oss-signature)=)([^&\s\"']+)"
 )
+_URL_WITH_QUERY_RE = re.compile(r"(https?://[^\s?#\"'<>]+)\?[^\s\"'<>]+")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _MOBILE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 
@@ -205,7 +207,7 @@ def _snapshot_str(
                 seen=seen,
             )
 
-    cleaned = redact(_clean_html_text(value))
+    cleaned = _URL_WITH_QUERY_RE.sub(r"\1?[redacted]", redact(_clean_html_text(value)))
     key_lower = (key or "").lower()
     if (
         key_lower not in _TEXT_WHITELIST_KEYS
