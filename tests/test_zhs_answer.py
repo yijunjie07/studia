@@ -633,6 +633,40 @@ class AiCourseObservabilityTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "暂不支持题型"):
             replay(fx)
 
+    @staticmethod
+    def _bad(qid, kind, name):
+        return {"id": qid, "content": "<p>第 %d 题题干</p>" % qid, "questionType": {"id": kind, "name": name}, "optionVos": []}
+
+    def test_ai_course_reads_the_whole_paper_and_reports_every_problem_at_once(self):
+        questions = {1: raw_question(1), 2: self._bad(2, 5, "连线题"), 3: raw_question(3, content="第三题？"),
+                     4: self._bad(4, 7, "排序题"), 5: self._bad(5, 5, "连线题")}
+        client = FakeClient(questions)
+        ai = FakeAI(["B"] * 5)
+        result = runner(client, ai).run_paper(COURSE, homework_item(), 1)
+        self.assertEqual((result["status"], result["failure_class"]), ("error", "adaptation"))
+        self.assertEqual(client.call("exam_question"), [1, 2, 3, 4, 5])
+        self.assertEqual([(f["reason_key"], f["evidence"]["question_no"]) for f in result["findings"]],
+                         [("qtype:5", "2、5"), ("qtype:7", "4")])
+        self.assertEqual(result["message"], "第 2、5 题：暂不支持题型 5；第 4 题：暂不支持题型 7")
+        self.assertEqual([f["evidence"]["fixture"]["question"]["id"] for f in result["findings"]], [2, 4])
+        self.assertFalse(any("第三题" in str(q) for q in ai.asked))  # nothing after the first bad question
+        self.assertFalse(client.call("exam_save_answer") or client.call("exam_save_batch") or client.submitted)
+
+    def test_ai_course_scan_stops_at_a_failed_read_and_still_reports_what_it_found(self):
+        client = FakeClient({1: self._bad(1, 5, "连线题"), 2: raw_question(2), 3: raw_question(3)})
+        read = client.exam_question
+
+        def flaky(test_id, paper_id, question_id, version):
+            if question_id == 2:
+                raise PlatformUnavailable("智慧树返回 HTTP 503，请稍后重试")
+            return read(test_id, paper_id, question_id, version)
+        client.exam_question = flaky
+        result = runner(client, FakeAI(["B"] * 3)).run_paper(COURSE, homework_item(), 1)
+        self.assertEqual((result["status"], result["failure_class"]), ("error", "adaptation"))
+        self.assertEqual([f["reason_key"] for f in result["findings"]], ["qtype:5"])
+        self.assertIn("第 2 题读取失败（智慧树返回 HTTP 503，请稍后重试），之后的题未检查", result["message"])
+        self.assertEqual(client.call("exam_question"), [1])
+
     def test_ai_course_transient_and_ai_failure_classification_and_summary(self):
         # exam_question raises PlatformUnavailable -> error + transient (no findings)
         client = FakeClient({1: raw_question(1)})

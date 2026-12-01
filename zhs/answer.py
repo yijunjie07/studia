@@ -502,6 +502,40 @@ def _platform_failure_class(exc):
     return getattr(exc, "failure_class", None) or "transient"
 
 
+def _note_parse_failure(groups, reason_key, qno, qlabel, raw, message, replay, failure_class="adaptation"):
+    """Keep one representative question per cause (reason_key), with every question number that hit it;
+    at most MAX_SHARED_SCAN_FINDINGS causes per paper."""
+    group = groups.get(reason_key)
+    if group is None:
+        if len(groups) >= MAX_SHARED_SCAN_FINDINGS:
+            return
+        groups[reason_key] = {"reason_key": reason_key, "qnos": [qno], "qlabels": [qlabel], "first_raw": raw,
+                              "first_msg": message, "replay": replay, "failure_class": failure_class}
+    elif qno not in group["qnos"]:
+        group["qnos"].append(qno)
+        group["qlabels"].append(qlabel)
+
+
+def _grouped_findings(name, paper_kind, groups):
+    """(findings, details): one finding per cause, naming all its questions, with the first one as evidence."""
+    findings, details = [], []
+    for group in groups.values():
+        qnos = group["qnos"]
+        prefix = group["qlabels"][0] if len(qnos) == 1 else "第 %s 题" % "、".join(qnos)
+        detail = "%s：%s" % (prefix, group["first_msg"])
+        details.append(detail)
+        findings.append(make_finding(
+            "paper_error",
+            name=name,
+            kind=paper_kind,
+            detail=detail,
+            reason_key=group["reason_key"],
+            evidence=_question_evidence("parse_question", group["first_raw"], question_no="、".join(qnos),
+                                        replay=group["replay"]),
+        ))
+    return findings, details
+
+
 # 快速节奏：拿题、保存之间的停顿缩到四分之一（0.1–0.5 秒）。更快，也更可能触发滑块验证。
 FAST_GAP = 0.25
 
@@ -844,45 +878,14 @@ class ZHSAnswerRunner:
                 target_raw = raw
                 err_text = str(exc)
 
-            group = groups.get(reason_key)
-            if group is None:
-                if len(groups) >= MAX_SHARED_SCAN_FINDINGS:
-                    continue
-                groups[reason_key] = {
-                    "reason_key": reason_key,
-                    "qnos": [qno],
-                    "qlabels": [qlabel],
-                    "first_raw": target_raw,
-                    "top_raw": raw,  # a child is replayed through its whole question
-                    "first_msg": err_text,
-                }
-            elif qno not in group["qnos"]:
-                group["qnos"].append(qno)
-                group["qlabels"].append(qlabel)
+            # A child is replayed through its whole question.
+            _note_parse_failure(groups, reason_key, qno, qlabel, target_raw, err_text,
+                                {"parser": "zhs.shared", "question": raw})
 
         if not groups:
             return items, None
 
-        findings = []
-        details = []
-        for group in groups.values():
-            qnos = group["qnos"]
-            prefix = group["qlabels"][0] if len(qnos) == 1 else "第 %s 题" % "、".join(qnos)
-            detail = "%s：%s" % (prefix, group["first_msg"])
-            details.append(detail)
-            findings.append(make_finding(
-                "paper_error",
-                name=name,
-                kind=paper_kind,
-                detail=detail,
-                reason_key=group["reason_key"],
-                evidence=_question_evidence(
-                    "parse_question",
-                    group["first_raw"],
-                    question_no="、".join(qnos),
-                    replay={"parser": "zhs.shared", "question": group["top_raw"]},
-                ),
-            ))
+        findings, details = _grouped_findings(name, paper_kind, groups)
         return None, self._result(
             name,
             "error",
@@ -934,10 +937,16 @@ class ZHSAnswerRunner:
                         yield entry, prepared
                     return
                 fetched = False
+                # After the first question that can't be parsed the paper is not answered, but the rest is
+                # still read (no AI) so one report names every problem in it, like the shared pre-scan.
+                groups = {}
+                stopped = ""
                 for index, entry in enumerate(sheet, 1):
                     if self.cancel_event.is_set():
                         raise KeyboardInterrupt
                     self._raise_heartbeat_error()
+                    if groups:
+                        self.reporter.detail("%s · 有题目无法解析，继续检查其余题目 %d/%d" % (name, index, total))
                     raw = None
                     try:
                         if fetched:
@@ -951,26 +960,31 @@ class ZHSAnswerRunner:
                     except Exception as exc:
                         extra = self._parse_failure_extra(raw)
                         logger.warning("%s · 第 %d 题解析失败：%s%s", self._label(name), index, exc, extra)
-                        msg = "第 %d 题：%s" % (index, exc)
                         if isinstance(exc, (PlatformUnavailable, requests.RequestException)):
-                            raise _FetchFailed(msg, failure_class=_platform_failure_class(exc)) from exc
+                            if not groups:
+                                raise _FetchFailed("第 %d 题：%s" % (index, exc),
+                                                   failure_class=_platform_failure_class(exc)) from exc
+                            stopped = "第 %d 题读取失败（%s），之后的题未检查" % (index, exc)
+                            break
                         replay = ({"parser": "zhs.exam", "question": raw, "allow_images": allow_images}
                                   if isinstance(raw, dict) else None)
                         if isinstance(exc, ZHSApiError):
-                            finding = make_finding(
-                                "paper_error", name=name, kind=paper_kind, detail=msg,
-                                reason_key="http_shape",
-                                evidence=_question_evidence("parse_question", raw, question_no=str(index), replay=replay),
-                            )
-                            raise _FetchFailed(msg, failure_class="protocol", findings=[finding]) from exc
-                        finding = make_finding(
-                            "paper_error", name=name, kind=paper_kind, detail=msg,
-                            reason_key=_reason_key_for_parse_error(raw, exc),
-                            evidence=_question_evidence("parse_question", raw, question_no=str(index), replay=replay),
-                        )
-                        raise _FetchFailed(msg, failure_class="adaptation", findings=[finding]) from exc
+                            reason_key, failure_class = "http_shape", "protocol"
+                        else:
+                            reason_key, failure_class = _reason_key_for_parse_error(raw, exc), "adaptation"
+                        _note_parse_failure(groups, reason_key, str(index), "第 %d 题" % index, raw, str(exc),
+                                            replay, failure_class)
+                        continue
+                    if groups:
+                        continue
                     questions.append((entry, prepared))
                     yield entry, prepared
+                if groups:
+                    findings, details = _grouped_findings(name, paper_kind, groups)
+                    classes = {group["failure_class"] for group in groups.values()}
+                    raise _FetchFailed("；".join(details + ([stopped] if stopped else [])),
+                                       failure_class="adaptation" if "adaptation" in classes else "protocol",
+                                       findings=findings)
 
             try:
                 answers, failure = self._ask_all(name, fetch_all(), fill_sep, total)
