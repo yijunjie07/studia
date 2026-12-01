@@ -356,6 +356,57 @@ class IssueCheckCoreTest(unittest.TestCase):
         self.assertNotIn("证据", md)
         self.assertNotIn("```json", md)
 
+    def test_build_issue_check_preserves_pre_snapshotted_evidence(self):
+        from core.observability import make_finding as obs_make_finding, snapshot
+
+        raw = {
+            "id": 999,
+            "eid": "d0D6cRJGwAnp95Hel4+MoA==",
+            "questionType": {"id": 9, "name": "阅读理解"},
+            "questionChildrens": [
+                {"id": 1001, "eid": "c1-encrypted-token-value", "questionType": {"id": 1, "name": "单选题"}},
+                {"id": 1002, "eid": "c2-encrypted-token-value", "questionType": {"id": 1, "name": "单选题"}},
+                {"id": 1003, "eid": "c3-encrypted-token-value", "questionType": {"id": 2, "name": "多选题"}},
+            ],
+        }
+        for i in range(25):
+            raw["extra_field_%02d" % i] = i
+
+        expected_snap = snapshot(raw)
+        self.assertEqual(expected_snap["eid"], "str(len=24)")
+        self.assertEqual(expected_snap["questionChildrens"]["_list"], 3)
+        self.assertGreater(expected_snap["_more_keys"], 0)
+
+        finding = obs_make_finding(
+            "paper_error",
+            name="期末考试",
+            kind="考试",
+            detail="第 67 题：暂不支持题型 9",
+            reason_key="qtype:9",
+            evidence={"stage": "parse_question", "snapshot": expected_snap},
+        )
+        self.assertEqual(finding["evidence"]["snapshot"], expected_snap)
+
+        job = {
+            "id": "j-snap",
+            "kind": "answer",
+            "title": "AI 答题",
+            "platform": "zhs",
+            "course": "shared-1",
+            "course_name": "军事理论",
+            "state": "error",
+            "summary": "发现未适配题型",
+            "lines": [],
+        }
+        check = build_issue_check(job, findings=[finding])
+        self.assertIsNotNone(check)
+        actual_snap = check["items"][0]["evidence"]["snapshot"]
+        self.assertEqual(actual_snap, expected_snap)
+        self.assertEqual(actual_snap["eid"], "str(len=24)")
+        self.assertEqual(actual_snap["questionChildrens"]["_list"], 3)
+        self.assertEqual(actual_snap["questionChildrens"]["sample"], expected_snap["questionChildrens"]["sample"])
+        self.assertEqual(actual_snap["_more_keys"], expected_snap["_more_keys"])
+
 
 class MoocStudyCheckTest(unittest.TestCase):
     def _client(self, cells, done_before, done_after=None, study_resp=None):

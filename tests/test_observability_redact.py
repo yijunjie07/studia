@@ -144,3 +144,42 @@ class RedactLayersTest(unittest.TestCase):
         dumped = json.dumps(snap, ensure_ascii=False)
         for secret in ("short-sig", "secret-val", "LTAI5tKey", "xyz123", "1700-0-0-deadbeef"):
             self.assertNotIn(secret, dumped)
+
+    def test_snapshot_is_idempotent_across_list_wrappers_more_keys_eid_and_markers(self):
+        raw = {
+            "id": 999,
+            "eid": "d0D6cRJGwAnp95Hel4+MoA==",
+            "questionType": {"id": 9, "name": "阅读理解"},
+            "questionChildrens": [
+                {"id": 1001, "eid": "c1-encrypted-token-value", "questionType": {"id": 1, "name": "单选题"}},
+                {"id": 1002, "eid": "c2-encrypted-token-value", "questionType": {"id": 1, "name": "单选题"}},
+                {"id": 1003, "eid": "c3-encrypted-token-value", "questionType": {"id": 2, "name": "多选题"}},
+            ],
+        }
+        for i in range(25):
+            raw["extra_field_%02d" % i] = i
+
+        snap = snapshot(raw)
+        self.assertEqual(snap["eid"], "str(len=24)")
+        self.assertEqual(snap["questionChildrens"]["_list"], 3)
+        self.assertIsInstance(snap["questionChildrens"]["sample"], list)
+        self.assertGreater(snap["_more_keys"], 0)
+        self.assertEqual(snapshot(snap), snap)
+
+        # Tighter max_keys merges newly trimmed keys with existing _more_keys
+        tighter = snapshot(snap, max_keys=5)
+        self.assertEqual(tighter["_more_keys"], snap["_more_keys"] + 15)
+        self.assertEqual(snapshot(tighter, max_keys=5), tighter)
+
+        # Truncated and error marker payloads stay preserved and idempotent
+        oversized = {("very_long_key_" + ("k" * 60) + "_%d" % i): "val" for i in range(10)}
+        truncated = snapshot(oversized, max_chars=120)
+        self.assertIn("_truncated", truncated)
+        self.assertEqual(snapshot(truncated, max_chars=120), truncated)
+        self.assertEqual(snapshot(truncated), truncated)
+
+        redacted_truncated = snapshot({"_truncated": "Authorization: Bearer secret-tok"})
+        self.assertIn("_truncated", redacted_truncated)
+        self.assertNotIn("secret-tok", redacted_truncated["_truncated"])
+
+        self.assertEqual(snapshot({"_snapshot_error": True}), {"_snapshot_error": True})

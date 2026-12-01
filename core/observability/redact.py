@@ -31,6 +31,7 @@ _SENSITIVE_KEY = re.compile(
     r"ticket|session|phone|mobile|email|idcard|student_?no|uuid"
 )
 _HIGH_ENTROPY_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=._-]{24,}")
+_EID_SNAPSHOT_RE = re.compile(r"str\(len=\d+\)")
 
 _INVISIBLE_CHARS = (
     "\u200b", "\u200c", "\u200d", "\ufeff",
@@ -267,6 +268,47 @@ def _snapshot_node(
         obj_id = id(value)
         if obj_id in seen:
             return "[circular]"
+        if len(value) == 1 and value.get("_snapshot_error") is True:
+            return {"_snapshot_error": True}
+        if len(value) == 1 and isinstance(value.get("_truncated"), str):
+            return {"_truncated": redact(value["_truncated"])}
+        if (
+            len(value) == 2
+            and "_list" in value
+            and "sample" in value
+            and isinstance(value["_list"], int)
+            and not isinstance(value["_list"], bool)
+            and value["_list"] >= 0
+            and isinstance(value["sample"], list)
+        ):
+            if depth > max_depth:
+                return "[len=%d]" % value["_list"]
+            sample_list = value["sample"]
+            sample_id = id(sample_list)
+            if sample_id in seen:
+                return "[circular]"
+            seen.add(obj_id)
+            seen.add(sample_id)
+            try:
+                return {
+                    "_list": value["_list"],
+                    "sample": [
+                        _snapshot_node(
+                            item,
+                            key=key,
+                            depth=depth + 1,
+                            max_depth=max_depth,
+                            max_keys=max_keys,
+                            max_text=max_text,
+                            max_items=max_items,
+                            seen=seen,
+                        )
+                        for item in sample_list
+                    ],
+                }
+            finally:
+                seen.discard(sample_id)
+                seen.discard(obj_id)
         if depth > max_depth:
             return "{keys:%d}" % len(value)
         seen.add(obj_id)
@@ -279,7 +321,10 @@ def _snapshot_node(
                 if _SENSITIVE_KEY.search(k_str):
                     out[k_str] = "[hidden]"
                 elif k_str.lower() == "eid" and isinstance(child, str) and child:
-                    out[k_str] = "str(len=%d)" % len(child)
+                    if _EID_SNAPSHOT_RE.fullmatch(child):
+                        out[k_str] = child
+                    else:
+                        out[k_str] = "str(len=%d)" % len(child)
                 else:
                     out[k_str] = _snapshot_node(
                         child,
@@ -291,8 +336,15 @@ def _snapshot_node(
                         max_items=max_items,
                         seen=seen,
                     )
-            if len(public_keys) > max_keys:
-                out["_more_keys"] = len(public_keys) - max_keys
+            existing_more = value.get("_more_keys")
+            preserved_more = (
+                existing_more
+                if isinstance(existing_more, int) and not isinstance(existing_more, bool) and existing_more > 0
+                else 0
+            )
+            total_more = preserved_more + max(0, len(public_keys) - max_keys)
+            if total_more > 0:
+                out["_more_keys"] = total_more
             return out
         finally:
             seen.discard(obj_id)
