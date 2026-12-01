@@ -1,0 +1,59 @@
+{
+  "parser": "zhs.shared",
+  "question": {
+    "eid": "eid:55647e63",
+    "id": 600,
+    "listenData": null,
+    "name": "<p>阅读材料：国防是国家生存与发展的安全保障。</p>",
+    "questionChildrens": [
+      {
+        "eid": "eid:2f22765d",
+        "id": 601,
+        "name": "<p>材料体现的国防地位是？</p>",
+        "questionOptions": [
+          {
+            "content": "安全保障",
+            "id": 201
+          },
+          {
+            "content": "次要环节",
+            "id": 202
+          }
+        ],
+        "questionType": {
+          "id": 1,
+          "name": "单选题"
+        }
+      },
+      {
+        "eid": "eid:6b1f5330",
+        "id": 602,
+        "name": "<p>国防关系到哪些方面？</p>",
+        "questionOptions": [
+          {
+            "content": "国家生存",
+            "id": 301
+          },
+          {
+            "content": "国家发展",
+            "id": 302
+          },
+          {
+            "content": "个人娱乐",
+            "id": 303
+          }
+        ],
+        "questionType": {
+          "id": 2,
+          "name": "多选题"
+        }
+      }
+    ],
+    "questionDatas": [],
+    "questionOptions": [],
+    "questionType": {
+      "id": 9,
+      "name": "阅读理解（选择）/完型填空"
+    }
+  }
+}

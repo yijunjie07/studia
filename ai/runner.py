@@ -58,7 +58,8 @@ def _extract_question_type(raw):
     return tid, str(tname or "").strip()
 
 
-def _question_evidence(stage, raw, *, question_no=""):
+def _question_evidence(stage, raw, *, question_no="", replay=None):
+    """replay: {"parser": "mooc", "question"} — the whole top-level question, children included."""
     evidence = {"stage": stage}
     if question_no not in (None, ""):
         evidence["question_no"] = str(question_no)
@@ -75,7 +76,20 @@ def _question_evidence(stage, raw, *, question_no=""):
                 evidence["title"] = title[:80]
     if raw is not None:
         evidence["snapshot"] = snapshot(raw)
+    if replay:
+        evidence["fixture"] = replay
     return normalize_evidence(evidence) or {"stage": stage}
+
+
+def _top_question(raw_questions, value):
+    """The paper-level question a (possibly questionSubList child) value came from."""
+    for raw in raw_questions or ():
+        if raw is value:
+            return raw
+        children = raw.get("questionSubList") if isinstance(raw, dict) else None
+        if isinstance(children, list) and any(child is value for child in children):
+            return raw
+    return value
 
 
 def _reason_key_for_parse_error(raw, exc):
@@ -720,8 +734,10 @@ class AnswerRunner:
                     item_report["error"] = str(exc)
                     if preparation_error is not None:
                         item_report["reason_key"] = _reason_key_for_parse_error(value, preparation_error)
+                        top = _top_question(raw_questions, value)
                         item_report["evidence"] = _question_evidence(
-                            "parse_question", value, question_no=str(position + 1)
+                            "parse_question", value, question_no=str(position + 1),
+                            replay={"parser": "mooc", "question": top} if isinstance(top, dict) else None,
                         )
                     logger.warning(
                         "MOOC · 课程「%s」· 试卷「%s」· 第 %s 题失败：%s · 原始题目字段：%s",

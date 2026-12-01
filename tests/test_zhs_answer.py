@@ -623,6 +623,16 @@ class AiCourseObservabilityTest(unittest.TestCase):
         self.assertEqual(ev["type_name"], "附件上传题")
         self.assertEqual(ev["snapshot"]["token"], "[hidden]")
 
+    def test_ai_course_unsupported_question_carries_a_replayable_fixture(self):
+        from tools.save_fixture import replay
+
+        raw = {"id": 101, "content": "<p>请上传作品附件</p>", "questionType": {"id": 9, "name": "附件上传题"}, "optionVos": []}
+        result = runner(FakeClient({101: raw}), FakeAI(["B"])).run_paper(COURSE, homework_item(), 1)
+        fx = result["findings"][0]["evidence"]["fixture"]
+        self.assertEqual((fx["parser"], fx["question"]["id"]), ("zhs.exam", 101))
+        with self.assertRaisesRegex(ValueError, "暂不支持题型"):
+            replay(fx)
+
     def test_ai_course_transient_and_ai_failure_classification_and_summary(self):
         # exam_question raises PlatformUnavailable -> error + transient (no findings)
         client = FakeClient({1: raw_question(1)})

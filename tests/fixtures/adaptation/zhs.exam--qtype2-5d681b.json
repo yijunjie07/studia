@@ -1,0 +1,23 @@
+{
+  "parser": "zhs.exam",
+  "question": {
+    "content": "<p>下列哪些是乐器？</p>",
+    "id": 1001,
+    "optionVos": [
+      {
+        "content": "钢琴",
+        "id": 201
+      },
+      {
+        "content": "小提琴",
+        "id": 202
+      },
+      {
+        "content": "桌子",
+        "id": 203
+      }
+    ],
+    "questionType": 2,
+    "userAnswerVo": null
+  }
+}

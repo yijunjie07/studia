@@ -12,3 +12,4 @@
 - 界面文案保持克制：能从标题、按钮或上下文看懂的就不加副标题和说明文字；同一信息在一屏只出现一次，不重复回显；不为填满卡片写凑字数的空话（如“当前空闲，随时可启动学习”）；内部 ID、已登录后的登录方式等低频信息不往主视图塞；能由操作按钮表达的状态不重复挂胶囊。
 - 请求 Linux DO 走 `web/hosting.py` 的 `_linuxdo_call`：授权码只能用一次，所以只在请求还没发出去（DNS / 建连失败、连接超时）时重试，读超时和连接中途断开都不重试；幂等的 GET 才在断线时重试。连不上 Linux DO 回 502，别改成 400。
 - 网页的 HTTP 服务器用 `web.server.StudiaServer`（本机版、托管模式和测试都是），别直接用 `ThreadingHTTPServer`：它的监听队列只有 5，Linux 上一下来很多连接时，多出来的要等 1 秒重连，偶尔还会被重置（CI 上并发登录测试偶发 `ConnectionResetError` 就是这个原因）。
+- 修新题型 / 新资源：后台「复制诊断」里的「完整题目结构」（或卡片上的「复制测试数据」）交给 `python -m tools.save_fixture`，存进 `tests/fixtures/adaptation/`，`test_adaptation_fixtures` 会用同一个解析器回放（没适配前它就是红的）。仓库是公开的：默认会把题目文字换成占位符，`--keep-text` 才保留原文。平台要什么答案格式，用 `python -m tools.platform_frontend --grep ...` 搜智慧树考试前端（智慧树前端里题型 9、10、11 都带 `questionChildrens`）。

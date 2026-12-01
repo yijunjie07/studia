@@ -1,0 +1,9 @@
+{
+  "parser": "mooc",
+  "question": {
+    "dataJson": "[{\"SortOrder\": 3, \"Content\": \"钢琴\"}, {\"SortOrder\": 0, \"Content\": \"桌子\"}]",
+    "id": "paper-question-1",
+    "title": "哪项是乐器？",
+    "typeId": 1
+  }
+}

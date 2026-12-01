@@ -475,6 +475,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(any("code=None" in str(call) for call in output.call_args_list))
 
 
+    def test_a_failing_child_question_carries_its_whole_question_as_a_replayable_fixture(self):
+        from tools.save_fixture import replay
+
+        bad = {"id": "file-q", "typeId": 12, "title": "上传附件", "dataJson": json.dumps([{"SortOrder": 0, "Content": "附件"}])}
+        parent = {"id": "material", "typeId": 6, "title": "阅读材料", "questionSubList": [question(qid="ok"), bad]}
+        self.api.paper.return_value["questions"] = [question(), parent]
+        report = self.run_paper()
+        fx = report["findings"][0]["evidence"]["fixture"]
+        self.assertEqual(fx["parser"], "mooc")
+        self.assertEqual([q["id"] for q in fx["question"]["questionSubList"]], ["ok", "file-q"])
+        with self.assertRaisesRegex(ValueError, "12"):
+            replay(fx)
+
 class MainResultTests(unittest.TestCase):
     def test_failed_ai_task_is_not_reported_as_normal_success(self):
         import io

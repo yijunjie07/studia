@@ -1001,7 +1001,7 @@ class StudiaJobCheckAndHostedFlowTest(unittest.TestCase):
 def _studia_js_functions(*names):
     """Top-level function declarations from studia.js, each ending at its column-0 closing brace."""
     src = (Path(__file__).resolve().parent.parent / "web" / "static" / "studia.js").read_text(encoding="utf-8")
-    parts = [re.search(r"^const SHARE_LABEL = .*;$", src, re.M).group(0)]
+    parts = [re.search(r"^const %s = .*;$" % name, src, re.M).group(0) for name in ("SHARE_LABEL", "FIXTURE_HEADING")]
     for name in names:
         start = src.index("\nfunction %s(" % name) + 1
         parts.append(src[start:src.index("\n}\n", start) + 2])
@@ -1045,10 +1045,22 @@ class IssueMarkdownParityTest(unittest.TestCase):
         self.assertIn('     {"10":1,"2":true,"questionChildrens":{"_list":2,"sample":[', py)
         self.assertIn("   - 证据：阶段=submit, 接口=ai.icve.com.cn/prod-api/exam/submit HTTP 200 biz=0", py)
         self.assertEqual(self._js_markdown(check), py)
+        self.assertNotIn("完整题目结构", py)
         legacy = py.split("3. [")[1].split("4. [")[0]
         self.assertNotIn("证据", legacy)
         self.assertNotIn("```", py.split("4. [")[1])
 
+
+    def test_replayable_fixture_renders_identically(self):
+        fx = {"parser": "zhs.shared", "question": {"eid": "d0D6cRJGwAnp95Hel4+MoA==", "name": "<p>阅读材料 \"引号\"</p>",
+                                                    "questionType": {"name": "完型", "id": 9}, "10": 1,
+                                                    "questionOptions": [{"id": 201, "content": "甲"}, {"id": 202, "content": None}]}}
+        item = make_finding("paper_error", name="期末", detail="第 67 题：暂不支持题型 9", reason_key="qtype:9",
+                            evidence={"stage": "parse_question", "fixture": fx})
+        check = {"platform": "zhs", "course_name": "军事理论", "items": [item], "logs": []}
+        py = format_issue_markdown(check)
+        self.assertIn('"questionOptions":[{"content":"甲","id":201},{"content":null,"id":202}]', py)
+        self.assertEqual(self._js_markdown(check), py)
 
 if __name__ == "__main__":
     unittest.main()

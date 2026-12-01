@@ -2,6 +2,7 @@
 """Layered redaction, upstream type shape inspection, and bounded schema snapshots."""
 from __future__ import annotations
 
+import hashlib
 import html as html_module
 import json
 import math
@@ -465,6 +466,83 @@ def snapshot(
         return {"_truncated": "…"}
     except Exception:
         return {"_snapshot_error": True}
+
+
+# ---------------------------------------------------------------- replayable question fixtures
+# evidence["fixture"] keeps one whole question (every key, option, child and its HTML) so a test can
+# feed it to the same parser again. Only what could point at a person is replaced, always by a value
+# of the same type, so the parser sees the shape the platform sent.
+FIXTURE_MAX_CHARS = 12000
+FIXTURE_NUMBER = 1234567   # a long number that is not a platform object ID (user IDs, timestamps…)
+FIXTURE_DIGITS = "1234567"
+_FIXTURE_EID_RE = re.compile(r"eid:[0-9a-f]{8}")
+_FIXTURE_BUDGETS = ((1000, 100), (300, 30), (120, 12))   # (characters per text, items per list)
+_PERSON_ID_KEY = re.compile(
+    r"(?i)^(?:u|user|stu|student|account|creator|create_?user|update_?user|owner|operator|teacher|person)_?id$")
+
+
+def _fixture_object_id(key_lower: str, key: str) -> bool:
+    """An ID of a question, option, paper or course: the parser needs it as it was."""
+    return key_lower in _NUMERIC_WHITELIST_KEYS or (key_lower.endswith("id") and not _PERSON_ID_KEY.match(key))
+
+
+def _fixture_node(value: Any, *, key: Optional[str], depth: int, text_cap: int, list_cap: int, seen: Set[int]) -> Any:
+    if depth > 12 or value is None or isinstance(value, bool):
+        return None if depth > 12 else value
+    key_str = "" if key is None else str(key)
+    key_lower = key_str.lower()
+    if key_lower == "eid":
+        # The per-account ciphertext of a question: a stable stand-in keeps "same question, same eid".
+        if isinstance(value, str) and value and not _FIXTURE_EID_RE.fullmatch(value):
+            return "eid:" + hashlib.sha1(value.encode("utf-8")).hexdigest()[:8]
+        return value
+    if key_str and _SENSITIVE_KEY.search(key_str):
+        return "[hidden]"
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if key_str and _PERSON_ID_KEY.match(key_str):
+            return FIXTURE_NUMBER
+        if abs(value) >= 1_000_000 and not _fixture_object_id(key_lower, key_str):
+            return FIXTURE_NUMBER
+        return value
+    if isinstance(value, str):
+        text = _URL_WITH_QUERY_RE.sub(r"\1?[redacted]", redact(value))
+        if key_str and _PERSON_ID_KEY.match(key_str) and text:
+            return FIXTURE_DIGITS
+        if not _fixture_object_id(key_lower, key_str):
+            if _DIGITS_RE.fullmatch(text):
+                return FIXTURE_DIGITS
+            if (key_lower not in _TEXT_WHITELIST_KEYS and len(text) >= 24 and not text.startswith(("/", "http", "{", "["))
+                    and not any(ch.isspace() for ch in text) and _HIGH_ENTROPY_TOKEN_RE.fullmatch(text)):
+                return "[token]"
+        return text[:text_cap] + "…" if len(text) > text_cap else text
+    if isinstance(value, dict):
+        if id(value) in seen:
+            return None
+        inner = seen | {id(value)}
+        return {str(k): _fixture_node(v, key=str(k), depth=depth + 1, text_cap=text_cap, list_cap=list_cap, seen=inner)
+                for k, v in value.items() if not str(k).startswith("_")}
+    if isinstance(value, (list, tuple)):
+        if id(value) in seen:
+            return None
+        inner = seen | {id(value)}
+        return [_fixture_node(v, key=key, depth=depth + 1, text_cap=text_cap, list_cap=list_cap, seen=inner)
+                for v in list(value)[:list_cap]]
+    return redact(str(value))[:text_cap]
+
+
+def fixture(data: Any, *, max_chars: int = FIXTURE_MAX_CHARS) -> Any:
+    """A redacted, replayable copy of one platform question (see above); None if it can't fit max_chars.
+    Idempotent: fixture(fixture(x)) == fixture(x), so it can be normalized again on every hop."""
+    try:
+        for text_cap, list_cap in _FIXTURE_BUDGETS:
+            out = _fixture_node(data, key=None, depth=0, text_cap=text_cap, list_cap=list_cap, seen=set())
+            if len(json.dumps(out, ensure_ascii=False, separators=(",", ":"), default=str)) <= max_chars:
+                return out
+        return None
+    except Exception:
+        return None
 
 
 def summarize_fields(

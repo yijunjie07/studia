@@ -788,6 +788,7 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .issue_snap { margin-top: 5px; font-size: 12px; color: var(--text-3); }
 .issue_snap summary { cursor: pointer; user-select: none; }
 .issue_snap summary:hover { color: var(--text); }
+.issue_fixture { display: inline-block; margin-top: 5px; font-size: 12px; }
 .issue_snap pre { margin: 5px 0 0; padding: 6px 8px; border-radius: 5px; background: var(--well); color: var(--text-2); font: 11px/1.5 var(--mono);
   max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .issue_note_field { margin-bottom: 10px; }

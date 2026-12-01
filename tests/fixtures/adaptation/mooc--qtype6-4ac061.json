@@ -1,0 +1,22 @@
+{
+  "parser": "mooc",
+  "question": {
+    "id": "parent",
+    "questionSubList": [
+      {
+        "dataJson": "[{\"SortOrder\": 3, \"Content\": \"钢琴\"}, {\"SortOrder\": 0, \"Content\": \"桌子\"}]",
+        "id": "child-a",
+        "title": "哪项是乐器？",
+        "typeId": 1
+      },
+      {
+        "dataJson": "[{\"SortOrder\": 3, \"Content\": \"钢琴\"}, {\"SortOrder\": 0, \"Content\": \"桌子\"}]",
+        "id": "child-b",
+        "title": "哪项是家具？",
+        "typeId": 1
+      }
+    ],
+    "title": "阅读材料，回答问题",
+    "typeId": 6
+  }
+}

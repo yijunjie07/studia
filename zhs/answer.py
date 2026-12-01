@@ -438,7 +438,8 @@ def _extract_question_type(raw):
     return tid, str(tname or "").strip()
 
 
-def _question_evidence(stage, raw, *, question_no="", extra=None):
+def _question_evidence(stage, raw, *, question_no="", extra=None, replay=None):
+    """replay: {"parser", "question"} — the whole question a test can feed to the same parser."""
     evidence = {"stage": stage}
     if question_no not in (None, ""):
         evidence["question_no"] = str(question_no)
@@ -455,6 +456,8 @@ def _question_evidence(stage, raw, *, question_no="", extra=None):
                 evidence["title"] = title[:80]
     if raw is not None:
         evidence["snapshot"] = snapshot(raw)
+    if replay:
+        evidence["fixture"] = replay
     if isinstance(extra, dict):
         for key, value in extra.items():
             if value not in (None, ""):
@@ -850,6 +853,7 @@ class ZHSAnswerRunner:
                     "qnos": [qno],
                     "qlabels": [qlabel],
                     "first_raw": target_raw,
+                    "top_raw": raw,  # a child is replayed through its whole question
                     "first_msg": err_text,
                 }
             elif qno not in group["qnos"]:
@@ -876,6 +880,7 @@ class ZHSAnswerRunner:
                     "parse_question",
                     group["first_raw"],
                     question_no="、".join(qnos),
+                    replay={"parser": "zhs.shared", "question": group["top_raw"]},
                 ),
             ))
         return None, self._result(
@@ -949,17 +954,19 @@ class ZHSAnswerRunner:
                         msg = "第 %d 题：%s" % (index, exc)
                         if isinstance(exc, (PlatformUnavailable, requests.RequestException)):
                             raise _FetchFailed(msg, failure_class=_platform_failure_class(exc)) from exc
+                        replay = ({"parser": "zhs.exam", "question": raw, "allow_images": allow_images}
+                                  if isinstance(raw, dict) else None)
                         if isinstance(exc, ZHSApiError):
                             finding = make_finding(
                                 "paper_error", name=name, kind=paper_kind, detail=msg,
                                 reason_key="http_shape",
-                                evidence=_question_evidence("parse_question", raw, question_no=str(index)),
+                                evidence=_question_evidence("parse_question", raw, question_no=str(index), replay=replay),
                             )
                             raise _FetchFailed(msg, failure_class="protocol", findings=[finding]) from exc
                         finding = make_finding(
                             "paper_error", name=name, kind=paper_kind, detail=msg,
                             reason_key=_reason_key_for_parse_error(raw, exc),
-                            evidence=_question_evidence("parse_question", raw, question_no=str(index)),
+                            evidence=_question_evidence("parse_question", raw, question_no=str(index), replay=replay),
                         )
                         raise _FetchFailed(msg, failure_class="adaptation", findings=[finding]) from exc
                     questions.append((entry, prepared))

@@ -1097,12 +1097,12 @@ const VIEWS = {
         return `<div class="report_detail" data-report-detail="${esc(r.id)}">
           <div class="report_meta">${esc(metaLine)}</div>
           <div class="report_subhead">问题（${items.length}）</div>
-          <div class="issue_list">${items.map((it) => `<div class="issue_item">
+          <div class="issue_list">${items.map((it, i) => `<div class="issue_item">
             <div class="issue_item_head"><span class="pill ${ISSUE_PILL[it.bucket] || ""}">${esc(it.label || it.code)}</span>
               <b>${esc(it.name || "未命名")}</b>${it.kind ? `<code class="issue_kind">${esc(it.kind)}</code>` : ""}</div>
             ${it.detail ? `<p class="issue_desc">${esc(it.detail)}</p>` : ""}
             ${it.fields ? `<code class="issue_fields">${esc(it.fields)}</code>` : ""}
-            ${issueEvidenceHtml(it.evidence)}</div>`).join("") || '<p class="issue_desc">无条目明细</p>'}</div>
+            ${issueEvidenceHtml(it.evidence, `${r.id}:${i}`)}</div>`).join("") || '<p class="issue_desc">无条目明细</p>'}</div>
           ${(r.reporters || []).length ? `<div class="report_subhead">成员（${r.reporter_count} 人 · ${r.report_count} 次）</div>
             <div class="report_people">${r.reporters.slice(0, 10).map((u) => `<div class="report_person"><b>${esc(u.username)}</b>
               ${u.source === "auto" ? "" : '<span class="pill blue">上报</span>'}
@@ -1356,6 +1356,14 @@ const VIEWS = {
       const notes = (report.reporters || []).filter((u) => u.note).map((u) => `${u.username}: ${u.note}`).join("；");
       const text = formatIssueMarkdown(report.payload || report, notes);
       navigator.clipboard?.writeText(text).then(() => toast("已复制诊断详情"), () => toast("复制失败，请手动展开查看"));
+    });
+    on("[data-report-fixture]", (el) => {
+      const ref = el.dataset.reportFixture, cut = ref.lastIndexOf(":");
+      const report = (data.reports?.reports || []).find((x) => x.id === ref.slice(0, cut));
+      const fx = snapshotJson(report?.payload?.items?.[Number(ref.slice(cut + 1))]?.evidence?.fixture);
+      if (!fx) return;
+      navigator.clipboard?.writeText(JSON.stringify(JSON.parse(fx), null, 2) + "\n").then(
+        () => toast("已复制测试数据，存进 tests/fixtures/adaptation/ 即可回放"), () => toast("复制失败，请用「复制诊断」"));
     });
     on("[data-report-status]", (el) => {
       const to = el.dataset.toStatus;
@@ -1935,13 +1943,19 @@ function snapshotJson(snap) {
   try { return enc(snap); } catch { return ""; }
 }
 
-function issueEvidenceHtml(ev) {
+// Same heading as FIXTURE_HEADING in core/observability/findings.py.
+const FIXTURE_HEADING = "完整题目结构（存成 tests/fixtures/adaptation/ 下的 .json 即可回放）";
+
+// fixtureRef ("<report id>:<item index>") adds a button that copies the replayable question.
+function issueEvidenceHtml(ev, fixtureRef = "") {
   const line = issueEvidenceLine(ev);
   const snap = snapshotJson(ev?.snapshot);
   let pretty = "";
   if (snap) { try { pretty = JSON.stringify(JSON.parse(snap), null, 2); } catch { pretty = snap; } }
   return (line ? `<p class="issue_evidence">${esc(line)}</p>` : "")
-    + (pretty ? `<details class="issue_snap"><summary>结构快照</summary><pre>${esc(pretty)}</pre></details>` : "");
+    + (pretty ? `<details class="issue_snap"><summary>结构快照</summary><pre>${esc(pretty)}</pre></details>` : "")
+    + (fixtureRef && snapshotJson(ev?.fixture)
+      ? `<button type="button" class="link issue_fixture" data-report-fixture="${esc(fixtureRef)}">复制测试数据</button>` : "");
 }
 
 function formatIssueMarkdown(check, note = "") {
@@ -1969,6 +1983,8 @@ function formatIssueMarkdown(check, note = "") {
       if (line) lines.push(`   - 证据：${line}`);
       const snap = snapshotJson(ev.snapshot);
       if (snap) lines.push("   - 结构快照：", "     ```json", `     ${snap}`, "     ```");
+      const fx = snapshotJson(ev.fixture);
+      if (fx) lines.push(`   - ${FIXTURE_HEADING}：`, "     ```json", `     ${fx}`, "     ```");
     }
   });
   const logs = check.logs || [];

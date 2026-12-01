@@ -8,7 +8,7 @@ import re
 import time
 from typing import Any, Optional
 
-from core.observability.redact import _clean_html_text, redact, snapshot
+from core.observability.redact import _clean_html_text, fixture, redact, snapshot
 
 FAILURE_CLASSES = ("adaptation", "protocol", "transient", "risk", "eligibility", "ai")
 REPORTABLE_FAILURE_CLASSES = frozenset({"adaptation", "protocol"})
@@ -41,7 +41,12 @@ EVIDENCE_KEYS = (
     "http_status",
     "biz_code",
     "snapshot",
+    "fixture",
 )
+# Which parser replays evidence["fixture"] (tests/test_adaptation_fixtures.py): 智慧树共享课题目,
+# 智慧树考试/作业的单题, and one MOOC question (with its questionSubList, if any).
+FIXTURE_PARSERS = ("zhs.shared", "zhs.exam", "mooc")
+MAX_FIXTURES = 5  # per issue check: each may be several KB
 _EVIDENCE_INT_KEYS = frozenset({"type_id", "http_status", "biz_code"})
 _CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
@@ -84,6 +89,19 @@ def _cap_text(value: Any, limit: int, *, strip_html: bool = False) -> str:
         return ""
 
 
+def normalize_fixture(raw: Any) -> Optional[dict]:
+    """{"parser", "question"[, "allow_images"]} with the question redacted by fixture(); None when unusable."""
+    if not isinstance(raw, dict) or raw.get("parser") not in FIXTURE_PARSERS or not isinstance(raw.get("question"), dict):
+        return None
+    question = fixture(raw["question"])
+    if not isinstance(question, dict) or not question:
+        return None
+    clean = {"parser": raw["parser"], "question": question}
+    if raw["parser"] == "zhs.exam" and raw.get("allow_images") is True:
+        clean["allow_images"] = True
+    return clean
+
+
 def normalize_evidence(raw: Any) -> Optional[dict]:
     """Whitelist, sanitize, and bound structured adaptation evidence; return None if empty."""
     if not isinstance(raw, dict) or not raw:
@@ -95,6 +113,11 @@ def normalize_evidence(raw: Any) -> Optional[dict]:
                 continue
             val = raw[key]
             if val in (None, ""):
+                continue
+            if key == "fixture":
+                fx = normalize_fixture(val)
+                if fx:
+                    clean["fixture"] = fx
                 continue
             if key == "snapshot":
                 if val in ({}, []):
@@ -261,6 +284,14 @@ def build_issue_check(job: Any, *, findings: Any, course_meta: Optional[dict] = 
         items = _dedupe_findings(findings)
         if not items:
             return None
+        kept = 0
+        for item in items:
+            evidence = item.get("evidence")
+            if isinstance(evidence, dict) and "fixture" in evidence:
+                if kept >= MAX_FIXTURES:
+                    del evidence["fixture"]
+                else:
+                    kept += 1
         job_dict = job if isinstance(job, dict) else {}
         meta = course_meta if isinstance(course_meta, dict) else {}
         platform = str(job_dict.get("platform") or "")
@@ -300,6 +331,9 @@ def build_issue_check(job: Any, *, findings: Any, course_meta: Optional[dict] = 
         }
     except Exception:
         return None
+
+
+FIXTURE_HEADING = "完整题目结构（存成 tests/fixtures/adaptation/ 下的 .json 即可回放）"
 
 
 def _format_evidence_summary(ev: dict) -> str:
@@ -395,6 +429,17 @@ def format_issue_markdown(check: Any, *, note: str = "") -> str:
                         lines.append("   - 结构快照：")
                         lines.append("     ```json")
                         lines.append("     %s" % snap_json)
+                        lines.append("     ```")
+                fx = ev.get("fixture")
+                if isinstance(fx, dict) and fx:
+                    try:
+                        fx_json = json.dumps(fx, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+                    except Exception:
+                        fx_json = ""
+                    if fx_json:
+                        lines.append("   - %s：" % FIXTURE_HEADING)
+                        lines.append("     ```json")
+                        lines.append("     %s" % fx_json)
                         lines.append("     ```")
         logs = payload.get("logs") if isinstance(payload.get("logs"), list) else []
         if logs:

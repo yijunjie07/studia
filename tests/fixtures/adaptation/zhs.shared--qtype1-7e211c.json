@@ -1,0 +1,18 @@
+{
+  "parser": "zhs.shared",
+  "question": {
+    "eid": "eid:bbc69b88",
+    "name": "1+1=?",
+    "questionOptions": [
+      {
+        "content": "1",
+        "id": 101
+      },
+      {
+        "content": "2",
+        "id": 102
+      }
+    ],
+    "questionType": 1
+  }
+}
