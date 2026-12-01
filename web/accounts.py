@@ -26,7 +26,10 @@ NO_PASSWORD = "!"  # sentinel for OAuth-only accounts; never matches check_passw
 SESSION_TTL = 7 * 86400
 INVITE_TTL = 7 * 86400
 RESET_TTL = 30 * 60
-ISSUE_REPORT_STATUSES = ("open", "resolved", "ignored")
+# open → fixing (someone is on it) → resolved; or ignored. Every change is kept in the report's timeline,
+# which members see on their「适配进度」page.
+ISSUE_REPORT_STATUSES = ("open", "fixing", "resolved", "ignored")
+MAX_REPORT_TIMELINE = 30
 ISSUE_REPORT_SOURCES = ("auto", "manual")
 MAX_REPORT_REPORTERS = 50
 
@@ -133,6 +136,8 @@ class Accounts:
             report_cols = {row[1] for row in self.db.execute("PRAGMA table_info(issue_reports)")}
             if "source" not in report_cols:
                 self.db.execute("ALTER TABLE issue_reports ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
+            if "timeline_json" not in report_cols:
+                self.db.execute("ALTER TABLE issue_reports ADD COLUMN timeline_json TEXT NOT NULL DEFAULT '[]'")
         self._import_json()
 
     def _import_json(self):
@@ -496,6 +501,25 @@ class Accounts:
         except (ValueError, TypeError):
             return default
 
+    @classmethod
+    def _timeline(cls, row):
+        """Status changes after the report was found: [{"status", "at"[, "event"]}], oldest first."""
+        raw = cls._parse_json(row["timeline_json"] if "timeline_json" in row.keys() else "[]", [])
+        return [entry for entry in raw if isinstance(entry, dict) and entry.get("status") in ISSUE_REPORT_STATUSES
+                and isinstance(entry.get("at"), (int, float))][-MAX_REPORT_TIMELINE:]
+
+    @classmethod
+    def _public_timeline(cls, row):
+        found = {"status": "open", "at": row["created"], "event": "found"}
+        return [found] + [{key: entry[key] for key in ("status", "at", "event") if key in entry} for entry in cls._timeline(row)]
+
+    @classmethod
+    def _timeline_with(cls, row, status, at, event=None):
+        entry = {"status": status, "at": at}
+        if event:
+            entry["event"] = event
+        return json.dumps((cls._timeline(row) + [entry])[-MAX_REPORT_TIMELINE:], ensure_ascii=False)
+
     @staticmethod
     def _reporter_key(entry):
         return str(entry.get("uid") or entry.get("username") or "")
@@ -604,6 +628,7 @@ class Accounts:
             "reporter_count": max(1, len(reporters)),
             "reporters": public_reporters,
             "payload": payload,
+            "timeline": cls._public_timeline(row),
             "created": row["created"],
             "updated": row["updated"],
         }
@@ -717,13 +742,15 @@ class Accounts:
                     reporters.insert(0, entry)
                     del reporters[MAX_REPORT_REPORTERS:]
             distinct_uids = {self._reporter_key(r) for r in reporters}
+            timeline_json = (self._timeline_with(existing, status, now, "regressed")
+                             if status != existing["status"] else json.dumps(self._timeline(existing), ensure_ascii=False))
             self.db.execute(
                 "UPDATE issue_reports SET course_name = ?, course_type = ?, course_kind = ?, "
-                "headline = ?, status = ?, source = ?, report_count = ?, reporters_json = ?, payload_json = ?, updated = ? "
-                "WHERE id = ?",
+                "headline = ?, status = ?, source = ?, report_count = ?, reporters_json = ?, payload_json = ?, "
+                "timeline_json = ?, updated = ? WHERE id = ?",
                 (
                     course_name, course_type, course_kind, headline, status, row_source, report_count,
-                    json.dumps(reporters, ensure_ascii=False), payload_json, now, existing["id"],
+                    json.dumps(reporters, ensure_ascii=False), payload_json, timeline_json, now, existing["id"],
                 ),
             )
             return {
@@ -740,7 +767,7 @@ class Accounts:
         with self.lock:
             rows = self.db.execute("SELECT * FROM issue_reports ORDER BY updated DESC").fetchall()
         items = [self._report_public(row) for row in rows]
-        rank = {"open": 0, "resolved": 1, "ignored": 2}
+        rank = {"open": 0, "fixing": 1, "resolved": 2, "ignored": 3}
         items.sort(key=lambda r: (
             rank.get(r["status"], 3),
             -r["reporter_count"],
@@ -752,14 +779,56 @@ class Accounts:
 
     def set_issue_report_status(self, report_id, status):
         if status not in ISSUE_REPORT_STATUSES:
-            raise AccountError("上报状态只能是待处理、已处理或已忽略")
+            raise AccountError("上报状态只能是待处理、处理中、已处理或已忽略")
         with self.transaction():
-            updated = self.db.execute(
-                "UPDATE issue_reports SET status = ?, updated = ? WHERE id = ?",
-                (status, time.time(), str(report_id or "")),
-            ).rowcount
-            if updated == 0:
+            row = self.db.execute("SELECT * FROM issue_reports WHERE id = ?", (str(report_id or ""),)).fetchone()
+            if row is None:
                 raise AccountError("这条上报记录不存在")
+            if row["status"] == status:
+                return
+            now = time.time()
+            self.db.execute(
+                "UPDATE issue_reports SET status = ?, timeline_json = ?, updated = ? WHERE id = ?",
+                (status, self._timeline_with(row, status, now), now, row["id"]),
+            )
+
+    def member_issue_reports(self, uid):
+        """The reports this person's own runs fed (reported by them or noticed automatically), newest first,
+        with nothing about anyone else: no other members, notes, logs, fields or evidence."""
+        key = str(uid or "")
+        if not key:
+            return []
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM issue_reports ORDER BY updated DESC").fetchall()
+        mine = []
+        for row in rows:
+            entry = next((r for r in self._merge_reporters(self._parse_json(row["reporters_json"], []))
+                          if r.get("uid") == key), None)
+            if entry is None:
+                continue
+            payload = self._parse_json(row["payload_json"], {})
+            items = [{name: str(item.get(name) or "") for name in ("label", "name", "kind", "detail")}
+                     for item in (payload.get("items") if isinstance(payload.get("items"), list) else [])
+                     if isinstance(item, dict)][:30]
+            mine.append({
+                "id": row["id"],
+                "fingerprint": row["fingerprint"],
+                "platform": row["platform"],
+                "course_id": row["course_id"],
+                "course_name": row["course_name"],
+                "course_type": row["course_type"],
+                "job_kind": row["job_kind"],
+                "headline": row["headline"],
+                "status": row["status"],
+                "timeline": self._public_timeline(row),
+                "items": items,
+                "reported": entry.get("source") == "manual",
+                "count": self._reporter_count(entry),
+                "last_at": entry.get("at"),
+                "job_ids": list(entry.get("job_ids") or []),
+                "updated": row["updated"],
+            })
+        return mine
 
     def delete_issue_report(self, report_id):
         with self.transaction():

@@ -1174,6 +1174,10 @@ class Studia:
                     findings=findings,
                     course_meta=job.get("_course_meta"),
                 )
+                if issue_check is not None:
+                    # How to run it again once fixed: the same kind of job, and for answering the papers that failed.
+                    issue_check["retry"] = {"type": job.get("kind") or "",
+                                            "tasks": [str(t) for t in job.get("retry_tasks") or ()][:30]}
             with self.lock:
                 if self.closing and state == "stopped":
                     summary = INTERRUPTED
@@ -1430,6 +1434,8 @@ class Studia:
                             else ("id", "answerCount", "frequency", "zhs")
                         )
                         fields = core.log.summarize_fields(item, keys=field_keys)
+                        # The papers to pick again when the person retries after the adapter is fixed.
+                        job.setdefault("retry_tasks", []).append(_task_id(platform.id, item, category))
                         runner_findings = [f for f in result.get("findings") or () if isinstance(f, dict)]
                         if runner_findings:
                             # The runner already split the paper by cause, each with its snapshot.

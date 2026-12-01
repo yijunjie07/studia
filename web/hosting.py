@@ -683,6 +683,23 @@ class Hub:
         saved = self.accounts.setting("email_prompt", True)
         return saved if isinstance(saved, bool) else True
 
+    def member_reports(self, uid, app):
+        """「适配进度」: the problems this person ran into and how far each got, with how to run it again
+        (from their own run's issue check: the job kind and, for answering, the papers that failed)."""
+        if not self.issue_report():
+            return {"enabled": False, "reports": [], "seen_at": 0}
+        checks = [job.get("issue_check") for job in app.history if isinstance(job.get("issue_check"), dict)]
+        reports = []
+        for report in self.accounts.member_issue_reports(uid):
+            own = next((c for c in checks if c.get("fingerprint") == report["fingerprint"]), None)
+            retry = (own or {}).get("retry") or {}
+            report["retry"] = {"platform": report["platform"], "course": report["course_id"],
+                               "type": retry.get("type") or report["job_kind"],
+                               "tasks": [str(t) for t in retry.get("tasks") or ()]}
+            reports.append(report)
+        seen = self.accounts.setting("reports_seen:" + uid, 0)
+        return {"enabled": True, "reports": reports, "seen_at": seen if isinstance(seen, (int, float)) else 0}
+
     def record_issue_check(self, uid, check):
         """Silently aggregate post-task adaptation findings into the site-wide radar when enabled."""
         if not self.issue_report() or not isinstance(check, dict):
@@ -1229,6 +1246,11 @@ class HostedAccess:
             fresh = hub.accounts.user(user["id"])
             hub.audit("email", actor=user["username"], ip=self._ip(request))
             return {"user": fresh}
+        if method == "GET" and path == "/api/my/reports":
+            return hub.member_reports(user["id"], ctx["app"])
+        if method == "POST" and path == "/api/my/reports/seen":
+            hub.accounts.set_setting("reports_seen:" + user["id"], time.time())
+            return {"ok": True}
         if method == "POST" and path == "/api/reports":
             if not hub.issue_report():
                 raise HttpError(403, "管理员已关闭课程适配上报")

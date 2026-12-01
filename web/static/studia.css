@@ -789,6 +789,24 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .issue_snap summary { cursor: pointer; user-select: none; }
 .issue_snap summary:hover { color: var(--text); }
 .issue_fixture { display: inline-block; margin-top: 5px; font-size: 12px; }
+
+/* ---------------------------------------------------------------- 适配进度: each problem as a row of answer-sheet cells */
+.adapt_list { display: grid; gap: 10px; margin-top: 18px; }
+.adapt_row { padding: 14px 16px; border-radius: 8px; background: var(--card); box-shadow: 0 0 0 1px var(--line); }
+.adapt_head { display: flex; align-items: center; gap: 12px; }
+.adapt_head .m1 { flex: 1; min-width: 0; }
+.adapt_track, .adapt_items, .adapt_foot { margin-left: 40px; }
+.adapt_track { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; margin-top: 12px; font-size: 12.5px; }
+.adapt_step { display: inline-flex; align-items: center; gap: 7px; }
+.adapt_step b { font-weight: 500; color: var(--text-2); }
+.adapt_step.todo b { font-weight: 400; color: var(--text-3); }
+.adapt_step time { font: 11.5px var(--mono); color: var(--text-3); }
+.adapt_items { margin-top: 8px; padding: 0; list-style: none; font-size: 12.5px; line-height: 1.6; color: var(--text-3); overflow-wrap: anywhere; }
+.adapt_items:empty { display: none; }
+.adapt_foot { margin-top: 12px; }
+.modal.fixed_modal { width: 440px; }
+.fixed_modal .issue_card { margin: 14px 0 4px; }
+.fixed_modal .issue_item_head .plat { width: 20px; height: 20px; font-size: 11px; }
 .issue_snap pre { margin: 5px 0 0; padding: 6px 8px; border-radius: 5px; background: var(--well); color: var(--text-2); font: 11px/1.5 var(--mono);
   max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .issue_note_field { margin-bottom: 10px; }
@@ -1101,6 +1119,8 @@ button.switch { border: 0; padding: 0; cursor: pointer; }
   .model.plain.invite_row { grid-template-columns: minmax(0, 1fr) auto; } .model.plain.invite_row .row_btns { grid-column: 2; }
   .model.report_row { grid-template-columns: auto minmax(0, 1fr); } .model.report_row .row_btns { grid-column: 1 / -1; }
   .report_detail { padding: 12px; }
+  .adapt_row { padding: 12px; }
+  .adapt_track, .adapt_items, .adapt_foot { margin-left: 0; }
   .field { grid-template-columns: 1fr; gap: 4px; }
   .form_btns { flex-wrap: wrap; }
   .row_form { grid-column: 1 / -1; } .row_form .grow { display: none; } .row_form .btn { flex: 1; } .row_input { flex: 1 1 100%; height: 40px; font-size: 16px; }
