@@ -1,0 +1,444 @@
+# -*- coding: utf-8 -*-
+"""Layered redaction, upstream type shape inspection, and bounded schema snapshots."""
+from __future__ import annotations
+
+import html as html_module
+import json
+import math
+import re
+from typing import Any, Iterable, Optional, Set, Tuple
+
+# Layer 1: global plaintext redaction (never breaks numeric platform IDs or API paths)
+_BEARER_RE = re.compile(r"(?i)(Bearer\s+)[^\s,'\"}]+")
+_CREDENTIAL_KV_RE = re.compile(
+    r"(?i)((?:access_token|refresh_token|token|api_?key|password|pwd|secretStr|secret|authorization|cookie|ticket)"
+    r"[\"']?\s*[:=]\s*[\"']?)([^\s,\"'&}\]]+)"
+)
+_QUERY_PARAM_RE = re.compile(
+    r"(?i)([?&](?:token|ticket|pwd|secretStr|access_token|refresh_token|password|secret|api_?key)=)([^&\s\"']+)"
+)
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_MOBILE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+
+# Layer 2: strict upstream untrusted text redaction (matches zhs/api.py policy)
+_STRICT_SENSITIVE_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+|\d{7,}|[A-Za-z0-9+/=_-]{16,}")
+
+# Layer 3: key-aware redaction & snapshot rules
+_SENSITIVE_KEY = re.compile(
+    r"(?i)token|cookie|password|passwd|secret|authorization|api_?key|"
+    r"ticket|session|phone|mobile|email|idcard|student_?no|uuid"
+)
+_HIGH_ENTROPY_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=._-]{24,}")
+
+_INVISIBLE_CHARS = (
+    "\u200b", "\u200c", "\u200d", "\ufeff",
+    "\u200e", "\u200f", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",
+)
+
+_PRIORITY_KEYS: Tuple[str, ...] = (
+    "id", "typeId", "typeName", "questionType", "questionTypeName",
+    "name", "title", "content", "code", "status", "msg", "message",
+    "resourcesType", "resourcesDistributeType", "fileType", "cellType",
+    "categoryName", "questionChildrens", "questionOptions", "optionVos",
+    "questionDatas", "listenData", "dataJson", "dataArr",
+)
+
+_NUMERIC_WHITELIST_KEYS = frozenset({
+    "id", "courseid", "courseinfoid", "examid", "questionid", "lessonid",
+    "videoid", "recruitid", "classid", "knowledgeid", "typeid",
+    "questiontypeid", "parentid", "chapterid", "categoryid", "paperid",
+    "stuexamid", "examtestid", "groupid", "nodeid", "cellid", "sectionid",
+    "unitid", "listenid", "code", "status", "score", "totalscore",
+    "videosec", "questionscore", "answernum", "questioncount", "sort",
+    "sortorder", "version", "resourcestype", "resourcesdistributetype",
+    "celltype", "source", "isframe",
+})
+
+_TEXT_WHITELIST_KEYS = frozenset({
+    "name", "title", "content", "msg", "message", "typename",
+    "questiontypename", "categoryname", "resourcesname", "knowledgename",
+    "coursename", "papername", "examname", "description", "desc",
+    "label", "hint", "tip", "analysis", "answer",
+})
+
+
+def _clean_html_text(text: Any) -> str:
+    """Strip HTML tags and invisible control characters with pure stdlib."""
+    if text is None:
+        return ""
+    value = str(text)
+    if not value:
+        return ""
+    value = re.sub(r"<br\s*/?>", " ", value, flags=re.I)
+    value = re.sub(r"</p\s*>", " ", value, flags=re.I)
+    value = re.sub(r"<[^>]+>", "", value)
+    value = html_module.unescape(value)
+    for ch in _INVISIBLE_CHARS:
+        value = value.replace(ch, "")
+    return " ".join(value.split())
+
+
+def redact(message: Any) -> str:
+    """Layer 1 global redaction for logs and diagnostic text without breaking IDs or paths."""
+    try:
+        text = str(message)
+        text = _BEARER_RE.sub(r"\1[hidden]", text)
+        text = _QUERY_PARAM_RE.sub(r"\1[hidden]", text)
+        text = _CREDENTIAL_KV_RE.sub(r"\1[hidden]", text)
+        text = _EMAIL_RE.sub("[hidden]", text)
+        text = _MOBILE_RE.sub("[hidden]", text)
+        return text
+    except Exception:
+        return "[redact-error]"
+
+
+def clean_message(text: Any, limit: int = 200) -> str:
+    """Layer 2 strict sanitizer for untrusted upstream error messages."""
+    try:
+        collapsed = " ".join(str(text if text is not None else "").split())[:limit]
+        return _STRICT_SENSITIVE_RE.sub("***", collapsed)
+    except Exception:
+        return "***"
+
+
+def _type_name(value: Any) -> str:
+    if value is None:
+        return "null"
+    return {
+        bool: "bool",
+        int: "int",
+        float: "float",
+        str: "str",
+        list: "list",
+        dict: "dict",
+    }.get(type(value), "other")
+
+
+def type_shape(payload: Any, *, max_keys: int = 30) -> str:
+    """Layer 2 field-name & value-type summary (1 level into dict values), never values."""
+    try:
+        if not isinstance(payload, dict):
+            return _type_name(payload)
+        fields = []
+        for name, value in list(payload.items())[:max_keys]:
+            clean_name = clean_message(name, 40)
+            if isinstance(value, dict):
+                inner = ", ".join(
+                    "%s(%s)" % (clean_message(k, 40), _type_name(v))
+                    for k, v in list(value.items())[:max_keys]
+                )
+                fields.append("%s(dict: %s)" % (clean_name, inner))
+            else:
+                fields.append("%s(%s)" % (clean_name, _type_name(value)))
+        return ", ".join(fields) or "（空）"
+    except Exception:
+        return "（类型解析失败）"
+
+
+def _hashable_attr(value: Any) -> Any:
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return type(value).__name__
+
+
+def _sample_signature(item: Any) -> Tuple[Any, ...]:
+    if isinstance(item, dict):
+        qt = item.get("questionType")
+        qt_id = qt.get("id") if isinstance(qt, dict) else qt
+        return (
+            "dict",
+            _hashable_attr(qt_id),
+            _hashable_attr(item.get("typeId")),
+            _hashable_attr(item.get("questionTypeId")),
+            _hashable_attr(item.get("fileType")),
+            _hashable_attr(item.get("resourcesType")),
+            _hashable_attr(item.get("resourcesDistributeType")),
+            tuple(sorted(str(k) for k in item.keys() if not str(k).startswith("_"))),
+        )
+    if isinstance(item, list):
+        return ("list", len(item) > 0)
+    return (type(item).__name__,)
+
+
+def _ordered_public_keys(data: dict) -> list:
+    public = [k for k in data.keys() if not str(k).startswith("_")]
+    priority_index = {name: idx for idx, name in enumerate(_PRIORITY_KEYS)}
+
+    def _sort_key(k: Any) -> Tuple[int, int, str]:
+        k_str = str(k)
+        if k_str in priority_index:
+            return (0, priority_index[k_str], k_str)
+        return (1, 0, k_str)
+
+    return sorted(public, key=_sort_key)
+
+
+def _snapshot_str(
+    value: str,
+    *,
+    key: Optional[str],
+    depth: int,
+    max_depth: int,
+    max_keys: int,
+    max_text: int,
+    max_items: int,
+    seen: Set[int],
+) -> Any:
+    stripped = value.strip()
+    if (
+        (stripped.startswith("{") and stripped.endswith("}"))
+        or (stripped.startswith("[") and stripped.endswith("]"))
+    ):
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            return _snapshot_node(
+                parsed,
+                key=key,
+                depth=depth,
+                max_depth=max_depth,
+                max_keys=max_keys,
+                max_text=max_text,
+                max_items=max_items,
+                seen=seen,
+            )
+
+    cleaned = redact(_clean_html_text(value))
+    key_lower = (key or "").lower()
+    if (
+        key_lower not in _TEXT_WHITELIST_KEYS
+        and len(cleaned) >= 24
+        and not cleaned.startswith("/")
+        and not any(ch.isspace() for ch in cleaned)
+        and _HIGH_ENTROPY_TOKEN_RE.fullmatch(cleaned)
+    ):
+        return "[token]"
+
+    if len(cleaned) > max_text:
+        return cleaned[:max_text] + "…"
+    return cleaned
+
+
+def _snapshot_node(
+    value: Any,
+    *,
+    key: Optional[str],
+    depth: int,
+    max_depth: int,
+    max_keys: int,
+    max_text: int,
+    max_items: int,
+    seen: Set[int],
+) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+
+    key_lower = (key or "").lower()
+
+    if isinstance(value, int):
+        if abs(value) >= 1_000_000 and key_lower not in _NUMERIC_WHITELIST_KEYS:
+            return "[num]"
+        return value
+
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return str(value)
+        if abs(value) >= 1_000_000 and key_lower not in _NUMERIC_WHITELIST_KEYS:
+            return "[num]"
+        return value
+
+    if isinstance(value, str):
+        return _snapshot_str(
+            value,
+            key=key,
+            depth=depth,
+            max_depth=max_depth,
+            max_keys=max_keys,
+            max_text=max_text,
+            max_items=max_items,
+            seen=seen,
+        )
+
+    if isinstance(value, dict):
+        obj_id = id(value)
+        if obj_id in seen:
+            return "[circular]"
+        if depth > max_depth:
+            return "{keys:%d}" % len(value)
+        seen.add(obj_id)
+        try:
+            public_keys = _ordered_public_keys(value)
+            out = {}
+            for raw_k in public_keys[:max_keys]:
+                k_str = str(raw_k)
+                child = value[raw_k]
+                if _SENSITIVE_KEY.search(k_str):
+                    out[k_str] = "[hidden]"
+                elif k_str.lower() == "eid" and isinstance(child, str) and child:
+                    out[k_str] = "str(len=%d)" % len(child)
+                else:
+                    out[k_str] = _snapshot_node(
+                        child,
+                        key=k_str,
+                        depth=depth + 1,
+                        max_depth=max_depth,
+                        max_keys=max_keys,
+                        max_text=max_text,
+                        max_items=max_items,
+                        seen=seen,
+                    )
+            if len(public_keys) > max_keys:
+                out["_more_keys"] = len(public_keys) - max_keys
+            return out
+        finally:
+            seen.discard(obj_id)
+
+    if isinstance(value, (list, tuple)):
+        obj_id = id(value)
+        if obj_id in seen:
+            return "[circular]"
+        if len(value) == 0:
+            return []
+        if depth > max_depth:
+            return "[len=%d]" % len(value)
+        seen.add(obj_id)
+        try:
+            samples = []
+            seen_sigs = set()
+            for item in value:
+                sig = _sample_signature(item)
+                if sig in seen_sigs:
+                    continue
+                seen_sigs.add(sig)
+                samples.append(
+                    _snapshot_node(
+                        item,
+                        key=key,
+                        depth=depth + 1,
+                        max_depth=max_depth,
+                        max_keys=max_keys,
+                        max_text=max_text,
+                        max_items=max_items,
+                        seen=seen,
+                    )
+                )
+                if len(samples) >= max_items:
+                    break
+            return {"_list": len(value), "sample": samples}
+        finally:
+            seen.discard(obj_id)
+
+    text = redact(_clean_html_text(value))
+    if len(text) > max_text:
+        text = text[:max_text] + "…"
+    return text
+
+
+def _encode_snapshot(snap: Any) -> str:
+    return json.dumps(snap, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def snapshot(
+    data: Any,
+    *,
+    max_depth: int = 3,
+    max_keys: int = 20,
+    max_text: int = 60,
+    max_items: int = 2,
+    max_chars: int = 1200,
+) -> Any:
+    """Layer 3 bounded, deterministic, redacted nested schema snapshot for adaptation evidence."""
+    try:
+        snap = _snapshot_node(
+            data,
+            key=None,
+            depth=0,
+            max_depth=max_depth,
+            max_keys=max_keys,
+            max_text=max_text,
+            max_items=max_items,
+            seen=set(),
+        )
+        encoded = _encode_snapshot(snap)
+        if len(encoded) <= max_chars:
+            return snap
+
+        budgets = (
+            (min(max_depth, 3), min(max_keys, 12), min(max_text, 40), min(max_items, 2)),
+            (min(max_depth, 2), min(max_keys, 10), min(max_text, 30), 1),
+            (min(max_depth, 2), min(max_keys, 6), min(max_text, 20), 1),
+            (min(max_depth, 1), min(max_keys, 5), min(max_text, 16), 1),
+        )
+        for d, k, t, i in budgets:
+            snap = _snapshot_node(
+                data,
+                key=None,
+                depth=0,
+                max_depth=d,
+                max_keys=k,
+                max_text=t,
+                max_items=i,
+                seen=set(),
+            )
+            encoded = _encode_snapshot(snap)
+            if len(encoded) <= max_chars:
+                return snap
+
+        limit = max(0, max_chars - 24)
+        while limit > 0:
+            candidate = {"_truncated": encoded[:limit] + "…"}
+            if len(_encode_snapshot(candidate)) <= max_chars:
+                return candidate
+            limit = max(0, limit - max(16, limit // 4))
+        return {"_truncated": "…"}
+    except Exception:
+        return {"_snapshot_error": True}
+
+
+def summarize_fields(
+    data: Any,
+    keys: Optional[Iterable[str]] = None,
+    *,
+    max_len: int = 80,
+    max_keys: int = 24,
+) -> str:
+    """Compact, redacted key=value summary of a platform dict for adaptation diagnostics."""
+    try:
+        if not isinstance(data, dict):
+            return type(data).__name__
+
+        def _fmt(val: Any) -> str:
+            if isinstance(val, dict):
+                inner = [k for k in list(val.keys())[:8] if not _SENSITIVE_KEY.search(str(k))]
+                return "{%s}" % ",".join(str(k) for k in inner) if inner else "{}"
+            if isinstance(val, list):
+                return "[len=%d]" % len(val)
+            text = " ".join(str(val).split())
+            if len(text) > max_len:
+                text = text[:max_len] + "…"
+            return redact(text)
+
+        parts = []
+        shown = set()
+        for key in (keys or ()):
+            if key in data and data[key] not in (None, "") and not _SENSITIVE_KEY.search(str(key)):
+                parts.append("%s=%s" % (key, _fmt(data[key])))
+                shown.add(key)
+        extras = [
+            str(k)
+            for k in data.keys()
+            if k not in shown and not str(k).startswith("_") and not _SENSITIVE_KEY.search(str(k))
+        ]
+        if not keys:
+            for key in extras[:max_keys]:
+                if data[key] not in (None, ""):
+                    parts.append("%s=%s" % (key, _fmt(data[key])))
+        elif extras:
+            shown_extras = extras[:max_keys]
+            suffix = "…" if len(extras) > max_keys else ""
+            parts.append("extra_keys=[%s%s]" % (",".join(shown_extras), suffix))
+        return ", ".join(parts) or "（空）"
+    except Exception:
+        return "（字段摘要失败）"
