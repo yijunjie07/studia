@@ -31,6 +31,7 @@ from Crypto.Cipher import AES
 
 from core.issue_check import summarize_issue_gaps
 from core.log import Logger
+from core.observability.storage import AuditLog, export_logs
 from mooc.oauth_login import SSO_AUTH_URL, SSO_SOURCE
 from zhs.memory import DatabaseAnswerMemory
 from ai.memory import MoocDatabaseAnswerMemory
@@ -313,6 +314,7 @@ class Hub:
         # The program writes its daily log files to the working directory (/data in Docker).
         self.log_dir = Path.cwd()
         self.lock = threading.RLock()
+        self.audit_log = AuditLog(self.data)
         self.apps = {}
         self.pending_oauth = {}
         self.pending_linuxdo = {}
@@ -374,13 +376,7 @@ class Hub:
 
     def audit(self, action, *, actor="", target="", ip="", ok=True):
         """Append-only record of sign-ins and admin actions; never passwords or tokens."""
-        line = json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "action": action, "ok": ok,  # names are typed by anyone
-                           "actor": str(actor)[:64], "target": str(target)[:64], "ip": str(ip)[:64]}, ensure_ascii=False)
-        path = self.data / "audit.log"
-        with self.lock:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as stream:
-                stream.write(line + "\n")
+        self.audit_log.record(action, actor=actor, target=target, ip=ip, ok=ok)
 
     # ------------------------------------------------------------ MOOC browser login
 
@@ -1379,48 +1375,6 @@ class HostedAccess:
                     app.stop_job()
             return {}
         raise HttpError(404, "not found")
-
-
-LOG_TIME = re.compile(r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
-EXPORT_LIMIT = 20 * 1024 * 1024
-
-
-def export_logs(directory, kind, start, end):
-    """Log lines written between two epoch times. A line without its own time (a traceback)
-    goes with the line before it. Runtime logs are one file per day; audit is one file."""
-    if kind == "audit":
-        files = [Path(directory) / "audit.log"]
-    else:
-        # From the day before: older servers kept writing into the file of the day they started.
-        day = datetime.date.fromtimestamp(start) - datetime.timedelta(days=1)
-        last = datetime.date.fromtimestamp(end)
-        files = []
-        while day <= last:
-            files.extend(sorted(Path(directory).glob("*-log_%s.log" % day.isoformat())))
-            day += datetime.timedelta(days=1)
-    lines, size, keep = [], 0, False
-    for path in files:
-        if not path.is_file():
-            continue
-        with path.open(encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                if kind == "audit":
-                    try:
-                        stamp = json.loads(line)["time"]
-                    except (ValueError, KeyError, TypeError):
-                        continue
-                else:
-                    match = LOG_TIME.match(line)
-                    stamp = match[1] if match else None
-                if stamp:
-                    keep = start <= time.mktime(time.strptime(stamp, "%Y-%m-%d %H:%M:%S")) <= end
-                if keep:
-                    lines.append(line)
-                    size += len(line)
-                    if size > EXPORT_LIMIT:
-                        lines.append("……超过 20MB，后面的省略了，请缩短时间段\n")
-                        return "".join(lines)
-    return "".join(lines) or "这段时间没有日志。\n"
 
 
 def _job_limit(value):
