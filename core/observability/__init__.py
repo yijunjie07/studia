@@ -2,6 +2,10 @@
 """Unified observability package for Studia."""
 from __future__ import annotations
 
+from core.observability.events import (
+    record_paper_summary,
+    record_upstream_failure,
+)
 from core.observability.findings import (
     FAILURE_CLASSES,
     FINDING_META,
@@ -58,6 +62,8 @@ __all__ = [
     "line_context",
     "make_finding",
     "normalize_evidence",
+    "record_paper_summary",
+    "record_upstream_failure",
     "redact",
     "should_report_failure",
     "snapshot",

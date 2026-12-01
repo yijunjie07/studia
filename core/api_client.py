@@ -1,7 +1,10 @@
 import copy
+import logging
+import time
 
 from core.log import Logger
 from core.auth import AuthenticationExpired
+from core.observability.events import record_upstream_failure
 from core.util import create_session, parse_response
 
 logger = Logger(__name__).get_log()
@@ -48,27 +51,100 @@ class BaseAPIClient:
 
     def _request(self, method, endpoint, base_url=None, origin_response=False, **kwargs):
         response = None
+        url = f"{base_url or self.default_base_url}{endpoint}"
+        t0 = time.monotonic()
         try:
             response = getattr(self.session, method)(
-                f"{base_url or self.default_base_url}{endpoint}",
+                url,
                 timeout=(10, 30), allow_redirects=False, **kwargs)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
             if response.status_code == 429:
+                record_upstream_failure(
+                    logger,
+                    platform="MOOC",
+                    method=method,
+                    url=url,
+                    status=response.status_code,
+                    elapsed_ms=elapsed_ms,
+                )
                 raise RequestRateLimited('平台请求过于频繁，请稍后重试')
             if response.status_code in (401, 403):
+                record_upstream_failure(
+                    logger,
+                    platform="MOOC",
+                    method=method,
+                    url=url,
+                    status=response.status_code,
+                    elapsed_ms=elapsed_ms,
+                )
                 raise AuthenticationExpired('平台登录已过期或无权访问')
             if response.status_code != 200:
-                logger.error('平台返回 HTTP %s：%s %s', response.status_code, method.upper(), endpoint)
+                record_upstream_failure(
+                    logger,
+                    platform="MOOC",
+                    method=method,
+                    url=url,
+                    status=response.status_code,
+                    elapsed_ms=elapsed_ms,
+                    level=logging.ERROR,
+                )
                 return None
             data = response.json()
             if isinstance(data, dict) and str(data.get('code')) == '429':
+                record_upstream_failure(
+                    logger,
+                    platform="MOOC",
+                    method=method,
+                    url=url,
+                    status=response.status_code,
+                    biz_code=data.get('code'),
+                    message=data.get('msg'),
+                    payload=data,
+                    elapsed_ms=elapsed_ms,
+                )
                 raise RequestRateLimited('平台请求过于频繁，请稍后重试')
             if isinstance(data, dict) and str(data.get('code')) in ('401', '403'):
+                record_upstream_failure(
+                    logger,
+                    platform="MOOC",
+                    method=method,
+                    url=url,
+                    status=response.status_code,
+                    biz_code=data.get('code'),
+                    message=data.get('msg'),
+                    payload=data,
+                    elapsed_ms=elapsed_ms,
+                )
                 raise AuthenticationExpired('平台登录已过期或无权访问')
+            if not origin_response and isinstance(data, dict) and 'code' in data and data['code'] != 200:
+                record_upstream_failure(
+                    logger,
+                    platform="MOOC",
+                    method=method,
+                    url=url,
+                    status=response.status_code,
+                    biz_code=data.get('code'),
+                    message=data.get('msg'),
+                    payload=data,
+                    elapsed_ms=elapsed_ms,
+                    level=logging.ERROR,
+                )
+                return None
             return data if origin_response else parse_response(response, endpoint=endpoint)
         except (AuthenticationExpired, RequestRateLimited):
             raise
         except Exception as error:
-            logger.error('%s %s 请求失败: %s', method.upper(), endpoint, error)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            record_upstream_failure(
+                logger,
+                platform="MOOC",
+                method=method,
+                url=url,
+                status=getattr(response, "status_code", None) if response is not None else None,
+                message=type(error).__name__,
+                elapsed_ms=elapsed_ms,
+                level=logging.ERROR,
+            )
             return None
         finally:
             if response is not None:

@@ -3,12 +3,18 @@ import base64
 import json
 import math
 import re
+import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 import requests
+
+from core.log import Logger
+from core.observability.events import record_upstream_failure
+
+logger = Logger(__name__).get_log()
 
 
 class AIError(RuntimeError):
@@ -160,17 +166,49 @@ class AIClient:
             body = {"model": self.config.model, "instructions": system,
                     "input": user if not images else [{"role": "user", "content": user}],
                     "stream": False, "store": False}
+        platform = "AI(%s/%s)" % (
+            getattr(self.config, "provider_name", "") or "custom",
+            getattr(self.config, "model", "") or "unknown",
+        )
+        t0 = time.monotonic()
         try:
             response = self.session.post(
                 self.config.endpoint, json=body,
                 headers={"Authorization": "Bearer " + self.config.api_key},
                 timeout=(10, self.config.timeout), allow_redirects=False,
             )
-        except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError):
+        except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            record_upstream_failure(
+                logger,
+                platform=platform,
+                method="POST",
+                url=self.config.endpoint,
+                message=type(exc).__name__,
+                elapsed_ms=elapsed_ms,
+            )
             raise AITransientServiceError("AI 连接失败或超时；请检查服务地址和网络") from None
-        except requests.RequestException:
+        except requests.RequestException as exc:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            record_upstream_failure(
+                logger,
+                platform=platform,
+                method="POST",
+                url=self.config.endpoint,
+                message=type(exc).__name__,
+                elapsed_ms=elapsed_ms,
+            )
             raise AIServiceError("AI 连接失败或超时；请检查服务地址和网络") from None
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
         if response.status_code != 200:
+            record_upstream_failure(
+                logger,
+                platform=platform,
+                method="POST",
+                url=self.config.endpoint,
+                status=response.status_code,
+                elapsed_ms=elapsed_ms,
+            )
             # Provider error bodies may echo keys or submitted prompts.
             unsupported = response.status_code in (405, 501)
             if response.status_code in (400, 404):

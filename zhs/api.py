@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import json
-import re
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +12,8 @@ from Crypto.Util.Padding import pad, unpad
 
 from core.log import Logger
 from core.auth import AuthenticationExpired, PlatformUnavailable
+from core.observability.events import record_upstream_failure
+from core.observability.redact import clean_message, type_shape
 from core.task_metrics import nonnegative_number
 from zhs.rules import ZHS_ASSESSMENT_RULES
 
@@ -62,41 +63,12 @@ AI_GATEWAY = AI + "/run/gateway/t/stu"
 
 # Response fields that name the kind of verification, when the platform sends one.
 CAPTCHA_TYPE_FIELDS = ("captchaType", "verifyType", "validateType", "checkType")
-# Long tokens, long digit runs (phone, student, ticket numbers) and e-mail addresses.
-_SENSITIVE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+|\d{7,}|[A-Za-z0-9+/=_-]{16,}")
 
 
 class _Json(dict):
-    """A decoded JSON object that remembers the HTTP status it came with."""
+    """A decoded JSON object that remembers the HTTP status and elapsed ms it came with."""
     http_status = None
-
-
-def _endpoint(url):
-    parts = urllib.parse.urlsplit(url)
-    return parts.netloc + parts.path
-
-
-def _clean(text, limit=200):
-    text = " ".join(str(text if text is not None else "").split())[:limit]
-    return _SENSITIVE.sub("***", text)
-
-
-def _type(value):
-    if value is None:
-        return "null"
-    return {bool: "bool", int: "int", float: "float", str: "str", list: "list", dict: "dict"}.get(type(value), "other")
-
-
-def _shape(result):
-    """Field names and value types, one level into `data`; never the values."""
-    fields = []
-    for name, value in list(result.items())[:30]:
-        if isinstance(value, dict):
-            inner = ", ".join("%s(%s)" % (_clean(k, 40), _type(v)) for k, v in list(value.items())[:30])
-            fields.append("%s(dict: %s)" % (_clean(name, 40), inner))
-        else:
-            fields.append("%s(%s)" % (_clean(name, 40), _type(value)))
-    return ", ".join(fields) or "（空）"
+    elapsed_ms = None
 
 
 def _captcha_type(result):
@@ -107,25 +79,8 @@ def _captcha_type(result):
             for field in CAPTCHA_TYPE_FIELDS:
                 value = source.get(field)
                 if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
-                    return "%s=%s" % (field, _clean(value, 40))
+                    return "%s=%s" % (field, clean_message(value, 40))
     return "未知"
-
-
-def _log_failure(method, url, status, *, code=None, message=None, result=None, captcha=False):
-    try:
-        parts = ["智慧树接口失败：%s %s" % (method.upper(), _endpoint(url)), "HTTP %s" % (status or "无响应")]
-        if code is not None:
-            parts.append("业务码 %s" % _clean(code, 20))
-        if message is not None:
-            parts.append("提示：%s" % (_clean(message) or "（空）"))
-        if captcha:
-            parts.append("验证类型：%s" % _captcha_type(result))
-        if isinstance(result, dict):
-            parts.append("响应字段：%s" % _shape(result))
-        logger.warning(" · ".join(parts))
-    except Exception:
-        # A diagnostic must never change how the request fails.
-        logger.debug("记录智慧树接口诊断失败", exc_info=True)
 
 
 class ZHSError(RuntimeError):
@@ -264,6 +219,7 @@ class ZHSApi:
         headers = None
         if origin:
             headers = {"Origin": origin, "Referer": origin + "/"}
+        t0 = time.monotonic()
         try:
             response = self.session.request(
                 method,
@@ -276,27 +232,67 @@ class ZHSApi:
                 allow_redirects=allow_redirects,
             )
         except requests.RequestException as exc:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
             # The exception text can contain the full URL with its query; only its class is logged.
-            _log_failure(method, url, None, message=type(exc).__name__)
+            record_upstream_failure(
+                logger,
+                platform="智慧树",
+                method=method,
+                url=url,
+                message=type(exc).__name__,
+                elapsed_ms=elapsed_ms,
+            )
             raise PlatformUnavailable("暂时无法连接智慧树，请稍后重试") from None
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
         if response.status_code in (401, 403):
-            _log_failure(method, url, response.status_code)
+            record_upstream_failure(
+                logger,
+                platform="智慧树",
+                method=method,
+                url=url,
+                status=response.status_code,
+                elapsed_ms=elapsed_ms,
+            )
             raise AuthenticationExpired("智慧树登录已过期，请重新扫码")
         if response.status_code >= 400:
-            _log_failure(method, url, response.status_code)
+            record_upstream_failure(
+                logger,
+                platform="智慧树",
+                method=method,
+                url=url,
+                status=response.status_code,
+                elapsed_ms=elapsed_ms,
+            )
             raise PlatformUnavailable(f"智慧树返回 HTTP {response.status_code}，请稍后重试")
         if not expect_json:
             return response
         try:
             result = response.json()
         except ValueError:
-            _log_failure(method, url, response.status_code, message="响应不是 JSON")
+            record_upstream_failure(
+                logger,
+                platform="智慧树",
+                method=method,
+                url=url,
+                status=response.status_code,
+                message="响应不是 JSON",
+                elapsed_ms=elapsed_ms,
+            )
             raise PlatformUnavailable("智慧树响应无法解析，请稍后重试") from None
         if not isinstance(result, dict):
-            _log_failure(method, url, response.status_code, message="响应是 %s，不是对象" % _type(result))
+            record_upstream_failure(
+                logger,
+                platform="智慧树",
+                method=method,
+                url=url,
+                status=response.status_code,
+                message="响应是 %s，不是对象" % type_shape(result),
+                elapsed_ms=elapsed_ms,
+            )
             raise PlatformUnavailable("智慧树返回了未知格式，请稍后重试")
         result = _Json(result)
         result.http_status = response.status_code
+        result.elapsed_ms = elapsed_ms
         return result
 
     def _secure_form(self, payload, key):
@@ -322,9 +318,19 @@ class ZHSApi:
         if code != ok and code == -12:
             # 先把平台真实返回记下来：验证类型决定能不能自动通过，
             # 没这条日志就只能靠猜。
-            _log_failure(method, url, getattr(result, "http_status", None), code=code,
-                         message=result.get("message") or result.get("msg") or "",
-                         result=result, captcha=True)
+            record_upstream_failure(
+                logger,
+                platform="智慧树",
+                method=method,
+                url=url,
+                status=getattr(result, "http_status", None),
+                biz_code=code,
+                message=result.get("message") or result.get("msg") or "",
+                payload=result,
+                elapsed_ms=getattr(result, "elapsed_ms", None),
+                captcha=True,
+                captcha_type=_captcha_type(result),
+            )
             kind = _captcha_type(result).lower()
             captcha_type = "puzzle" if "jigsaw" in kind or "slide" in kind else "space"
             if (captcha_ev is not None and url.startswith(STUDY_GATEWAY + "/learning/") and
@@ -342,8 +348,19 @@ class ZHSApi:
             # An optional call refused by the platform is expected and handled by its caller;
             # warning about it put a scary line in the user's job log on every run.
             if not optional or code == -12:
-                _log_failure(method, url, getattr(result, "http_status", None), code=code, message=message,
-                             result=result, captcha=code == -12)
+                record_upstream_failure(
+                    logger,
+                    platform="智慧树",
+                    method=method,
+                    url=url,
+                    status=getattr(result, "http_status", None),
+                    biz_code=code,
+                    message=message,
+                    payload=result,
+                    elapsed_ms=getattr(result, "elapsed_ms", None),
+                    captcha=(code == -12),
+                    captcha_type=_captcha_type(result) if code == -12 else None,
+                )
             if code == -12:
                 raise CaptchaRequired("智慧树要求验证码，请到网页完成验证后重试")
             raise ZHSApiError(code, message)
@@ -899,8 +916,19 @@ class ZHSApi:
         if str(result.get("status")) != "200":
             message = result.get("msg") or result.get("message") or ""
             captcha = "滑块" in message or "验证" in message
-            _log_failure("POST", url, getattr(result, "http_status", None), code=result.get("status"),
-                         message=message, result=result, captcha=captcha)
+            record_upstream_failure(
+                logger,
+                platform="智慧树",
+                method="POST",
+                url=url,
+                status=getattr(result, "http_status", None),
+                biz_code=result.get("status"),
+                message=message,
+                payload=result,
+                elapsed_ms=getattr(result, "elapsed_ms", None),
+                captcha=captcha,
+                captcha_type=_captcha_type(result) if captcha else None,
+            )
             if captcha:
                 raise CaptchaRequired(
                     "智慧树拒绝了本次作答请求（%s），请到网页打开该试卷完成验证后重试" % message)
