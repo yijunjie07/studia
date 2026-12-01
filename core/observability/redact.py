@@ -176,6 +176,21 @@ def _ordered_public_keys(data: dict) -> list:
     return sorted(public, key=_sort_key)
 
 
+def _redact_snapshot_text(text: str, *, key: Optional[str] = None, strip_html: bool = True) -> str:
+    raw = _clean_html_text(text) if strip_html else text
+    cleaned = _URL_WITH_QUERY_RE.sub(r"\1?[redacted]", redact(raw))
+    key_lower = (key or "").lower()
+    if (
+        key_lower not in _TEXT_WHITELIST_KEYS
+        and len(cleaned) >= 24
+        and not cleaned.startswith("/")
+        and not any(ch.isspace() for ch in cleaned)
+        and _HIGH_ENTROPY_TOKEN_RE.fullmatch(cleaned)
+    ):
+        return "[token]"
+    return cleaned
+
+
 def _snapshot_str(
     value: str,
     *,
@@ -208,20 +223,24 @@ def _snapshot_str(
                 seen=seen,
             )
 
-    cleaned = _URL_WITH_QUERY_RE.sub(r"\1?[redacted]", redact(_clean_html_text(value)))
-    key_lower = (key or "").lower()
-    if (
-        key_lower not in _TEXT_WHITELIST_KEYS
-        and len(cleaned) >= 24
-        and not cleaned.startswith("/")
-        and not any(ch.isspace() for ch in cleaned)
-        and _HIGH_ENTROPY_TOKEN_RE.fullmatch(cleaned)
-    ):
-        return "[token]"
-
+    cleaned = _redact_snapshot_text(value, key=key, strip_html=True)
+    if cleaned == "[token]":
+        return cleaned
     if len(cleaned) > max_text:
         return cleaned[:max_text] + "…"
     return cleaned
+
+
+def _is_list_snapshot(value: dict) -> bool:
+    return (
+        len(value) == 2
+        and "_list" in value
+        and "sample" in value
+        and isinstance(value["_list"], int)
+        and not isinstance(value["_list"], bool)
+        and value["_list"] >= 0
+        and isinstance(value["sample"], list)
+    )
 
 
 def _snapshot_node(
@@ -268,21 +287,15 @@ def _snapshot_node(
         obj_id = id(value)
         if obj_id in seen:
             return "[circular]"
-        if len(value) == 1 and value.get("_snapshot_error") is True:
-            return {"_snapshot_error": True}
-        if len(value) == 1 and isinstance(value.get("_truncated"), str):
-            return {"_truncated": redact(value["_truncated"])}
-        if (
-            len(value) == 2
-            and "_list" in value
-            and "sample" in value
-            and isinstance(value["_list"], int)
-            and not isinstance(value["_list"], bool)
-            and value["_list"] >= 0
-            and isinstance(value["sample"], list)
-        ):
-            if depth > max_depth:
+        if depth > max_depth:
+            if _is_list_snapshot(value):
                 return "[len=%d]" % value["_list"]
+            return "{keys:%d}" % len(value)
+        if depth == 0 and len(value) == 1 and value.get("_snapshot_error") is True:
+            return {"_snapshot_error": True}
+        if depth == 0 and len(value) == 1 and isinstance(value.get("_truncated"), str):
+            return {"_truncated": _redact_snapshot_text(value["_truncated"], strip_html=False)}
+        if _is_list_snapshot(value):
             sample_list = value["sample"]
             sample_id = id(sample_list)
             if sample_id in seen:
@@ -303,14 +316,12 @@ def _snapshot_node(
                             max_items=max_items,
                             seen=seen,
                         )
-                        for item in sample_list
+                        for item in sample_list[: max(0, max_items)]
                     ],
                 }
             finally:
                 seen.discard(sample_id)
                 seen.discard(obj_id)
-        if depth > max_depth:
-            return "{keys:%d}" % len(value)
         seen.add(obj_id)
         try:
             public_keys = _ordered_public_keys(value)

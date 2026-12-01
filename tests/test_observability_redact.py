@@ -183,3 +183,23 @@ class RedactLayersTest(unittest.TestCase):
         self.assertNotIn("secret-tok", redacted_truncated["_truncated"])
 
         self.assertEqual(snapshot({"_snapshot_error": True}), {"_snapshot_error": True})
+
+        # Spoofed _truncated payloads still undergo URL query and high-entropy token redaction
+        self.assertEqual(
+            snapshot({"_truncated": "https://cdn.example.com/v.mp4?customParam=secret-val"}),
+            {"_truncated": "https://cdn.example.com/v.mp4?[redacted]"},
+        )
+        self.assertEqual(
+            snapshot({"_truncated": "d0D6cRJGwAnp95Hel4+MoA=="}),
+            {"_truncated": "[token]"},
+        )
+        # Nested _truncated / _snapshot_error markers are not root markers and obey depth limits
+        self.assertEqual(
+            snapshot({"nested": {"_truncated": "https://cdn.example.com/v.mp4?customParam=secret-val"}}),
+            {"nested": {}},
+        )
+        self.assertEqual(snapshot({"nested": {"_snapshot_error": True}}), {"nested": {}})
+        # Tighter max_items caps already-snapshotted _list sample arrays
+        capped = snapshot(snap, max_items=1)
+        self.assertEqual(capped["questionChildrens"]["_list"], 3)
+        self.assertEqual(len(capped["questionChildrens"]["sample"]), 1)
