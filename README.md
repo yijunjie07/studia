@@ -25,7 +25,7 @@
 
 | 平台 | 自动学习 | AI 答题 | 其他 |
 | --- | --- | --- | --- |
-| MOOC / AI 优课（`ai.icve.com.cn`） | 学完全部资源，参与主题讨论、提交课程评价 | 作业、考试、测验 | |
+| MOOC / AI 优课（`ai.icve.com.cn`） | 学完全部资源，参与主题讨论、提交课程评价 | 作业、考试、测验 | — |
 | 智慧树（`zhihuishu.com`） | 共享课播视频（弹题自动答）、智慧课程完成知识点资源 | 共享课作业和考试、智慧课程作业和考试 | 每日复习、问答区自动回答和提问 |
 
 - AI 答不出、题型不支持时，整份卷子不交，记下是哪题、什么原因。
@@ -71,7 +71,7 @@ docker compose logs studia   # 找到「设置码」
 python StartWork.py --serve --data ~/.studia-hosted --port 8080 --public-url http://127.0.0.1:8080
 ```
 
-设置码同样打印在终端里。全部选项见 `python StartWork.py --serve --help`。
+设置码会打印在命令行输出里。全部选项见 `python StartWork.py --serve --help`。
 
 ### 只在自己电脑上用
 
