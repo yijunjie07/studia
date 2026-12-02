@@ -291,8 +291,3 @@ def oauth_login(timeout=300, preferred_port=None, force_logout=False):
     """
     handler = OAuthLoginHandler(port=preferred_port)
     return handler.login(timeout, force_logout=force_logout)
-
-
-if __name__ == "__main__":
-    from terminal.ui import oauth_diagnostic
-    oauth_diagnostic(oauth_login)

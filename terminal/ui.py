@@ -1335,7 +1335,7 @@ def run_console_tool(operation, name, view=None):
 
 def prompt_ai_config(input_fn=None, secret_fn=None, output=None):
     """Keep the former injectable configuration API for library callers/tests."""
-    from ai.client import AIConfig
+    from core.ai_config import AIConfig
     read = input_fn or input
     secret = secret_fn or getpass.getpass
     emit = output or TerminalUI().note
@@ -1364,10 +1364,6 @@ def prompt_ai_config(input_fn=None, secret_fn=None, output=None):
             return AIConfig(url, model, key)
         except ValueError as exc:
             emit(str(exc))
-
-
-def oauth_diagnostic(login):
-    run_console_tool(lambda: bool(login()), "测试浏览器登录")
 
 
 def demo(snapshot=None):

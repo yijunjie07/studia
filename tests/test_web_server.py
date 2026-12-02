@@ -246,7 +246,7 @@ class WebServerTest(unittest.TestCase):
         self.assertEqual((job["state"], job["summary"]), ("waiting", "请先完成滑块验证"))
 
     def test_model_test_records_health_and_default_model_cannot_be_deleted(self):
-        from ai.client import AIConfig
+        from core.ai_config import AIConfig
         store = self.app.store
         store.ensure_default_model(AIConfig("https://mochif.com/v1", "gemini-3.8-flash", "test-shared-key"))
         profile_id = store.save_ai_profile(AIConfig("https://api.example.com/v1", "m", "sk-secret-value-1234"))
@@ -483,7 +483,7 @@ class WebServerTest(unittest.TestCase):
         self.assertEqual(platform.cache[("tasks", "c1")][1], "92 分")
 
     def test_settings_never_return_full_api_key(self):
-        from ai.client import AIConfig
+        from core.ai_config import AIConfig
         store = self.app.store
         store.activate_ai_profile(store.save_ai_profile(
             AIConfig("https://api.example.com/v1", "m", "sk-secret-value-1234")))

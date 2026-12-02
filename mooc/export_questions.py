@@ -10,7 +10,6 @@
 输出：tiku/<课程>/*.md；-dev 时额外写 *.json、raw/、tiku/summary.*
 """
 
-import html as html_module
 import json
 import re
 import time
@@ -19,6 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from core.reporting import Reporter
 from core.log import Logger
+from core.text import clean_html_text
 from mooc.api import AIMoocApi
 
 # categoryId 映射（以平台实测为准：1作业 / 2考试 / 3测验）
@@ -157,24 +157,6 @@ QUESTION_TYPE_MAP = {
     8: "阅读理解", "8": "阅读理解",
     9: "完形填空", "9": "完形填空",
 }
-
-
-def clean_html_text(text: Optional[str]) -> str:
-    """去掉 HTML 标签和不可见控制字符，保留纯文本"""
-    if not text:
-        return ""
-    text = str(text)
-    # 先把 br/p 换成换行，避免句子粘连
-    text = re.sub(r'<br\s*/?>', '\n', text, flags=re.I)
-    text = re.sub(r'</p\s*>', '\n', text, flags=re.I)
-    text = re.sub(r'<[^>]+>', '', text)
-    text = html_module.unescape(text)
-    for ch in ('​', '‌', '‍', '﻿',
-               '‎', '‏', '‪', '‫', '‬', '‭', '‮'):
-        text = text.replace(ch, '')
-    text = re.sub(r'[ \t]+', ' ', text)
-    text = re.sub(r'\n{3,}', '\n\n', text)
-    return text.strip()
 
 
 def safe_filename(name: str) -> str:

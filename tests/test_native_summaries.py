@@ -194,7 +194,7 @@ class RoutingTests(unittest.TestCase):
                 view.review_ai([], None, {})
 
     def test_ai_summary_starts_and_preserves_auto_submit(self):
-        from ai.client import AIConfig
+        from core.ai_config import AIConfig
         view = self.view()
         config = AIConfig('https://example.org/v1', 'model', 'secret')
         options = {'auto_submit': False}
@@ -204,7 +204,7 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(options['config'], config)
 
     def test_ai_summary_callbacks_fire_and_reopen(self):
-        from ai.client import AIConfig
+        from core.ai_config import AIConfig
         view = self.view()
         config = AIConfig('https://example.org/v1', 'model', 'secret')
         checks, managed = [], []

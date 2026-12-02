@@ -873,7 +873,7 @@ class StudiaJobCheckAndHostedFlowTest(unittest.TestCase):
             self.assertEqual(len(access.private(req, "GET", "/api/admin/reports", {}, {}, ctx_admin)["reports"]), 2)
 
     def test_answer_records_paper_error_and_skipped_but_ignores_ai_error(self):
-        from ai.client import AIConfig
+        from core.ai_config import AIConfig
 
         with tempfile.TemporaryDirectory() as directory:
             app = Studia(SettingsStore(directory))
@@ -913,7 +913,7 @@ class StudiaJobCheckAndHostedFlowTest(unittest.TestCase):
 
     def _run_answer(self, outcomes, papers=None):
         """Run Studia._answer over MOOC papers with a stub runner; return the job's findings."""
-        from ai.client import AIConfig
+        from core.ai_config import AIConfig
 
         with tempfile.TemporaryDirectory() as directory:
             app = Studia(SettingsStore(directory))

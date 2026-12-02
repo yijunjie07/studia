@@ -13,7 +13,7 @@ from core.auth import PlatformUnavailable
 from terminal.ui import TerminalUI, Cancelled
 from terminal.app import Application
 from core.settings import SettingsStore
-from ai.client import AIConfig
+from core.ai_config import AIConfig
 from core.reporting import ProgressEvent
 
 

@@ -6,7 +6,8 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from ai.client import AIClient, AIConfig, AIResponseError, AIServiceError, AITransientServiceError
+from ai.client import AIClient, AIResponseError, AIServiceError, AITransientServiceError
+from core.ai_config import AIConfig
 from ai.runner import AnswerRunner
 from tests.test_ai import FakeClock, question
 

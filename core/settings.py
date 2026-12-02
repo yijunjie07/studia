@@ -11,8 +11,7 @@ from functools import wraps
 from uuid import uuid4
 from pathlib import Path
 
-from ai.client import AIConfig
-from ai.defaults import DEFAULT_PROFILE_ID, DEFAULT_PROVIDER_NAME
+from core.ai_config import AIConfig, DEFAULT_PROFILE_ID, DEFAULT_PROVIDER_NAME
 from core.concurrency import INTERACTIVE_WORKERS, validate_workers
 
 
@@ -205,7 +204,7 @@ class SettingsStore:
     @_transaction
     def ensure_default_model(self, config=None):
         """Keep one locked built-in provider, migrating the earlier editable entry."""
-        from ai.defaults import default_config
+        from core.ai_config import default_config
         config = config or default_config()
         data = self._read()
         original = self._profiles(data)

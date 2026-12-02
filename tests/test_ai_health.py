@@ -8,7 +8,8 @@ from unittest.mock import Mock, patch
 from rich.console import Console
 from terminal import theme
 import ai.client as client_module
-from ai.client import AIClient, AIConfig, AIError
+from ai.client import AIClient, AIError
+from core.ai_config import AIConfig
 from terminal.app import Application
 from core.settings import SettingsStore
 from terminal.ui import TerminalUI

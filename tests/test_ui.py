@@ -198,7 +198,7 @@ class ObservationTests(unittest.TestCase):
         store = Mock()
         store.concurrency.return_value = {'ai': 8, 'study': 8}
         store.path = 'settings.json'
-        from ai.client import AIConfig
+        from core.ai_config import AIConfig
         store.ai_config.return_value = AIConfig('https://example.org/v1', 'test-model', 'synthetic-key')
         app = Application(ui, store=store)
         runner = Mock(reused=True)

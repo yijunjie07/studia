@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 import requests
 
-from mooc.export_questions import clean_html_text
+from core.text import clean_html_text
 from ai.client import GUESS_RULE, AIError, AITransientServiceError
 from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.concurrency import INTERACTIVE_WORKERS
@@ -22,7 +22,7 @@ from core.reporting import Reporter, child_thread_name
 from core.task_capabilities import task_availability
 from core.task_metrics import nonnegative_number
 from zhs.api import CaptchaRequired, StudyTimeLimit, ZHSApiError
-from zhs.memory import Scoped
+from core.answer_memory import Scoped
 
 logger = Logger(__name__).get_log()
 

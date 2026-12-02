@@ -6,7 +6,8 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from ai.client import AIClient, AIConfig
+from ai.client import AIClient
+from core.ai_config import AIConfig
 from ai.runner import AnswerRunner
 from mooc.exam_api import ExamError
 from tests.test_ai import FakeClock, question

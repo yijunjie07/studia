@@ -964,10 +964,11 @@ class SharedObservabilityTest(unittest.TestCase):
     def test_shared_exam_emits_paper_summary_log(self):
         import tempfile
         from pathlib import Path
-        from zhs.memory import AnswerMemory, Scoped
+        from core.answer_memory import Scoped
+        from zhs.memory import ZhsAnswerMemory
 
         with tempfile.TemporaryDirectory() as directory:
-            memory = AnswerMemory(Path(directory) / "m.json")
+            memory = ZhsAnswerMemory(Path(directory) / "m.json")
             q1 = shared_question("e1", name="记忆题")
             q2 = shared_question("e2", name="重试题")
             q3 = shared_question("e3", name="兜底题")

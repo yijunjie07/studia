@@ -8,7 +8,8 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from ai.client import AIClient, AIConfig, AITransientServiceError
+from ai.client import AIClient, AITransientServiceError
+from core.ai_config import AIConfig
 from ai.concurrency import ParallelAnswers, prepared_questions
 from ai.runner import AnswerRunner, write_report
 from mooc.exam_api import ExamError

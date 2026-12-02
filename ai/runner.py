@@ -8,7 +8,6 @@ from pathlib import Path
 
 from mooc.exam_api import ExamError, ExamServiceError, TaskUnavailableError
 from mooc.export_questions import (
-    clean_html_text,
     get_questions_from_paper,
     paper_display_name,
     paper_exam_id,
@@ -18,6 +17,7 @@ from core.log import Logger, summarize_fields
 from core.observability.events import record_paper_summary
 from core.observability.findings import MAX_FINDINGS, make_finding, normalize_evidence
 from core.observability.redact import snapshot
+from core.text import clean_html_text
 from core.reporting import Reporter, child_thread_name, log_callback
 from ai.memory import learn as learn_answers, remembered_value, scope as answer_scope
 from ai.client import AIError, AIServiceError

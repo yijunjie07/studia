@@ -30,7 +30,8 @@ from mooc.api import AIMoocApi
 from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, TaskUnavailableError
 from mooc.export_questions import paper_display_name, paper_exam_id
 from mooc.main import AIMoocHandler, course_units as mooc_units
-from ai.client import AIClient, AIConfig, AIError, AIServiceError
+from ai.client import AIClient, AIError, AIServiceError
+from core.ai_config import AIConfig
 from ai.runner import AnswerRunner
 from core.api_client import RequestRateLimited
 from core.concurrency import INTERACTIVE_WORKERS
@@ -43,7 +44,7 @@ from core.task_metrics import completion_with_score, score_text
 from zhs.answer import ZHSAnswerRunner, catalog, exam_entry_check
 from zhs.api import CaptchaRequired, StudyTimeLimit, ZHSApi, ZHSError, course_offers
 from zhs.main import ZHSHandler, course_units as zhs_units
-from zhs.memory import AnswerMemory
+from zhs.memory import ZhsAnswerMemory
 from zhs.qa import ANSWER_CAP, ASK_PACE, DAILY_ANSWERS, DAILY_ANSWERS_FULL, DAILY_QUESTIONS, QA_PACE, QUESTION_CAP, REFERENCE_ANSWERS, \
     MAX_QUESTION, QaBridge, _clean_question, answer_questions, publish_questions, qa_room, question_flaw, write_questions
 from ai.memory import MoocAnswerMemory
@@ -1379,7 +1380,7 @@ class Studia:
                 runner = ZHSAnswerRunner(
                     self.client(platform), ai, auto_submit=auto_submit, on_progress=on_progress,
                     cancel_event=cancel, max_workers=workers, fast=self.answer_pace() == "fast",
-                    memory=self.memory or AnswerMemory(Path(self.store.path).parent / "zhs-answers.json"))
+                    memory=self.memory or ZhsAnswerMemory(Path(self.store.path).parent / "zhs-answers.json"))
             else:
                 # No manual-answer or confirm callbacks: unanswerable papers stay unsubmitted.
                 runner = AnswerRunner(ExamAPI(self.client(platform)), ai, output_dir=self.reports_dir,
@@ -1758,7 +1759,7 @@ class Studia:
 class _EventLogHandler(logging.Handler):
     """Forward course and answer log lines (already redacted at the source) to the page."""
 
-    PREFIXES = ("zhs.", "mooc.", "core.log", "ai.")
+    PREFIXES = ("zhs.", "mooc.", "core.log", "core.answer_memory", "ai.")
 
     def __init__(self, app=None):
         super().__init__(logging.INFO)

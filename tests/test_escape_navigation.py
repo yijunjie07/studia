@@ -12,7 +12,7 @@ from rich.console import Console
 from terminal import theme
 from terminal import ui
 from terminal.app import Application
-from ai.client import AIConfig
+from core.ai_config import AIConfig
 from terminal.model_ui import ModelChoice, ModelEdit
 from core.settings import SettingsStore
 

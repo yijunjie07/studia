@@ -134,7 +134,7 @@ class ConcurrencySettingsTests(unittest.TestCase):
     def test_confirmation_pages_state_execution_without_worker_internals(self):
         view, output = self.view(['', ''])
         view.review_study([{'courseName': '课程'}], max_workers=3)
-        from ai.client import AIConfig
+        from core.ai_config import AIConfig
         view.review_ai([], AIConfig('https://example.org/v1', 'model', 'key'), {})
         rendered = output.getvalue()
         self.assertIn('完成课程学习任务', rendered)

@@ -11,7 +11,7 @@ import requests
 from rich.console import Console
 
 from terminal import theme
-from ai.client import AIConfig
+from core.ai_config import AIConfig
 from terminal.app import Application
 from core.settings import SettingsStore, SettingsError
 from terminal.ui import TerminalUI

@@ -11,7 +11,7 @@ from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.data_structures import Size
 
-from ai.client import AIConfig
+from core.ai_config import AIConfig
 
 ROWS = [('a', '供应商一', 'same', '?'), ('b', '供应商二', 'same', '?')]
 

@@ -106,7 +106,7 @@ report('done')
 
     def test_native_workflow_menu_to_results(self):
         """The real adapter path: menu → course → confirm → study → AI → export → results."""
-        self.launch('''from ai.client import AIConfig
+        self.launch('''from core.ai_config import AIConfig
 rows=[{'id':'a','courseName':'bqt演示课程'}, {'id':'b','courseName':'另一课程'}]
 with u.session():
  report('menu')

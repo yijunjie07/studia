@@ -12,7 +12,7 @@ from zhs.api import CaptchaRequired, StudyTimeLimit, ZHSApi
 from zhs.main import ZHSHandler
 import zhs.answer
 from zhs.answer import ZHSAnswerRunner
-from zhs.memory import AnswerMemory
+from zhs.memory import ZhsAnswerMemory
 from zhs.login import qr_login
 from mooc.oauth_login import oauth_login
 from ai.client import AIClient, AIError
@@ -129,7 +129,7 @@ class Application:
     def manage_models(self):
         """One picker from settings and summaries; only saved configs can activate."""
         from terminal.ui import Back
-        from ai.defaults import DEFAULT_PROVIDER_NAME
+        from core.ai_config import DEFAULT_PROVIDER_NAME
         cursor_id, message = None, ""
         while True:
             profiles = self.store.ai_profiles()
@@ -432,7 +432,7 @@ class Application:
                             client, ai_client, auto_submit=auto_submit,
                             on_progress=self.view.on_progress,
                             max_workers=self.store.concurrency()["ai"],
-                            memory=AnswerMemory(
+                            memory=ZhsAnswerMemory(
                                 Path(self.store.path).parent / "zhs-answers.json"))
                     try:
                         result = runner.run_paper(course, item, category)

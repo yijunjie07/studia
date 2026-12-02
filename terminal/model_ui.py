@@ -14,7 +14,7 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea, Label
 
 from terminal import theme
-from ai.client import AIConfig
+from core.ai_config import AIConfig
 from terminal.checklist import fit
 from terminal.widgets import STYLE_DICT, field, frame, responsive_actions, snappy, status_window
 

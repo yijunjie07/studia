@@ -2,7 +2,7 @@
 import re
 import threading
 
-from mooc.export_questions import clean_html_text
+from core.text import clean_html_text
 from ai.client import AIError, AIServiceError
 from core.api_client import RequestRateLimited
 from core.auth import AuthenticationExpired

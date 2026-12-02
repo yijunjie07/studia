@@ -4,7 +4,8 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from ai.client import AIClient, AIConfig, AIError
+from ai.client import AIClient, AIError
+from core.ai_config import AIConfig
 from core.api_client import BaseAPIClient
 from core.observability.events import record_paper_summary, record_upstream_failure
 from mooc.exam_api import ExamAPI, ExamError, ExamServiceError

@@ -8,7 +8,8 @@ from unittest.mock import patch
 from rich.console import Console
 from terminal import theme
 
-from ai.client import AIConfig, AIError
+from ai.client import AIError
+from core.ai_config import AIConfig
 from terminal.app import Application
 from terminal.course_flow import CourseWorkspace
 from terminal.model_ui import ModelChoice, ModelEdit
@@ -21,7 +22,7 @@ class ModelManagementTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.store = SettingsStore(Path(self.temp.name))
-        default_patch = patch('ai.defaults.default_config', return_value=AIConfig(
+        default_patch = patch('core.ai_config.default_config', return_value=AIConfig(
             'https://mochif.com/v1', 'gemini-3.8-flash', 'test-shared-key'))
         default_patch.start()
         self.addCleanup(default_patch.stop)

@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from ai.client import AIConfig
+from core.ai_config import AIConfig
 from terminal.app import Application
 from core.settings import SettingsStore, SettingsError
 
@@ -13,7 +13,7 @@ class ModelProfilesTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.store = SettingsStore(Path(self.temp.name))
-        default_patch = patch('ai.defaults.default_config', return_value=AIConfig(
+        default_patch = patch('core.ai_config.default_config', return_value=AIConfig(
             'https://mochif.com/v1', 'gemini-3.8-flash', 'test-shared-key', api_format='chat_completions'))
         default_patch.start()
         self.addCleanup(default_patch.stop)
@@ -48,7 +48,7 @@ class ModelProfilesTests(unittest.TestCase):
         self.assertEqual(self.store.path.read_bytes(), before)
 
     def test_responses_custom_profile_matching_default_is_not_replaced(self):
-        from ai.defaults import default_config
+        from core.ai_config import default_config
         default = default_config()
         responses = AIConfig(default.base_url, default.model, default.api_key, api_format='responses')
         custom_id = self.store.save_ai_profile(responses)
@@ -76,14 +76,14 @@ class ModelProfilesTests(unittest.TestCase):
         self.assertEqual(self.store.ai_profiles()[0].config.provider_name, '默认供应商')
 
     def test_withdrawn_builtin_key_removes_the_locked_entry(self):
-        from ai.defaults import DEFAULT_PROFILE_ID
+        from core.ai_config import DEFAULT_PROFILE_ID
         self.store.ensure_default_model()
         own = self.store.save_ai_profile(self.a)
-        with patch('ai.defaults.default_config', return_value=None):
+        with patch('core.ai_config.default_config', return_value=None):
             self.store.ensure_default_model()
         self.assertEqual([p.id for p in self.store.ai_profiles()], [own])
         self.assertIsNone(self.store.ai_config())  # the built-in one was active; nothing is picked silently
-        with patch('ai.defaults.default_config', return_value=None):
+        with patch('core.ai_config.default_config', return_value=None):
             self.store.activate_ai_profile(own)
             self.store.ensure_default_model()
         self.assertEqual(self.store.ai_config(), self.a)
@@ -143,7 +143,7 @@ class ModelProfilesTests(unittest.TestCase):
         self.assertIsNone(self.store.ai_config())
 
     def test_old_default_is_migrated_without_duplicates_and_retains_health_and_selection(self):
-        from ai.defaults import default_config
+        from core.ai_config import default_config
         shared = default_config()
         old_id = self.store.save_ai_profile(shared)
         self.store.save_ai_health(shared, 'ok')

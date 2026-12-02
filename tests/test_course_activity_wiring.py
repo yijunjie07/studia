@@ -113,7 +113,8 @@ class StudyWiringTests(unittest.TestCase):
         ai_client.session.close.assert_called_once()
 
     def test_failed_connection_closes_the_new_ai_session(self):
-        from ai.client import AIError, AIConfig
+        from ai.client import AIError
+        from core.ai_config import AIConfig
         ai_client = Mock()
         ai_client.check_connection.side_effect = AIError('鉴权失败')
         with patch.object(self.app, 'ai_configuration',

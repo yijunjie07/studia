@@ -6,7 +6,7 @@ from rich.console import Console
 from rich.text import Text
 
 from terminal import theme
-from ai.client import AIConfig
+from core.ai_config import AIConfig
 from core.reporting import ProgressEvent
 from terminal.ui import TerminalUI
 

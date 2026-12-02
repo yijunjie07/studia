@@ -10,7 +10,9 @@ from urllib.parse import unquote
 
 import requests
 
-from ai.client import AIClient, AIConfig, AIError, AIResponseError, prompt_config
+from ai.client import AIClient, AIError, AIResponseError
+from core.ai_config import AIConfig
+from terminal.ui import prompt_ai_config
 from ai.questions import answer_record, prepare_question
 from ai.runner import AnswerRunner, AttemptClock, report_path
 from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, checked_list
@@ -23,12 +25,12 @@ def question(kind=1, qid="paper-question-1"):
 
 class ClientTests(unittest.TestCase):
     def test_custom_menu_hidden_key_and_normalized_url(self):
-        config = prompt_config(Mock(side_effect=["1", "https://example.org/v1/", "model-x"]), Mock(return_value="secret-key"), Mock())
+        config = prompt_ai_config(Mock(side_effect=["1", "https://example.org/v1/", "model-x"]), Mock(return_value="secret-key"), Mock())
         self.assertEqual(config.endpoint, "https://example.org/v1/chat/completions")
         self.assertNotIn("secret-key", repr(config))
 
     def test_deepseek_model_menu(self):
-        config = prompt_config(Mock(side_effect=["2", "2"]), Mock(return_value="secret"), Mock())
+        config = prompt_ai_config(Mock(side_effect=["2", "2"]), Mock(return_value="secret"), Mock())
         self.assertEqual(config.model, "deepseek-reasoner")
         self.assertEqual(config.base_url, "https://api.deepseek.com")
 

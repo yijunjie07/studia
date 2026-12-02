@@ -426,8 +426,7 @@ class HostedServerTest(unittest.TestCase):
         self.assertIn(b'"type": "site_jobs", "count": 0', sock.recv(4096))
 
     def test_admin_default_model_is_live_private_and_survives_restart(self):
-        from ai.client import AIConfig
-        from ai.defaults import DEFAULT_PROFILE_ID, default_config
+        from core.ai_config import AIConfig, DEFAULT_PROFILE_ID, default_config
         token, csrf = self.login("admin", "admin-password")
         alice = self.hub.accounts.create_user("alice", "alice-password")
         bob = self.hub.accounts.create_user("bob", "bob-password")
@@ -530,7 +529,7 @@ class HostedServerTest(unittest.TestCase):
         self.assertEqual(self.hub.default_model().api_key, "test-shared-key")
 
     def test_without_shared_key_there_is_no_builtin_until_admin_sets_one(self):
-        from ai.defaults import DEFAULT_PROFILE_ID
+        from core.ai_config import DEFAULT_PROFILE_ID
         token, csrf = self.login("admin", "admin-password")
         alice = self.hub.accounts.create_user("alice", "alice-password")
         with patch.dict(os.environ, {"STUDIA_DEFAULT_API_KEY": ""}):
@@ -545,7 +544,7 @@ class HostedServerTest(unittest.TestCase):
             self.assertEqual((profile.id, profile.config.api_key, profile.active), (DEFAULT_PROFILE_ID, "sk-site-key", True))
 
     def test_default_model_permissions_and_validation(self):
-        from ai.defaults import DEFAULT_PROFILE_ID
+        from core.ai_config import DEFAULT_PROFILE_ID
         token, csrf = self.login("admin", "admin-password")
         self.hub.accounts.create_user("alice", "alice-password")
         user, user_csrf = self.login("alice", "alice-password")
@@ -1420,11 +1419,11 @@ class IsolationUnitTest(unittest.TestCase):
 
     def test_answer_memory_is_shared_and_old_user_files_are_merged(self):
         from zhs.answer import prepare
-        from zhs.memory import AnswerMemory
+        from zhs.memory import ZhsAnswerMemory
         question = prepare({"id": 1, "content": "1+1=?", "questionType": 1,
                             "optionVos": [{"id": 1, "content": "1"}, {"id": 2, "content": "2"}]})
         with tempfile.TemporaryDirectory() as directory:
-            legacy = AnswerMemory(Path(directory) / "users" / "u1" / "zhs-answers.json")
+            legacy = ZhsAnswerMemory(Path(directory) / "users" / "u1" / "zhs-answers.json")
             legacy.remember_correct(question, ["2"])
             legacy.save()
             hub = Hub(directory, "http://127.0.0.1:1", key=os.urandom(32))

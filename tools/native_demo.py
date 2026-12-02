@@ -11,7 +11,7 @@ is to let a human inspect the real keyboard interaction on a real terminal.
 """
 import sys
 
-from ai.client import AIConfig
+from core.ai_config import AIConfig
 from terminal.ui import Back, Cancelled, TerminalUI
 
 COURSES = [

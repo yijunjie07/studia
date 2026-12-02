@@ -8,7 +8,8 @@ from terminal import theme
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from ai.client import AIClient, AIConfig, AIServiceError
+from ai.client import AIClient, AIServiceError
+from core.ai_config import AIConfig
 from ai.questions import answer_record, model_question, prepare_question, question_fingerprint
 from ai.runner import AnswerRunner, report_path
 from mooc.exam_api import ExamError, ExamServiceError
