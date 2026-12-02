@@ -81,6 +81,26 @@ let qaPeersOn = false;
 let issueReportOn = true;
 let emailPromptOn = true;
 let mockHasPassword = true;
+// 管理后台 → 用户 / 邀请码. Shaped like /api/admin/users and /api/admin/invites; the first is the signed-in demo account.
+const DAY = 86400, opened = Date.now() / 1000;
+const registration = { open: true, invite: true, email: false };
+const adminUsers = [
+  { id: "mock", username: "演示", role: "admin", disabled: false, created: opened - 40 * DAY, last_login: opened - 60,
+    max_jobs: null, email: "demo@example.com", has_password: true, linuxdo: null, jobs: [], job_limit: 4 },
+  { id: "u_lin", username: "林晓", role: "member", disabled: false, created: opened - 9 * DAY, last_login: opened - 2 * 3600,
+    max_jobs: null, email: "linxiao@example.com", has_password: true, linuxdo: null, jobs: [], job_limit: 4 },
+  { id: "u_zhou", username: "周明", role: "member", disabled: false, created: opened - 15 * DAY, last_login: opened - 3 * DAY,
+    max_jobs: 2, email: null, has_password: false, linuxdo: { username: "zhouming" }, jobs: [], job_limit: 2 },
+  { id: "u_chen", username: "陈一", role: "member", disabled: true, created: opened - 30 * DAY, last_login: opened - 20 * DAY,
+    max_jobs: null, email: null, has_password: true, linuxdo: null, jobs: [], job_limit: 4 },
+];
+const invites = [
+  { code: "C0DE-9A1B-55F2", created: opened - 6 * 3600, expires: opened + 7 * DAY - 6 * 3600, used_by: null, state: "open" },
+  { code: "7F3A-21C9-B04E", created: opened - 2 * DAY, expires: opened + 5 * DAY, used_by: null, state: "open" },
+  { code: "48E1-D2C7-0B9A", created: opened - 9 * DAY - 3600, expires: opened - 2 * DAY, used_by: "u_lin", state: "used" },
+  { code: "E5B2-0F4D-A813", created: opened - 15 * DAY - 3600, expires: opened - 8 * DAY, used_by: "u_zhou", state: "used" },
+  { code: "91AF-3E06-7C2D", created: opened - 20 * DAY, expires: opened - 13 * DAY, used_by: null, state: "expired" },
+];
 const mockReports = [
   {
     id: "rep1",
@@ -353,7 +373,7 @@ export async function request(path, method, body) {
   if (path === "/api/admin/settings" && method === "GET") {
     return {
       max_jobs: 4,
-      registration: { open: true, invite: true, email: false },
+      registration,
       oauth: { enabled: false, callback_url: `${location.origin}/auth/linuxdo/callback`, icon_url: `${location.origin}/icon-512.png`, linuxdo: null },
       zhs_parallel_study: false,
       answer_pace: "steady",
@@ -366,8 +386,21 @@ export async function request(path, method, body) {
     };
   }
   if (path === "/api/admin/memory") return { questions: 42, confirmed: 30, mooc: { questions: 18 } };
+  if (path === "/api/admin/users") return { users: adminUsers };
+  if (path === "/api/admin/invites" && method === "GET") return { invites, registration };
+  if (path === "/api/admin/invites" && method === "POST") {
+    const part = () => Math.floor(Math.random() * 0x10000).toString(16).toUpperCase().padStart(4, "0");
+    const code = [part(), part(), part()].join("-"), now = Date.now() / 1000;
+    invites.unshift({ code, created: now, expires: now + (body?.days || 7) * DAY, used_by: null, state: "open" });
+    return { code };
+  }
+  if ((m = path.match(/^\/api\/admin\/invites\/([\w-]+)\/revoke$/)) && method === "POST") {
+    invites.splice(invites.findIndex((i) => i.code === m[1]), 1);
+    return {};
+  }
   if (path === "/api/admin/settings" && method === "POST") {
     if (typeof body?.issue_report === "boolean") issueReportOn = body.issue_report;
+    if (body?.registration) Object.assign(registration, body.registration);
     if (typeof body?.email_prompt === "boolean") emailPromptOn = body.email_prompt;
     return { ok: true, issue_report: issueReportOn, email_prompt: emailPromptOn };
   }
