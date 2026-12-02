@@ -14,7 +14,6 @@ logging = Logger(__name__).get_log()
 # API 基础 URL
 BASE_URL = "https://ai.icve.com.cn/prod-api"
 SSO_URL = "https://sso.icve.com.cn/prod-api"
-UPLOAD_BASE_URL = "https://urc.icve.com.cn/stage-api"
 
 
 def platform_message(payload) -> str:
@@ -240,69 +239,6 @@ class AIMoocApi(BaseAPIClient):
 
         return self.post(endpoint, json=params, origin_response=True)
 
-    def get_exam_list_by_student(
-        self, course_info_id: str, course_id: str, category_id: int, page_num: int = 1, page_size: int = 999
-    ) -> Any:
-        """获取学生的作业/测验/考试列表
-
-        categoryId: 1/2/3（具体含义以接口返回的名称字段为准）
-        """
-        endpoint = "/course/exam/record/getExamListByStudent"
-        params = {
-            "pageNum": page_num,
-            "pageSize": page_size,
-            "courseInfoId": course_info_id,
-            "courseId": course_id,
-            "categoryId": category_id,
-        }
-        return self.get(endpoint, params=params, origin_response=True)
-
-    def get_exam_paper(self, exam_id: str, group_id: str = "0") -> Any:
-        """获取试卷题目（作业/测验/考试共用）"""
-        endpoint = "/course/exam/paper"
-        params = {"id": exam_id, "groupId": group_id}
-        return self.get(endpoint, params=params, origin_response=True)
-
-    def get_exam_student_records(
-        self, exam_id: str, student_id: Optional[str] = None
-    ) -> Any:
-        """获取某学生在某试卷下的作答记录列表（含已交卷 taskId）
-
-        GET /course/exam/record/getStudentRecordByExamId
-        paper.taskExamRecord 可能是未提交草稿；已交卷记录要走这里。
-        """
-        endpoint = "/course/exam/record/getStudentRecordByExamId"
-        params = {
-            "examId": exam_id,
-            "studentId": student_id or self.user_id or "",
-        }
-        return self.get(endpoint, params=params, origin_response=True)
-
-    def get_exam_record_info(
-        self,
-        course_info_id: str,
-        task_id: str,
-        exam_id: str,
-        student_id: Optional[str] = None,
-        type_id: str = "1",
-    ) -> Any:
-        """获取考试/测验作答记录详情（含标准答案、已交卷时含我的答案）
-
-        GET /course/exam/record/getInfo
-        taskId 必须是已交卷作答记录 id（getStudentRecordByExamId），
-        不能用 paper.taskExamRecord.id（常为 status=0 的草稿，stuAnswer 为空）
-        studentId 默认取登录用户 id（JWT user_id / baseUser.id）
-        """
-        endpoint = "/course/exam/record/getInfo"
-        params = {
-            "courseInfoId": course_info_id,
-            "taskId": task_id,
-            "examId": exam_id,
-            "studentId": student_id or self.user_id or "",
-            "type": type_id,
-        }
-        return self.get(endpoint, params=params, origin_response=True)
-
     def discussion_list(
         self, course_id: str, course_info_id: str, page_num: int = 1, page_size: int = 20
     ) -> Any:
@@ -354,8 +290,3 @@ class AIMoocApi(BaseAPIClient):
             "content": content,
         }
         return self.post(endpoint, json=data, origin_response=True)
-
-    def upload_file_status(self, url_short: str) -> Dict[str, Any]:
-        """获取单个课程详细信息"""
-        endpoint = f"/{url_short}/status"
-        return self.post(endpoint, base_url=UPLOAD_BASE_URL)

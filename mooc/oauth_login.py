@@ -217,7 +217,7 @@ class OAuthLoginHandler:
             login_url = f"{SSO_LOGOUT_URL}?" + urlencode(
                 {"source": SSO_SOURCE, "redirect": redirect_url})
 
-        logger.info(f" 浏览器已打开，请完成登录...")
+        logger.info(" 浏览器已打开，请完成登录...")
 
         try:
             webbrowser.open(login_url)

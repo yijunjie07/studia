@@ -41,25 +41,6 @@ ZHS_ASSESSMENT_RULES = (
 )
 
 
-def assessment_schema():
-    """Serializable schema of Zhihuishu assessment items and whether Studia covers each."""
-    return [{"key": r.key, "label": r.label, "auto": r.auto} for r in ZHS_ASSESSMENT_RULES]
-
-
-def uncovered_assessment_shares(shares):
-    """Return positive-weight assessment items that Studia cannot earn automatically."""
-    if not isinstance(shares, dict):
-        return []
-    uncovered = []
-    for rule in ZHS_ASSESSMENT_RULES:
-        if rule.auto:
-            continue
-        weight = shares.get(rule.key)
-        if isinstance(weight, (int, float)) and not isinstance(weight, bool) and weight > 0:
-            uncovered.append({"key": rule.key, "label": rule.label, "share": weight})
-    return uncovered
-
-
 # ---------------------------------------------------------------- 智慧课程资源规则表
 
 @dataclass(frozen=True)

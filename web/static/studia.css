@@ -553,7 +553,6 @@ code { font: 12px var(--mono); padding: 1px 5px; border-radius: 3px; background:
 .state.running, .state.queued { color: var(--indigo); }
 .run .fix { display: flex; gap: 6px; justify-self: end; }
 .run .state.running { --c: var(--indigo); justify-content: flex-start; }
-.run .state.running .bar { flex: 1; max-width: 70px; }
 .run.past > svg { opacity: .35; }
 .run > .state { justify-content: space-between; }
 /* A person's jobs as a board: slots for what runs, the queue below (dragged by its grip), the paused folded away. */
@@ -647,13 +646,7 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .plat { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 5px; color: #fff; font-size: 12px; font-weight: 700; }
 .plat.mooc { background: var(--mooc); } .plat.zhs { background: var(--zhs); }
 
-.form_card { padding: 20px 22px 18px; border-radius: 10px; background: var(--card); box-shadow: inset 0 2px 0 var(--indigo), var(--shadow-pop); margin: 4px 0 14px; }
-.models .form_card { margin: 0; border-radius: 0; background: color-mix(in srgb, var(--indigo) 3.5%, var(--card)); box-shadow: inset 3px 0 0 var(--indigo); }
-.models .form_card :is(input, select) { background: var(--card); }
-.form_card h3 { margin: 0 0 12px; font-size: 15px; font-weight: 700; }
 .form_grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
-.form_card .auth_field { margin-bottom: 12px; }
-.form_card .auth_field input, .form_card .auth_field select { width: 100%; height: 38px; padding: 0 11px; font-size: 13.5px; }
 .auth_field select { width: 100%; height: 40px; padding: 0 11px; font-size: 14px; }
 .mono_in { font-family: var(--mono); font-size: 13px !important; }
 .mono_in::placeholder { font-family: var(--sans); font-size: 13px; }
@@ -673,8 +666,6 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
   outline: none; background: var(--card); box-shadow: inset 0 0 0 1.5px var(--indigo), 0 0 0 3.5px var(--indigo-soft); }
 :is(.field input, .field select, .inline_num, .log_range input, .log_range select, .auth_field input, .auth_field select, .row_input):disabled { opacity: .55; cursor: not-allowed; }
 .field input[type="number"] { width: 92px; font-family: var(--mono); }
-.form_btns { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
-.form_btns .btn { height: 34px; padding: 0 14px; border-radius: 7px; }
 
 /* Platform login */
 .login_card { display: flex; gap: 26px; align-items: center; margin-top: 24px; padding: 24px; border-radius: 10px; background: var(--card);
@@ -697,16 +688,7 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .pace_demo { display: flex; gap: 4px; margin-right: 12px; }
 .pace_demo .cell { width: 14px; height: 9px; }
 .stepper output { min-width: 34px; text-align: center; font: 600 17px var(--mono); font-variant-numeric: tabular-nums; }
-/* A form that opens inside a list row (admin: task limit, password reset). */
-.row_form { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; margin: 2px 0 0; padding: 12px 14px; border-radius: 6px; background: var(--well); animation: fill-in calc(.45s * var(--pace)) var(--ease-io) both; }
-@keyframes fill-in { from { clip-path: inset(-20px calc(100% + 20px) -20px -20px); } to { clip-path: inset(-20px); } }
-.row_form label { display: flex; align-items: center; font-weight: 500; }
-.row_form small { color: var(--text-3); font-size: 12px; }
 .row_input { width: 240px; max-width: 100%; height: 32px; padding: 0 11px; font-size: 13px; }
-.pw_inline { display: inline-block; width: 240px; max-width: 100%; }
-.pw_inline .row_input { width: 100%; padding-right: 54px; }
-.pw_inline .pw_eye { height: 26px; padding: 0 8px; right: 4px; }
-.row_form .row_input, .row_form .inline_num { background: var(--card); }
 .btn[aria-pressed="true"] { background: rgb(var(--ink)); color: var(--paper); box-shadow: none; }
 .log_range { display: flex; flex-wrap: wrap; gap: 10px 16px; }
 .log_range label { display: grid; gap: 4px; font-size: 12px; color: var(--text-3); }
@@ -759,8 +741,6 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 }
 
 /* Settings > account */
-.account_who { display: flex; align-items: center; gap: 14px; min-width: 0; }
-.model.password_form { grid-template-columns: minmax(0, 1fr); align-items: start; gap: 14px; }
 .form_msg { min-height: 18px; margin: 4px 0 0; font-size: 13px; line-height: 1.55; color: var(--seal); }
 .form_msg.ok { color: var(--text-3); }
 .form_msg:empty { display: none; }
@@ -881,9 +861,6 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .exam_code .pledge a { text-decoration: none; cursor: pointer; }
 .modal_btns .link { font-size: 13px; }
 .auth_forgot { margin: -6px 0 8px; text-align: right; font-size: 13px; }
-.pw_fields { display: grid; gap: 2px; max-width: 340px; }
-.pw_fields .auth_field input { height: 40px; font-size: 14px; }
-.pw_fields .row_btns { margin-top: 6px; }
 
 /* Studia sign-in (hosted): an answer sheet filling itself in on the left, the form on the right. */
 body.signed-out .app, body.signed-out .player { display: none; }
@@ -1097,7 +1074,6 @@ button.switch { border: 0; padding: 0; cursor: pointer; }
   .dock .btn { flex: 1; }
   .run, .run[data-history] { grid-template-columns: 18px minmax(0, 1fr) auto; gap: 4px 10px; padding: 10px 12px; }
   .run .state { grid-column: 2; justify-content: flex-start; } .run .when, .run .chev_r { display: none; }
-  .run .state.running .bar { max-width: 120px; }
   .focus .log { position: static; }
   .focus .log_body { max-height: none; overflow: visible; }
   .focus .chapters { max-height: 300px; }
@@ -1123,8 +1099,7 @@ button.switch { border: 0; padding: 0; cursor: pointer; }
   .report_detail { padding: 12px; }
   .adapt_item { padding: 10px 12px; }
   .field { grid-template-columns: 1fr; gap: 4px; }
-  .form_btns { flex-wrap: wrap; }
-  .row_form { grid-column: 1 / -1; } .row_form .grow { display: none; } .row_form .btn { flex: 1; } .row_input { flex: 1 1 100%; height: 40px; font-size: 16px; }
+  .row_input { flex: 1 1 100%; height: 40px; font-size: 16px; }
   .login_card { flex-direction: column; align-items: flex-start; padding: 18px; }
   .toast { bottom: calc(140px + env(safe-area-inset-bottom)); }
   .palette_wrap { padding-top: 10vh; }

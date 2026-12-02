@@ -769,10 +769,6 @@ class ZHSHandler:
             "snapshot": snapshot(meta),
         }
 
-    @staticmethod
-    def _is_video(detail, item):
-        return resolve_zhs_ai_rule(detail, item).action == "play_video"
-
     def play_ai(self, course_id, class_id, knowledge_id, file_id, schedule,
                 course="", name=""):
         length = self.client.ai_video_length(course_id, class_id, file_id)

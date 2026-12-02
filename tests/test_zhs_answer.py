@@ -3,10 +3,8 @@ import threading
 import time
 import unittest
 
-from mooc.export_questions import paper_exam_id
 from ai.client import AIError, AITransientServiceError
 from core.auth import PlatformUnavailable
-from terminal.course_flow import task_identity
 from unittest.mock import Mock
 from zhs.answer import ZHSAnswerRunner, catalog, download_images, encode, prepare
 from zhs.api import CaptchaRequired
@@ -545,17 +543,6 @@ class CatalogTest(unittest.TestCase):
         self.assertNotIn("_unavailable", partial)
         self.assertEqual(fresh["_completion_status"], "not_started")
         self.assertNotIn("_redo", fresh)
-
-    def test_entries_have_stable_unique_ids(self):
-        client = self.make_client()
-        other = dict(COURSE, courseName="课程二", zhs={"kind": "ai", "courseId": 9, "classId": 2})
-        first = {task_identity(task) for task in catalog(client, COURSE)}
-        second = {task_identity(task) for task in catalog(client, other)}
-        self.assertTrue(first.isdisjoint(second))
-        ids = [paper_exam_id(item) for _, item, _ in catalog(client, COURSE)]
-        self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(ids[0], "hw-1-11-22")
-        self.assertEqual(ids[1], "exam-7-5-6")
 
     def test_partial_failure(self):
         client = self.make_client()

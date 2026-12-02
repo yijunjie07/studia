@@ -6,13 +6,12 @@
 
 | 路径 | 内容 |
 | --- | --- |
-| `StartWork.py` | 入口：默认终端版，`--web` 本机网页版，`--serve` 服务器模式 |
+| `StartWork.py` | 入口：默认本机网页版，`--serve` 服务器模式 |
 | `web/` | 网页版：`server.py` 接口、任务队列和事件推送（`Studia`）；`platforms.py` 平台登记表和每个平台账号的状态（`PLATFORMS`、`Platform`）；`courses.py` 课程、试卷、学习单元和得分的读取与缓存（`app.courses`）；`login.py` 登录和退出（`app.login`）；`exam_entry.py` 智慧树考试入场：验证码、定位扫码（`app.exam_entry`）；`qa.py` 智慧树问答区（`app.qa`）；`preferences.py` 设置页：模型、并发、答题节奏（`app.preferences`）；`errors.py` 两边共用的错误类型；`hosting.py` 服务器模式（多用户、加密存储、管理接口）；`accounts.py` 账号和邀请码（SQLite）；`static/` 前端，原生 JS/CSS，没有构建步骤 |
-| `mooc/` | 智慧职教 MOOC / AI 优课：接口、学习、交卷协议、题目导出、浏览器登录（`oauth_login.py`）、AI 答题流程（`answer.py`）、题目整理（`questions.py`）、并发答题（`parallel.py`）、答案记忆的题目识别（`memory.py`） |
+| `mooc/` | 智慧职教 MOOC / AI 优课：接口、学习、交卷协议、试卷解析（`paper.py`）、浏览器登录（`oauth_login.py`）、AI 答题流程（`answer.py`）、题目整理（`questions.py`）、并发答题（`parallel.py`）、答案记忆的题目识别（`memory.py`） |
 | `zhs/` | 智慧树：扫码登录、接口加密、学习、答题、答案记忆的题目识别（`memory.py`）、滑块验证、问答区（`qa.py`） |
 | `ai/` | 调模型的客户端（`client.py`），两个平台的 AI 答题都用它 |
 | `core/` | 公共代码：日志（`log.py`）、本机设置（`settings.py`）、模型配置和内置供应商（`ai_config.py`）、答案记忆的存取（`answer_memory.py`）、HTML 转纯文本（`text.py`）、请求客户端、进度事件、任务开放时间和成绩字段 |
-| `terminal/` | 终端版界面：流程编排（`app.py`）、页面和键盘控件 |
 | `tools/` | 排查用的小脚本 |
 | `tests/` | 离线测试，不连平台、不调 AI |
 | `docs/EXAM_PROTOCOL.md` | MOOC 交卷接口的字段和编码 |
@@ -31,8 +30,8 @@ CI 在 Python 3.9 和 3.12 上跑测试，再构建 Docker 镜像做一次首次
 
 ## 约定
 
-- **依赖只往下走**：`core` ← `ai` ← `mooc` / `zhs` ← `terminal` / `web` ← `tools`。两个平台目录互不引用，下层不引用界面；两个平台都要用的东西放进 `core/`。`tests/test_layering.py` 会检查。
-- **登录只走平台已有的入口**：智慧职教用 `mooc/oauth_login.py`，智慧树用 `zhs/login.py` 扫码。新功能从 `store.session(平台)` 取登录，不要另开浏览器抓 Cookie。
+- **依赖只往下走**：`core` ← `ai` ← `mooc` / `zhs` ← `web` ← `tools`。两个平台目录互不引用，下层不引用网页；两个平台都要用的东西放进 `core/`。`tests/test_layering.py` 会检查。
+- **登录只走平台已有的入口**：智慧职教用 `mooc/oauth_login.py`，智慧树用 `web/login.py` 扫码。新功能从 `store.session(平台)` 取登录，不要另开浏览器抓 Cookie。
 - **平台写入不自动重发**：交卷、学习记录、发帖的结果不确定时，停下来让人去平台核对，不重试。
 - **401/403 不等于掉线**：删登录前先用 `signed_in()` 问一次平台。
 - **业务代码不直接 print / input**：用 logging 写日志，用 `on_progress(ProgressEvent)` 报进度，界面自己订阅。
@@ -43,7 +42,6 @@ CI 在 Python 3.9 和 3.12 上跑测试，再构建 Docker 镜像做一次首次
 
 ```bash
 uv run python -m tools.list_structure 课程名关键词   # 导出 MOOC 课程目录到 exports/structure/
-uv run python -m tools.ui_demo                       # 不登录预览终端界面
 uv run python -m tools.oauth_probe                   # 打开一次智慧职教浏览器登录，看能不能登上
 uv run python tools/zhs_captcha_probe.py             # 扫码后逐个接口记录智慧树验证码在哪里出现
 ```

@@ -1,17 +1,12 @@
 """Question progress observes real work without changing paper result counts."""
-import io
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from rich.console import Console
-from terminal import theme
 
 from ai.client import AIResponseError
 from mooc.answer import AnswerRunner
-from core.reporting import ProgressEvent
 from tests.test_ai import FakeClock, question
-from terminal.ui import TerminalUI
 
 
 class AnswerProgressTests(unittest.TestCase):
@@ -70,27 +65,4 @@ class AnswerProgressTests(unittest.TestCase):
         self.assertTrue(all(e.total == 3 for e in events))
         self.assertEqual(events[-1].completed, 3)
 
-    def test_question_bar_is_independent_and_cleared_for_next_operation(self):
-        output = io.StringIO()
-        view = TerminalUI(console=Console(file=output, width=100, theme=theme.THEME))
-        view.on_progress(ProgressEvent('begin', 'AI 答题', total=2))
-        view.on_progress(ProgressEvent('questions', '第 2 题 · AI 生成', total=4, completed=1))
-        view.console.print(view.render())
-        self.assertIn('25%', output.getvalue())
-        self.assertIn('1/4', output.getvalue())
-        self.assertEqual(view.progress.tasks[0].completed, 0)
-        self.assertEqual(view.counts, {})
-        output.seek(0)
-        output.truncate()
-        view.begin_operation()
-        view.console.print(view.render())
-        self.assertNotIn('1/4', output.getvalue())
 
-    def test_next_paper_loading_does_not_retain_previous_question_total(self):
-        output = io.StringIO()
-        view = TerminalUI(console=Console(file=output, width=100, theme=theme.THEME))
-        view.on_progress(ProgressEvent('questions', '已交卷', total=10, completed=10))
-        view.on_progress(ProgressEvent('questions', '读取试卷', completed=0))
-        view.console.print(view.render())
-        self.assertIn('0/?', output.getvalue())
-        self.assertNotIn('0/10', output.getvalue())

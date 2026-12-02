@@ -8,8 +8,6 @@ from unittest.mock import Mock, patch
 from ai.client import AIResponseError, AIServiceError, AITransientServiceError
 from mooc.answer import AnswerRunner
 from mooc.exam_api import ExamError
-from terminal.app import Application
-from core.settings import SettingsStore
 from tests.test_ai import FakeClock, question
 
 
@@ -221,62 +219,6 @@ class FullyAIAnswerTests(unittest.TestCase):
         self.assertIsNone(runner.manual_answer)
         self.assertIsNone(runner.confirm_submit)
         self.assertFalse(hasattr(runner, "min_confidence"))
-
-
-class FullyAIApplicationTests(unittest.TestCase):
-    """The production entry points never request a confidence threshold."""
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.store = SettingsStore(Path(self.temp.name))
-        self.store.set("confidence", .99)
-        from tests.test_course_flow import make_view
-        self.view, self.output = make_view([])
-        self.app = Application(self.view, self.store)
-        self.course = {"id": "ci", "courseId": "c", "courseName": "课程"}
-        self.selected = [(self.course, {"id": "exam", "name": "测验"}, 3)]
-        self.api = Mock(user_id="user")
-        self.api.records.return_value = []
-        self.api.verify_submitted.return_value = True
-        self.api.paper.return_value = {"questions": [question(qid="one")],
-                                       "taskExamRecord": {"id": "task", "status": 0}}
-        self.ai = Mock()
-        self.ai.config.model = "test-model"
-        self.ai.answer.return_value = {"answer": "A", "confidence": .05, "explanation": "unsure"}
-
-    def execute(self, auto_submit=True):
-        self.view.begin_operation()
-        def factory(*args, **kwargs):
-            return AnswerRunner(*args, **kwargs, output_dir=self.temp.name, clock_factory=FakeClock,
-                                on_log=lambda message: None)
-        with patch.object(self.app, "verify_ai", return_value=self.ai), \
-                patch("terminal.app.AnswerRunner", side_effect=factory):
-            return self.app.execute_ai(Mock(), self.selected, Mock(), auto_submit, api=self.api)
-
-    def test_legacy_saved_confidence_cannot_block_a_low_confidence_valid_answer(self):
-        reports = self.execute()
-        self.assertEqual([report["status"] for report in reports], ["submitted"])
-        self.api.submit.assert_called_once()
-        self.assertEqual(self.store.get("confidence"), .99)
-        self.assertNotIn("置信度", self.output.getvalue())
-
-    def test_report_only_mode_still_skips_platform_submission(self):
-        self.assertEqual([r["status"] for r in self.execute(False)], ["preview"])
-        self.api.submit.assert_not_called()
-
-    def test_configured_workers_still_bound_real_generation(self):
-        self.store.save_concurrency(1, 8)
-        for workers in (1, 8):
-            with self.subTest(workers=workers):
-                self.store.save_concurrency(workers, 8)
-                runner = Mock(reused=False)
-                runner.run_paper.return_value = {"status": "preview", "paper": "测验"}
-                self.view.begin_operation()
-                with patch.object(self.app, "verify_ai", return_value=self.ai), \
-                        patch("terminal.app.AnswerRunner", return_value=runner) as factory:
-                    self.app.execute_ai(Mock(), self.selected, Mock(), False, api=self.api)
-                self.assertEqual(factory.call_args.kwargs["max_workers"], workers)
 
 
 if __name__ == "__main__":

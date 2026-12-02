@@ -1,15 +1,11 @@
 """Detect only during connection checks; remember a successful protocol."""
-import tempfile
 import unittest
-from contextlib import nullcontext
 from unittest.mock import Mock
 
 import requests
 
 from ai.client import AIClient, AIError
 from core.ai_config import AIConfig
-from terminal.app import Application
-from core.settings import SettingsStore
 from tests.test_ai_protocols import ANSWER, response_payload
 
 
@@ -76,19 +72,3 @@ class DetectionTests(unittest.TestCase):
             AIClient(config, session).check_connection()
         self.assertEqual(config.api_format, 'auto')
 
-    def test_application_persists_detection_and_health_without_changing_other_profiles(self):
-        with tempfile.TemporaryDirectory() as directory:
-            store = SettingsStore(directory)
-            config = AIConfig('https://example.org/v1', 'model', 'test-key', provider_name='Mine')
-            store.save_ai_profile(config)
-            other = AIConfig('https://other.example/v1', 'model', 'other-key')
-            store.save_ai_profile(other)
-            session = Mock()
-            session.post.side_effect = [reply(405, {}), reply(payload=response_payload())]
-            view = Mock()
-            view.activity.return_value = nullcontext()
-            Application(view, store).verify_ai(config, AIClient(config, session))
-            restarted = SettingsStore(directory)
-            self.assertEqual(restarted.ai_config().api_format, 'responses')
-            self.assertEqual(restarted.ai_health(restarted.ai_config())['status'], 'ok')
-            self.assertEqual(restarted.ai_profiles()[1].config, other)

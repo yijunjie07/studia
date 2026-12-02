@@ -1,10 +1,9 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from core.ai_config import AIConfig
-from terminal.app import Application
 from core.settings import SettingsStore, SettingsError
 
 
@@ -101,13 +100,6 @@ class ModelProfilesTests(unittest.TestCase):
         self.assertEqual(self.store.path.read_bytes(), before)
         self.assertEqual(len(self.store.ai_profiles()), 1)
 
-    def test_app_initializes_default_before_opening_courses(self):
-        def open_courses():
-            self.assertIsNotNone(self.store.ai_config())
-            return 'opened'
-        with patch('terminal.course_flow.CourseWorkspace.run', side_effect=open_courses):
-            self.assertEqual(Application(Mock(), self.store).run(), 'opened')
-
     def test_default_model_preserves_current_model_and_can_be_selected(self):
         self.store.save_ai_profile(self.a)
         self.store.save_ai_health(self.a, 'ok')
@@ -163,18 +155,6 @@ class ModelProfilesTests(unittest.TestCase):
         self.store.ensure_default_model()
         self.assertEqual([p.id for p in self.store.ai_profiles()], ['builtin-default', old_id])
         self.assertEqual(self.store.ai_config(), self.a)
-
-    def test_clear_ai_keeps_default_and_clears_only_custom_selection(self):
-        self.store.ensure_default_model()
-        builtin = self.store.ai_profiles()[0]
-        custom_id = self.store.save_ai_profile(self.a)
-        self.store.activate_ai_profile(custom_id)
-        self.store.clear_ai()
-        self.assertEqual([p.id for p in self.store.ai_profiles()], [builtin.id])
-        self.assertIsNone(self.store.ai_config())
-        self.store.activate_ai_profile(builtin.id)
-        self.store.clear_ai()
-        self.assertEqual(self.store.ai_config(), builtin.config)
 
     def test_legacy_migration_preserves_health_credentials_and_other_settings(self):
         self.store.set('ai', {'base_url': self.a.base_url, 'model': self.a.model, 'api_key': self.a.api_key})

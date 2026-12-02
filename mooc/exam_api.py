@@ -14,7 +14,7 @@ import requests
 from core.api_client import READ_PAUSES
 from core.log import Logger
 from core.observability.events import record_upstream_failure
-from mooc.export_questions import unwrap_paper
+from mooc.paper import unwrap_paper
 
 logger = Logger(__name__).get_log()
 

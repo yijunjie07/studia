@@ -11,10 +11,8 @@ from zhs.rules import (
     ZHS_AI_RESOURCE_RULES,
     ZHS_ASSESSMENT_RULES,
     ZhsAiResourceRule,
-    assessment_schema,
     resolve_zhs_ai_rule,
     resolve_zhs_course_rule,
-    uncovered_assessment_shares,
 )
 
 
@@ -112,22 +110,13 @@ class ZhsRulesTest(unittest.TestCase):
         client.ai_report.assert_not_called()
         self.assertEqual([(f["code"], f["kind"]) for f in handler.findings], [("skipped_unit", "8/9")])
 
-    def test_assessment_rules_power_score_shares_offers_and_uncovered_list(self):
+    def test_assessment_rules_power_score_shares_and_offers(self):
         self.assertEqual(SCORE_SHARES, tuple((r.key, r.api_field) for r in ZHS_ASSESSMENT_RULES))
         shares = {"progress": 30, "habit": 10, "interactive": 0, "knowledge": 15, "test": 10, "meet": 10, "final": 25}
-        self.assertEqual(
-            uncovered_assessment_shares(shares),
-            [
-                {"key": "knowledge", "label": "掌握度", "share": 15},
-                {"key": "meet", "label": "见面课", "share": 10},
-            ],
-        )
         self.assertEqual(
             course_offers({"zhs": {"kind": "shared"}}, shares),
             {"review": True, "qa": False},
         )
-        schema = assessment_schema()
-        self.assertEqual([item["key"] for item in schema], [r.key for r in ZHS_ASSESSMENT_RULES])
 
 
 if __name__ == "__main__":

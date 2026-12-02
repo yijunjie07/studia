@@ -1,24 +1,13 @@
 """Catalog time windows are checked without opening an attempt."""
-import io
 import tempfile
 import unittest
 from datetime import datetime, timezone, timedelta
-from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from prompt_toolkit.input import create_pipe_input
-from prompt_toolkit.output import DummyOutput
-from rich.console import Console
-from terminal import checklist
 from core import task_capabilities as capability
-from terminal import theme
 from mooc.answer import AnswerRunner, report_path, write_report
-from terminal.app import Application
 from mooc.exam_api import ExamError
-from mooc.export_questions import QuizExportHandler
-from core.settings import SettingsStore
-from terminal.ui import TerminalUI
 from tests.test_ai import FakeClock, question
 
 NOW=datetime(2026,10,10,15,tzinfo=timezone(timedelta(hours=8)))
@@ -106,52 +95,6 @@ class AvailabilityTests(unittest.TestCase):
 
 
 class AvailabilityWorkflowTests(unittest.TestCase):
-    def view(self,answers=()):
-        out=io.StringIO()
-        inputs=iter(answers)
-        return TerminalUI(console=Console(file=out,width=120,theme=theme.THEME),
-                          input_fn=lambda:next(inputs)),out
-
-    def test_line_all_and_retained_selection_exclude_future_and_closed(self):
-        catalog=[(COURSE,FUTURE,2),(COURSE,CLOSED,2),(COURSE,OPEN,3)]
-        for keys in (['all'],['1,3','3'],['']):
-            view,out=self.view(keys)
-            self.assertEqual(view.papers(catalog,selected=catalog),[catalog[-1]])
-            self.assertIn('未开始',out.getvalue())
-            self.assertIn('已截止',out.getvalue())
-            self.assertIn('2026-12-28',out.getvalue())
-
-    def test_native_all_and_space_keep_time_blocked_tasks_unselected(self):
-        catalog=[(COURSE,FUTURE,2),(COURSE,CLOSED,2),(COURSE,OPEN,3)]
-        for keys in ('\x1b[A \r',' \x1b[B \x1b[B \r'):
-            view=TerminalUI(console=Console(file=io.StringIO(),force_terminal=True,theme=theme.THEME))
-            with create_pipe_input() as pipe:
-                pipe.send_text(keys)
-                native=partial(checklist.choose_many,input=pipe,output=DummyOutput())
-                with patch('terminal.checklist.choose_many',side_effect=native),patch('sys.stdin.isatty',return_value=True):
-                    self.assertEqual(view.papers(catalog),[catalog[-1]])
-
-    def test_unavailable_only_does_not_test_ai_or_read_paper(self):
-        view,_=self.view()
-        with tempfile.TemporaryDirectory() as directory:
-            app=Application(view,SettingsStore(directory))
-            with patch.object(app,'verify_ai') as verify,patch('terminal.app.AnswerRunner') as runner:
-                runner.return_value.run_paper.return_value={'status':'preview'}
-                reports=app.execute_ai(Mock(),[(COURSE,FUTURE,2),(COURSE,CLOSED,2)],Mock(),True,api=Mock())
-        self.assertEqual([r['status'] for r in reports],['skipped','skipped'])
-        verify.assert_not_called()
-        runner.assert_not_called()
-
-    def test_mixed_queue_continues_after_unavailable_task(self):
-        view,_=self.view()
-        with tempfile.TemporaryDirectory() as directory:
-            app=Application(view,SettingsStore(directory))
-            with patch.object(app,'verify_ai'),patch('terminal.app.AnswerRunner') as factory:
-                factory.return_value.run_paper.return_value={'status':'preview','paper':'可答测验'}
-                results=app.execute_ai(Mock(),[(COURSE,FUTURE,2),(COURSE,OPEN,3)],Mock(),False,api=Mock())
-        self.assertEqual([r['status'] for r in results],['skipped','preview'])
-        factory.return_value.run_paper.assert_called_once_with(COURSE,OPEN,3)
-
     def test_runner_blocks_before_files_model_or_platform_calls(self):
         for item in (FUTURE,CLOSED):
             with tempfile.TemporaryDirectory() as directory:
@@ -162,41 +105,6 @@ class AvailabilityWorkflowTests(unittest.TestCase):
                 self.assertEqual(list(Path(directory).iterdir()),[])
                 self.assertEqual(api.mock_calls,[])
                 ai.answer.assert_not_called()
-
-    def test_export_skips_future_and_closed_without_getting_paper(self):
-        for mode in ('per_chapter','merged'):
-            with tempfile.TemporaryDirectory() as directory:
-                api,events=Mock(),[]
-                handler=QuizExportHandler(client=api,course_rows=[COURSE],category_ids=[2],
-                    selected_papers=[(COURSE,FUTURE,2),(COURSE,CLOSED,2)],output_dir=directory,
-                    quiz_mode=mode,on_progress=events.append)
-                api.get_exam_paper.assert_not_called()
-                self.assertEqual(handler.stats['papers'],0)
-                self.assertEqual([e.status for e in events if e.kind=='result'],['skipped','skipped'])
-
-    def test_window_expiring_during_connection_test_skips_and_continues(self):
-        view,_=self.view()
-        now=[NOW]
-        first=dict(OPEN,id='first',endTime='2026-10-10 15:00:00')
-        api=Mock(user_id='user')
-        api.records.return_value=[]
-        api.paper.return_value={'questions':[question()], 'taskExamRecord':{'id':'task','status':0}}
-        ai=Mock()
-        ai.config.model='test'
-        ai.answer.return_value={'answer':'A','confidence':.95,'explanation':'ok'}
-        def verify(config):
-            now[0]+=timedelta(seconds=1)
-            return ai
-        with tempfile.TemporaryDirectory() as directory,patch('core.task_capabilities.datetime') as clock:
-            clock.fromisoformat.side_effect=datetime.fromisoformat
-            clock.now.side_effect=lambda tz:now[0]
-            app=Application(view,SettingsStore(directory))
-            def runner(*args,**kwargs):
-                return AnswerRunner(*args,**kwargs,output_dir=directory,clock_factory=FakeClock)
-            with patch.object(app,'verify_ai',side_effect=verify),patch('terminal.app.AnswerRunner',side_effect=runner):
-                reports=app.execute_ai(Mock(),[(COURSE,first,3),(COURSE,OPEN,3)],Mock(),False,api=api)
-        self.assertEqual([r['status'] for r in reports],['skipped','preview'])
-        api.paper.assert_called_once_with('open')
 
     def test_expiring_during_answer_keeps_report_and_never_submits(self):
         now=[NOW]

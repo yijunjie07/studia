@@ -12,7 +12,6 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List
 
-from terminal.ui import legacy_input, run_console_tool
 from core.log import Logger
 from mooc.api import AIMoocApi
 
@@ -89,7 +88,7 @@ def main() -> bool:
     logger.info("课程目录查看（需浏览器 OAuth 登录）")
     logger.info(f"关键词: {keyword}")
     logger.info("=" * 50)
-    legacy_input("* 按回车键打开浏览器登录...")
+    input("* 按回车键打开浏览器登录...")
 
     from mooc.oauth_login import oauth_login
     token = oauth_login(timeout=300)
@@ -173,4 +172,4 @@ def main() -> bool:
 
 
 if __name__ == "__main__":
-    run_console_tool(main, "读取课程目录")
+    main()

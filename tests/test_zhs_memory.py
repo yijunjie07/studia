@@ -7,9 +7,9 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock
 
-from zhs.answer import ZHSAnswerRunner, prepare, prepare_shared
+from zhs.answer import ZHSAnswerRunner, prepare
 from core.answer_memory import Scoped
 from zhs.memory import ZhsAnswerMemory
 
@@ -434,28 +434,6 @@ class ReuseFlowTest(unittest.TestCase):
         self.assertEqual(ai.asked, [])
         saved = [call["item"] for call in again.call("shared_save_answer")]
         self.assertEqual([item["answer"] for item in saved], ["201", "302"])
-
-
-class MemoryPathTest(unittest.TestCase):
-    def test_execute_zhs_ai_uses_settings_directory(self):
-        from terminal.app import Application
-
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        store = Mock()
-        store.path = Path(directory.name) / "settings.json"
-        store.concurrency.return_value = {"ai": 5, "study": 1}
-        view = MagicMock()
-        view.on_progress = None
-        app = Application(view, store=store)
-        app.verify_ai = Mock(return_value=Mock(session=Mock()))
-        runner = Mock()
-        runner.run_paper.return_value = {"paper": "一", "status": "submitted", "message": "ok"}
-        with patch("terminal.app.ZHSAnswerRunner", return_value=runner) as factory:
-            app.execute_zhs_ai(Mock(), [(COURSE, {"id": "a", "name": "一", "zhs": {}}, 1)],
-                               Mock(), True)
-        memory = factory.call_args.kwargs["memory"]
-        self.assertEqual(memory.path, Path(directory.name) / "zhs-answers.json")
 
 
 if __name__ == "__main__":

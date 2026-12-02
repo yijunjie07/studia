@@ -74,7 +74,7 @@ const repoTag = () => `<a class="repo_tag" href="${GITHUB_URL}" target="_blank" 
 
 /* ------------------------------------------------------------------ api */
 
-// local: one person, token from the terminal URL; hosted: cookie session + CSRF header.
+// local: one person, token from the URL the server printed; hosted: cookie session + CSRF header.
 // register: who may sign up ({open, invite, email}), from /api/mode; null before it answers or on a local server.
 const session = { mode: "local", user: null, csrf: "", mail: false, emailPrompt: false, register: null, oauth: null };
 let mockModule = null;
@@ -2241,10 +2241,6 @@ function paintSettings(tab, head, data, again) {
 // A waiting or failed run the user has since started again (or that is running now) needs no button.
 const retried = (j, i) => (j.state === "waiting" || j.state === "error")
   && [...state.jobs, ...state.history.slice(0, i)].some((x) => x.platform === j.platform && x.course === j.course && x.title === j.title);
-function progressBar(run) {
-  const { pct, label } = progressOf(run);
-  return pct == null ? "进行中" : `<span class="bar"><i style="width:${pct}%"></i></span><span class="mono">${esc(label)}</span>`;
-}
 /* ---------------------------------------------------------------- 适配进度 (members, hosted): the problems they ran into */
 
 // One answer-sheet cell says where a problem is: waiting (marker), being fixed (filling), fixed (inked), not
@@ -2897,7 +2893,7 @@ function renderCourse(p, c, tab, full = false) {
   } else if (tab === "qa") {
     body = qaBody(p, c);
   } else if (!p.features.answer) {
-    body = `<div class="notice">${esc(p.name)} 的网页版答题还在接入中。现在可以在终端里运行 <code>python StartWork.py</code>，选这门课后进入「AI 答题」。</div>`;
+    body = `<div class="notice">${esc(p.name)} 的答题还在接入中。</div>`;
   } else if (!papers) {
     const failed = state.paperErrors[k];
     body = failed ? `<div class="empty">${esc(failed)} · <button class="link" data-papers-retry="${esc(k)}">重试</button></div>` : `<div class="empty loading">正在读取试卷…</div>`;

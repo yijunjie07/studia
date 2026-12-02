@@ -12,7 +12,6 @@ import requests
 
 from ai.client import AIClient, AIError, AIResponseError
 from core.ai_config import AIConfig
-from terminal.ui import prompt_ai_config
 from mooc.questions import answer_record, prepare_question
 from mooc.answer import AnswerRunner, AttemptClock, report_path
 from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, checked_list
@@ -24,15 +23,10 @@ def question(kind=1, qid="paper-question-1"):
 
 
 class ClientTests(unittest.TestCase):
-    def test_custom_menu_hidden_key_and_normalized_url(self):
-        config = prompt_ai_config(Mock(side_effect=["1", "https://example.org/v1/", "model-x"]), Mock(return_value="secret-key"), Mock())
+    def test_config_normalizes_url_and_hides_key(self):
+        config = AIConfig("https://example.org/v1/", "model-x", "secret-key")
         self.assertEqual(config.endpoint, "https://example.org/v1/chat/completions")
         self.assertNotIn("secret-key", repr(config))
-
-    def test_deepseek_model_menu(self):
-        config = prompt_ai_config(Mock(side_effect=["2", "2"]), Mock(return_value="secret"), Mock())
-        self.assertEqual(config.model, "deepseek-reasoner")
-        self.assertEqual(config.base_url, "https://api.deepseek.com")
 
     def test_url_validation(self):
         for url in ("http://remote.example/v1", "https://u:p@example.org", "https://example.org?key=x"):
@@ -86,8 +80,6 @@ class ClientTests(unittest.TestCase):
             with self.subTest(value=value):
                 client, _ = self.client('{"answer":"A","confidence":%s,"explanation":""}' % value)
                 self.assertEqual(client.answer({"title": "题干"})["confidence"], value)
-
-
 
     def test_network_errors_do_not_echo_credentials(self):
         client, session = self.client("")
@@ -476,7 +468,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result["status"], "error")
         self.assertTrue(any("code=None" in str(call) for call in output.call_args_list))
 
-
     def test_a_failing_child_question_carries_its_whole_question_as_a_replayable_fixture(self):
         from tools.save_fixture import replay
 
@@ -489,25 +480,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual([q["id"] for q in fx["question"]["questionSubList"]], ["ok", "file-q"])
         with self.assertRaisesRegex(ValueError, "12"):
             replay(fx)
-
-class MainResultTests(unittest.TestCase):
-    def test_failed_ai_task_is_not_reported_as_normal_success(self):
-        import io
-        import StartWork
-        from terminal import theme
-        from rich.console import Console
-        from core.reporting import ProgressEvent
-        from terminal.ui import TerminalUI
-        from unittest.mock import patch
-        stream = io.StringIO()
-        view = TerminalUI(console=Console(file=stream, theme=theme.THEME, width=120))
-        def fail():
-            view.on_progress(ProgressEvent("result", "作业", status="error"))
-        with patch("terminal.app.Application.run", side_effect=fail):
-            StartWork.main(view)
-        text = stream.getvalue()
-        self.assertIn("成功 0 · 失败 1", text)
-        self.assertNotIn("正常结束", text)
 
 
 if __name__ == "__main__":

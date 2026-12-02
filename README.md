@@ -19,13 +19,13 @@
 
 ---
 
-提供终端版和网页版，也可部署成多人服务，各账号的数据分别保存。
+本机打开网页使用，也可部署成多人服务，各账号的数据分别保存。
 
 ## 能做什么
 
 | 平台 | 自动学习 | AI 答题 | 其他 |
 | --- | --- | --- | --- |
-| MOOC / AI 优课（`ai.icve.com.cn`） | 学完全部资源，参与主题讨论、提交课程评价 | 作业、考试、测验 | 导出题目（终端版） |
+| MOOC / AI 优课（`ai.icve.com.cn`） | 学完全部资源，参与主题讨论、提交课程评价 | 作业、考试、测验 | |
 | 智慧树（`zhihuishu.com`） | 共享课播视频（弹题自动答）、智慧课程完成知识点资源 | 共享课作业和考试、智慧课程作业和考试 | 每日复习、问答区自动回答和提问 |
 
 - AI 答不出、题型不支持时，整份卷子不交，记下是哪题、什么原因。
@@ -82,10 +82,10 @@ git clone https://github.com/yijunjie07/studia.git
 cd studia
 uv sync --locked --python 3.12
 uv run playwright install --only-shell chromium   # 智慧树验证码和问答区要用
-uv run StartWork.py --web
+uv run StartWork.py
 ```
 
-浏览器会自动打开网页版，只有本机能访问。去掉 `--web` 进入终端版。更新：`git pull --ff-only && uv sync --locked`。
+浏览器会自动打开网页，只有本机能访问。更新：`git pull --ff-only && uv sync --locked`。
 
 本机模式的配置在 `~/.config/studia/settings.json`（Windows 在 `%LOCALAPPDATA%\studia\`），里面的登录令牌和 Key **没有加密**，不要分享。
 

@@ -10,7 +10,7 @@ from core.concurrency import INTERACTIVE_WORKERS
 from core.task_capabilities import task_availability, task_type_label
 from core.task_metrics import completion_with_score, score_text
 from mooc.exam_api import ExamAPI, ExamError
-from mooc.export_questions import paper_display_name, paper_exam_id
+from mooc.paper import paper_display_name, paper_exam_id
 from zhs.answer import catalog
 from zhs.api import CaptchaRequired
 from web.errors import HttpError
@@ -165,7 +165,7 @@ class Courses:
     def tasks(self, pid, course_id, fresh=False):
         platform = self.app.platform(pid)
         if not platform.spec["answer"]:
-            raise HttpError(400, "%s 的网页版答题还在接入中，请先用终端版" % platform.spec["name"])
+            raise HttpError(400, "%s 的答题还在接入中" % platform.spec["name"])
         row = self.find_row(platform, course_id)
         with platform.cache_lock:
             hit = platform.cache.get(("tasks", course_id))

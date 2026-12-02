@@ -15,19 +15,11 @@ from core.observability.redact import snapshot
 from mooc.api import AIMoocApi
 from mooc.activities import CourseActivities
 from mooc.rules import (
-    MOOC_UNIT_RULES,
     compute_study_total,
-    known_file_types,
     resolve_mooc_rule,
-    types_for_action,
 )
 from core.util import parse_duration, get_mp3_duration
 
-# 作业、考试、测验在答题里做；子节点和文件夹无法展开（统一源自 mooc/rules.py 规则表）。
-ANSWERED_TYPES = types_for_action("answered")
-UNEXPANDABLE_TYPES = types_for_action("unsupported")
-SKIPPED_TYPES = ANSWERED_TYPES + UNEXPANDABLE_TYPES
-KNOWN_FILE_TYPES = known_file_types()
 _mooc_logger = Logger(__name__).get_log()
 
 

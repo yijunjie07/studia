@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import os
 import sys
@@ -19,9 +18,8 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from zhs.api import (  # noqa: E402
-    CaptchaRequired, ZHSApi, ZHSError, _captcha_type, _shape,
-)
+from core.observability.redact import type_shape  # noqa: E402
+from zhs.api import CaptchaRequired, ZHSApi, ZHSError  # noqa: E402
 
 
 class Probe:
@@ -35,7 +33,7 @@ class Probe:
         try:
             result = fn(*args, **kwargs)
             if isinstance(result, dict):
-                shape = _shape(result)
+                shape = type_shape(result)
             elif isinstance(result, (list, tuple)):
                 shape = "%s[%d]" % (type(result).__name__, len(result))
             else:
@@ -82,12 +80,11 @@ class Probe:
         self.step("shared_course", self.client.shared_course, secret)
         time.sleep(gap)
         row = self.step("shared_videos", self.client.shared_videos, secret)
-        videos = []
         if row["结果"] == "ok":
             try:
-                videos = self.client.shared_videos(secret) or []
+                self.client.shared_videos(secret)
             except Exception:
-                videos = []
+                pass
         print("\n== 共享课试卷链路 ==", flush=True)
         time.sleep(gap)
         self.step("shared_exam_sso", self.client.shared_exam_sso)

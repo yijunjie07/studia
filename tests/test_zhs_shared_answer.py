@@ -1,12 +1,11 @@
-import io
 import random
 import unittest
 
 from core.auth import PlatformUnavailable
 from core.task_capabilities import task_availability
 from zhs.answer import (
-    ZHSAnswerRunner, catalog, catalog_shared, encode, exam_entry_check,
-    prepare_shared, prepare_shared_items,
+    ZHSAnswerRunner, catalog, encode, exam_entry_check, prepare_shared,
+    prepare_shared_items,
 )
 from zhs.api import CaptchaRequired, ZHSApiError
 
@@ -411,22 +410,6 @@ class SharedHomeworkRedoFlowTest(unittest.TestCase):
         self.assertNotIn("shared_redo_homework", client.names())
 
 
-class PapersHintTest(unittest.TestCase):
-    def test_selectable_redo_item_shows_hint(self):
-        from unittest.mock import patch
-        from rich.console import Console
-        from terminal import theme
-        from terminal.ui import TerminalUI
-
-        view = TerminalUI(console=Console(file=io.StringIO(), theme=theme.THEME, width=120))
-        task = (COURSE, {"id": "shw-1-2", "name": "作业",
-                         "_hint": "重做成绩会覆盖当前成绩"}, 1)
-        with patch.object(TerminalUI, "select", return_value=[]) as select:
-            view.papers([task])
-        hint = select.call_args.kwargs["item_hint"]
-        self.assertEqual(hint(task), "重做成绩会覆盖当前成绩")
-
-
 class SharedExamFlowTest(unittest.TestCase):
     def test_exam_saves_with_exam_flag(self):
         client = FakeSharedClient([shared_question("e1")])
@@ -507,7 +490,6 @@ class SharedExamFlowTest(unittest.TestCase):
         self.assertEqual(ai.asked, [])
         self.assertNotIn("shared_save_answer", client.names())
         self.assertNotIn("shared_submit_exam", client.names())
-
 
 
 class ExamEntryCheckTest(unittest.TestCase):

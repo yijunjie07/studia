@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import core.log
 from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, TaskUnavailableError
-from mooc.export_questions import paper_display_name
+from mooc.paper import paper_display_name
 from ai.client import AIClient, AIError, AIServiceError
 from mooc.answer import AnswerRunner
 from core.api_client import RequestRateLimited
@@ -1067,7 +1067,7 @@ NOT_HANDLED = object()
 
 
 class LocalAccess:
-    """One person on this machine: loopback host names and a random token from the terminal."""
+    """One person on this machine: loopback host names and a random token in the URL it prints."""
 
     mode = "local"
 

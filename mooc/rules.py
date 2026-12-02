@@ -85,14 +85,6 @@ def resolve_mooc_rule(file_type) -> MoocUnitRule:
     return rule if rule is not None else FALLBACK_RULE
 
 
-def types_for_action(action: str):
-    return tuple(k for k, rule in MOOC_UNIT_RULES.items() if rule.action == action)
-
-
-def known_file_types():
-    return set(MOOC_UNIT_RULES.keys())
-
-
 def compute_study_total(
     rule: MoocUnitRule,
     node: dict,

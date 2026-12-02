@@ -84,7 +84,7 @@ class QaBridge:
             self._open()
         except BaseException:
             # 进站失败时 with 不会调 __exit__。不关掉的话，Playwright 留在这个线程上的事件循环
-            # 会让之后的 asyncio.run()（终端界面）直接报错。
+            # 会让之后的 asyncio.run()直接报错。
             self.close()
             raise
         return self
@@ -347,7 +347,7 @@ OWN_QUESTION_MOST = 50  # 我们自己发的提问：再长就像论文题了
 QUESTION_AVOID = "\n问答区里已经有这些提问，不要重复，也不要换个说法问同一件事：\n%s"
 QUESTION_REDO = "\n上一次写的「%s」不合格：%s。请重写。"
 MIN_QUESTION, MAX_QUESTION = 8, 200
-QA_PACE = (60, 180)        # 两条回答之间随机隔几秒，每次重抽：间隔一样像脚本；网页和终端共用
+QA_PACE = (60, 180)        # 两条回答之间随机隔几秒，每次重抽：间隔一样像脚本；网页的答题和提问共用
 # 提问隔得更开：同一个人几分钟里连发几条，正是问答区清理刷帖的样子（实测满屏都是这种帖）。
 ASK_PACE = (600, 1200)
 REFERENCE_ANSWERS = 1      # 参考题目只取回答数为 0–1 的

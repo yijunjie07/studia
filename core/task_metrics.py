@@ -37,21 +37,3 @@ def completion_with_score(item, status):
     return status
 
 
-def attempts_text(item, category=None):
-    # The live catalog uses -1 when there is no retry opportunity, for exams and quizzes too.
-    homework = category == 1
-    if str(item.get("answerCount")) == "-1":
-        return "x"
-    # The official list displays answerCount/frequency as remaining/total.
-    # answerCount is NOT the number already attempted; do not subtract it.
-    limit = nonnegative_number(item.get("frequency"))
-    if limit is None or limit != int(limit):
-        return "?"
-    if limit == 0:
-        return "不限"
-    remaining = nonnegative_number(item.get("answerCount"))
-    if remaining is None or remaining != int(remaining) or remaining > limit:
-        return "?"
-    if homework and remaining == 0:
-        return "x"
-    return str(int(remaining))

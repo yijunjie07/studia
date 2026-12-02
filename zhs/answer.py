@@ -325,13 +325,6 @@ def _exclude_single(prepared, wrong, fill_sep):
     return _reuse(prepared, [remaining[0]["text"]], fill_sep)
 
 
-def _image_only(prepared):
-    """Whether the model cannot read the question: images stand in for its content."""
-    public = prepared["public"]
-    return "[图片:" in public.get("title", "") or any(
-        "[图片:" in str(option["text"]) for option in public.get("options") or [])
-
-
 def _wrong_hint(prepared, wrong):
     parts = []
     for combo in wrong:

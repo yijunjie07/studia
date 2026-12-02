@@ -2,11 +2,8 @@
 import threading
 import unittest
 from datetime import datetime
-from unittest.mock import Mock, patch
-from contextlib import nullcontext
+from unittest.mock import patch
 
-from mooc.api import AIMoocApi
-from terminal.app import Application
 
 from mooc.activities import CourseActivities, discussion_open
 from mooc.main import AIMoocHandler
@@ -229,44 +226,6 @@ class ActivityTests(unittest.TestCase):
         self.run_course(client, ai, cancel)
         self.assertEqual(ai.questions, [])
         self.assertEqual(client.writes, [])
-
-    def test_app_to_real_platform_api_submits_discussion_and_evaluation_offline(self):
-        api = object.__new__(AIMoocApi)
-        api.default_base_url = 'https://platform.invalid/prod-api'
-        api.session = Mock()
-        payloads = {
-            '/course/courseDesign/getStudentDesignList': {'code': 200, 'data': []},
-            '/course/studyRecord/completed/courseware': {'code': 200, 'data': []},
-            '/course/courseInfoDiscuss/list': {'code': 200, 'rows': [OPEN], 'total': 1},
-            '/course/courseInfoDiscuss/d': {'code': 200, 'data': dict(OPEN, content='比较排序效率')},
-            '/course/courseInfoEvaluation/getEvaluation': {'code': 200, 'data': None},
-        }
-        def get(url, **kwargs):
-            response = Mock(status_code=200)
-            response.json.return_value = payloads[url.removeprefix(api.default_base_url)]
-            return response
-        api.session.get.side_effect = get
-        response = Mock(status_code=200)
-        response.json.return_value = {'code': 200}
-        api.session.post.return_value = response
-        view, store, ai = Mock(), Mock(), FakeAI()
-        view.activity.side_effect = lambda *args: nullcontext()
-        store.concurrency.return_value = {'study': 1}
-        ai.session = Mock()
-        app = Application(view, store=store)
-        with patch.object(app, 'ai_configuration', return_value=Mock()), \
-             patch.object(app, 'verify_ai', return_value=ai):
-            app.study(0, api, [COURSE])
-        writes = api.session.post.call_args_list
-        self.assertEqual(len(writes), 2)
-        self.assertEqual(writes[0].args[0], api.default_base_url + '/course/courseInfoReply/add')
-        self.assertEqual(writes[0].kwargs['json'], {
-            'courseInfoId': 'ci', 'courseId': 'c', 'discussId': 'd',
-            'content': '快速排序平均效率较高。', 'typeId': 1})
-        self.assertEqual(writes[1].kwargs['json'], {
-            'courseInfoId': 'ci', 'courseId': 'c', 'content': '课程结构清晰，内容实用。', 'star': 5})
-        self.assertEqual(view.on_progress.call_args.args[0].status, 'success')
-        ai.session.close.assert_called_once()
 
     def test_beijing_windows_server_state_and_invalid_times_are_not_bypassed(self):
         now = datetime.fromisoformat('2026-10-15T22:00:00+08:00')

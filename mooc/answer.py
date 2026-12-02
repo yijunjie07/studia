@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from mooc.exam_api import ExamError, ExamServiceError, TaskUnavailableError
-from mooc.export_questions import (
+from mooc.paper import (
     get_questions_from_paper,
     paper_display_name,
     paper_exam_id,

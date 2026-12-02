@@ -5,25 +5,25 @@ from string import Template
 _STATES = {
     "success": {
         "title": "登录成功",
-        "description": "请返回终端，继续选择课程。",
-        "detail": "助手正在验证账号并读取课程，此页可以关闭。",
+        "description": "请回到 Studia 页面。",
+        "detail": "Studia 正在验证账号并读取课程，此页可以关闭。",
         "icon": '<path d="m8 16 5 5L24 10"/>',
     },
     "waiting": {
         "title": "等待登录",
         "description": "请在智慧职教页面完成扫码或短信验证。",
-        "detail": "完成后会自动返回结果，请保留终端窗口。",
+        "detail": "完成后 Studia 页面会自动更新。",
         "icon": '<circle cx="16" cy="16" r="11"/><path d="M16 9v8l5 3"/>',
     },
     "error": {
         "title": "登录未完成",
-        "description": "未收到有效的登录信息，请返回终端重试。",
-        "detail": "若终端仍在等待，可按 Ctrl+C 退出后重新启动助手。",
+        "description": "未收到有效的登录信息，请回到 Studia 页面重新登录。",
+        "detail": "此页可以关闭。",
         "icon": '<circle cx="16" cy="16" r="11"/><path d="M16 10v7m0 5h.01"/>',
     },
     "not_found": {
         "title": "页面不存在",
-        "description": "请返回终端，使用助手打开的登录页面。",
+        "description": "请回到 Studia 页面，从那里重新打开登录页。",
         "detail": "此页可以关闭。",
         "icon": '<path d="m10 10 12 12m0-12L10 22"/>',
     },
@@ -87,14 +87,14 @@ _PAGE = Template('''<!doctype html>
       <p class="detail">${detail}</p>
       <button type="button" id="close-page">关闭此页</button>
       <p id="close-help" class="close-help" role="status" aria-live="polite" hidden></p>
-      <noscript><p class="close-help">请手动关闭此标签页，然后返回终端。</p></noscript>
+      <noscript><p class="close-help">请手动关闭此标签页，然后回到 Studia 页面。</p></noscript>
     </section>
   </main>
   <script>
     document.getElementById('close-page').addEventListener('click', function () {
       const help = document.getElementById('close-help');
       help.hidden = false;
-      help.textContent = '若页面未关闭，请手动关闭此标签页，然后返回终端。';
+      help.textContent = '若页面未关闭，请手动关闭此标签页，然后回到 Studia 页面。';
       window.close();
     });
   </script>

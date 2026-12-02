@@ -134,7 +134,6 @@ class Logger:
         if not any(isinstance(f, RedactFilter) for f in self.logger.filters):
             self.logger.addFilter(RedactFilter())
 
-        # Console handlers are owned exclusively by ui.py.
         self.logger.propagate = True
 
         # 文件日志始终带完整上下文，便于排查

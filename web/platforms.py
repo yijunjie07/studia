@@ -67,7 +67,7 @@ def _course_id(pid, row):
 
 def course_features(pid, row, shares=None):
     """What one course can run: the platform's features, narrowed by the course's assessment rule
-    (zhs.api.course_offers, shared with the terminal menu)."""
+    (zhs.api.course_offers)."""
     spec = PLATFORMS[pid]
     offers = course_offers(row, shares) if pid == "zhs" else {"review": False, "qa": False}
     return {"answer": bool(spec["answer"]),

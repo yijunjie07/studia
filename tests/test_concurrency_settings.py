@@ -1,16 +1,10 @@
 """Concurrency settings are user-local, validated, and used by the next run."""
-import io
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
 
-from rich.console import Console
 
-from terminal import theme
-from terminal.app import Application
 from core.settings import SettingsError, SettingsStore
-from terminal.ui import TerminalUI
 
 
 class ConcurrencySettingsTests(unittest.TestCase):
@@ -18,12 +12,6 @@ class ConcurrencySettingsTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.store = SettingsStore(Path(self.temp.name))
-
-    def view(self, answers):
-        output = io.StringIO()
-        inputs = iter(answers)
-        view = TerminalUI(console=Console(file=output, width=100, theme=theme.THEME), input_fn=lambda: next(inputs))
-        return view, output
 
     def test_worker_bounds_reject_bool_float_strings_and_out_of_range(self):
         from core.concurrency import validate_workers
@@ -75,68 +63,4 @@ class ConcurrencySettingsTests(unittest.TestCase):
             self.assertEqual(self.store.concurrency(), expected)
             self.assertEqual(self.store.path.read_bytes(), before)
 
-    def test_settings_menu_omits_read_only_execution_rhythm(self):
-        self.store.save_concurrency(8, 8)
-        before = self.store.path.read_bytes()
-        view, output = self.view(['0'])
-        Application(view, self.store).manage_settings()
-        self.assertNotIn('执行节奏', output.getvalue())
-        self.assertNotIn('测试 AI 连接', output.getvalue())
-        self.assertIn('并发设置', output.getvalue())
-        self.assertNotIn('并发数（', output.getvalue())
-        self.assertEqual(self.store.path.read_bytes(), before)
 
-    def test_execution_uses_separate_saved_worker_counts(self):
-        self.store.save_concurrency(8, 2)
-        view, output = self.view([])
-        app = Application(view, self.store)
-        course = {'id': 'ci', 'courseId': 'c', 'courseName': 'course'}
-        client = Mock()
-        # Offline: MOOC study now requires a verified AI client before it starts.
-        with patch('terminal.app.Application.ai_configuration', return_value=Mock()), \
-             patch('terminal.app.Application.verify_ai', return_value=Mock()), \
-             patch('terminal.app.AIMoocHandler') as mooc:
-            app.study(0, client, [course])
-        self.assertEqual(mooc.call_args.kwargs['max_workers'], 2)
-        self.assertIn('最多2项同时处理', ''.join(output.getvalue().split()))
-        with patch.object(app, 'verify_ai', return_value=Mock()), patch('terminal.app.AnswerRunner') as runner:
-            runner.return_value.run_paper.return_value = {'status': 'preview'}
-            app.execute_ai(client, [(course, {'id': 'exam'}, 3)], Mock(), False, api=Mock())
-            self.assertEqual(runner.call_args.kwargs['max_workers'], 8)
-            self.store.save_concurrency(1, 1)
-            app.execute_ai(client, [(course, {'id': 'exam'}, 3)], Mock(), False, api=Mock())
-            self.assertEqual(runner.call_args.kwargs['max_workers'], 1)
-        # The AI pipeline applies the saved count without explaining it at runtime.
-        self.assertNotIn('题同时处理', output.getvalue())
-
-    def test_cancel_does_not_save_and_failed_save_preserves_draft(self):
-        view, _ = self.view([])
-        app = Application(view, self.store)
-        self.store.save_concurrency(8, 8)
-        with patch.object(view, 'concurrency_editor', return_value=None):
-            self.assertFalse(app.manage_concurrency())
-        self.assertEqual(self.store.concurrency(), {'ai': 8, 'study': 8})
-        draft = {'ai': 3, 'study': 5}
-        original_save = self.store.save_concurrency
-        calls = []
-        def save(ai, study):
-            calls.append((ai, study))
-            if len(calls) == 1:
-                raise SettingsError('保存失败')
-            original_save(ai, study)
-        with patch.object(view, 'concurrency_editor', side_effect=[draft, draft]) as editor, \
-             patch.object(self.store, 'save_concurrency', side_effect=save):
-            self.assertTrue(app.manage_concurrency())
-        self.assertEqual(editor.call_args.args[0], draft)
-        self.assertIn('保存失败', editor.call_args.kwargs['message'])
-        self.assertEqual(self.store.concurrency(), draft)
-
-    def test_confirmation_pages_state_execution_without_worker_internals(self):
-        view, output = self.view(['', ''])
-        view.review_study([{'courseName': '课程'}], max_workers=3)
-        from core.ai_config import AIConfig
-        view.review_ai([], AIConfig('https://example.org/v1', 'model', 'key'), {})
-        rendered = output.getvalue()
-        self.assertIn('完成课程学习任务', rendered)
-        self.assertIn('通过校验后自动交卷', rendered)
-        self.assertNotIn('同时处理', rendered)

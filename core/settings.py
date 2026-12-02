@@ -293,15 +293,6 @@ class SettingsStore:
         self._save_profiles(data, profiles)
 
     @_transaction
-    def clear_ai(self):
-        data = self._read()
-        profiles = self._profiles(data)
-        profiles["items"] = [item for item in profiles["items"] if item["id"] == DEFAULT_PROFILE_ID]
-        if profiles.get("active_id") != DEFAULT_PROFILE_ID:
-            profiles["active_id"] = None
-        self._save_profiles(data, profiles)
-
-    @_transaction
     def save_ai(self, config):
         current = next((profile.id for profile in self.ai_profiles() if profile.active), None)
         return self.save_ai_profile(config, current)
