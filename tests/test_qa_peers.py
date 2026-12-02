@@ -10,7 +10,8 @@ from unittest.mock import Mock, patch
 
 from core.settings import SettingsStore
 from web.hosting import Hub
-from web.server import PEER_DELAY, PEERS_MARKER, Studia, _Board, drain
+from web.qa import PEER_DELAY, PEERS_MARKER, _Board
+from web.server import Studia, drain
 
 
 def posts(hub, uid, rows, sharing=True):
@@ -56,12 +57,12 @@ class SwitchTest(unittest.TestCase):
         app = Studia(SettingsStore(directory.name), oauth=Mock(return_value=None), peers=peers)
         app.platforms["zhs"].client = Mock(access_token="[]")
         row = {"courseName": "导论", "zhs": {"kind": "shared", "courseId": 1, "recruitId": 7}}
-        with patch("web.server.QaBridge"):
-            self.assertFalse(app.sharing_qa())
-            self.assertEqual(app._board(app.platforms["zhs"], row).peers(), [])
-            self.assertEqual(app.set_qa_peers("zhs", {"on": True}), {"peers": True})
-            self.assertEqual(app._board(app.platforms["zhs"], row).peers()[0]["id"], 1)
-            self.assertEqual(app.set_qa_peers("zhs", {"on": False}), {"peers": False})
+        with patch("web.qa.QaBridge"):
+            self.assertFalse(app.qa.sharing())
+            self.assertEqual(app.qa._board(app.platforms["zhs"], row).peers(), [])
+            self.assertEqual(app.qa.set_peers("zhs", {"on": True}), {"peers": True})
+            self.assertEqual(app.qa._board(app.platforms["zhs"], row).peers()[0]["id"], 1)
+            self.assertEqual(app.qa.set_peers("zhs", {"on": False}), {"peers": False})
 
 
 class AskWhileAnsweringTest(unittest.TestCase):
@@ -73,8 +74,8 @@ class AskWhileAnsweringTest(unittest.TestCase):
         platform.rows = [{"courseName": "导论", "zhs": {"kind": "shared", "courseId": 1, "recruitId": 7}}]
         platform.client = Mock(access_token="[]")
         release = threading.Event()
-        app._qa = lambda *args: release.wait(5) and "ok"
-        app._ask = lambda *args: "ok"
+        app.qa.answer = lambda *args: release.wait(5) and "ok"
+        app.qa.ask = lambda *args: "ok"
         app.start_job({"platform": "zhs", "course": "shared-1", "type": "qa", "limit": 3})
         app.start_job({"platform": "zhs", "course": "shared-1", "type": "ask", "texts": ["边缘计算和云计算在工厂里应该怎样分工？"]})
         release.set()

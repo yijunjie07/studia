@@ -4,16 +4,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import ipaddress
 import json
 import logging
 import mimetypes
 import os
 import queue
-import random
 import re
 import secrets
-import socket
 import threading
 import time
 import webbrowser
@@ -31,22 +28,22 @@ from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, TaskUnavailableE
 from mooc.export_questions import paper_display_name, paper_exam_id
 from mooc.main import AIMoocHandler, course_units as mooc_units
 from ai.client import AIClient, AIError, AIServiceError
-from core.ai_config import AIConfig
 from ai.runner import AnswerRunner
 from core.api_client import RequestRateLimited
 from core.concurrency import INTERACTIVE_WORKERS
 from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.issue_check import build_issue_check, make_finding, should_report_failure
 from mooc.oauth_login import oauth_login
-from core.settings import DEFAULT_PROFILE_ID, SettingsError, SettingsStore
+from core.settings import SettingsStore
 from core.task_capabilities import task_availability, task_type_label
 from core.task_metrics import completion_with_score, score_text
 from zhs.answer import ZHSAnswerRunner, catalog, exam_entry_check
 from zhs.api import CaptchaRequired, StudyTimeLimit, ZHSApi, ZHSError, course_offers
 from zhs.main import ZHSHandler, course_units as zhs_units
 from zhs.memory import ZhsAnswerMemory
-from zhs.qa import ANSWER_CAP, ASK_PACE, DAILY_ANSWERS, DAILY_ANSWERS_FULL, DAILY_QUESTIONS, QA_PACE, QUESTION_CAP, REFERENCE_ANSWERS, \
-    MAX_QUESTION, QaBridge, _clean_question, answer_questions, publish_questions, qa_room, question_flaw, write_questions
+from web.errors import HttpError, NeedsRetry
+from web.preferences import Preferences
+from web.qa import Qa, answer_options, ask_texts
 from ai.memory import MoocAnswerMemory
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -67,10 +64,6 @@ LABEL = {"study": "自动学习", "review": "每日复习", "answer": "AI 答题
 # Jobs that play course content conflict with each other; answering is separate.
 # Answering the board and asking on it are separate lines, so drafting questions never waits out an answering run.
 GROUP = {"study": "learn", "review": "learn", "answer": "answer", "qa": "qa", "ask": "ask"}
-QA_POSTS = 300  # posts kept per account for the web list
-PEER_ANSWERS = 5  # a question with 5 valid answers earns its asker the point; more from us adds nothing
-PEER_DELAY = 30 * 60  # seconds a classmate's question waits before people here answer it
-PEERS_MARKER = "qa-peers.on"  # present while the person takes part in 站内互答
 # How often the Zhihuishu sign-in centre is touched for everyone signed in (Studia.keep_passport). Its ticket
 # lapses two hours after last use, taking the Q&A board with it; touching it inside that window keeps it.
 KEEPALIVE = 50 * 60
@@ -81,7 +74,6 @@ PASSPORT_TTL = 8 * 3600
 # Set while the sign-in centre says this person's ticket is gone: only a fresh scan brings the Q&A board back, and
 # nothing else tells them (studying carries on), so the page asks for one.
 PASSPORT_LAPSED = "zhs_passport_lapsed"
-DRAFT_TIMEOUT = 300  # reasoning models take one to two minutes to write a single question
 # Running job id -> its Studia app. A job thread is named "studia-job-<id>" and passes that
 # name on to the helper threads it starts, so a log line can be traced back to its job.
 JOBS = {}
@@ -120,17 +112,6 @@ PLATFORMS = {
     "zhs": {"name": "智慧树", "short": "智慧树", "login": "qr", "api": ZHSApi,
             "handler": ZHSHandler, "units": zhs_units, "answer": True, "review": True, "qa": True, "needs_ai": False},
 }
-
-
-class HttpError(Exception):
-    def __init__(self, status, message):
-        super().__init__(message)
-        self.status = status
-
-
-def key_hint(key):
-    key = key or ""
-    return (key[:3] + "…" + key[-4:]) if len(key) > 10 else "已保存"
 
 
 class Platform:
@@ -213,6 +194,8 @@ class Studia:
         # Set while the service shuts down: what was running stays on disk for resume().
         self.closing = False
         self.subscribers = set()
+        self.qa = Qa(self)
+        self.preferences = Preferences(self)
 
     # ------------------------------------------------------------ events
 
@@ -617,6 +600,11 @@ class Studia:
                 return row
         raise HttpError(404, "没有找到这门课程，请刷新课程列表")
 
+    def features(self, platform, row):
+        """course_features for one course, narrowed by the assessment shares read with its score."""
+        shares = (platform.cache.get(("shares", (row.get("zhs") or {}).get("courseId"))) or (0, None))[1]
+        return course_features(platform.id, row, shares)
+
     def _cached(self, platform, key, fresh, load):
         with platform.cache_lock:
             hit = platform.cache.get(key)
@@ -877,7 +865,7 @@ class Studia:
         if kind not in allowed:
             raise HttpError(400, "这个平台暂不支持该操作")
         row = self.find_row(platform, course_id)
-        room = self.qa_room(platform, row) if kind in ("qa", "ask") else None  # reads the score: before the lock
+        room = self.qa.room(platform, row) if kind in ("qa", "ask") else None  # reads the score: before the lock
         shares = (platform.cache.get(("shares", (row.get("zhs") or {}).get("courseId"))) or (0, None))[1]
         if kind in ("review", "qa", "ask"):
             if not course_features(platform.id, row, shares)["qa" if kind == "ask" else kind]:
@@ -898,16 +886,16 @@ class Studia:
                                  for _, item, _ in selected]
                 target = lambda: self._answer(platform, selected, bool(body.get("auto_submit")), job)
             elif kind == "qa":
-                options = _qa_options(body)
+                options = answer_options(body)
                 if not room["answer"]:
                     raise HttpError(400, room["why"]["answer"])
                 options["limit"] = min(options["limit"], room["answer"])
-                target = lambda: self._qa(platform, row, options, job)
+                target = lambda: self.qa.answer(platform, row, options, job)
             elif kind == "ask":
-                texts = _ask_texts(body)
+                texts = ask_texts(body)
                 if len(texts) > room["ask"]:
                     raise HttpError(400, room["why"]["ask"] if not room["ask"] else "今天还能发 %d 条提问，删掉几条再发" % room["ask"])
-                target = lambda: self._ask(platform, row, texts, job)
+                target = lambda: self.qa.ask(platform, row, texts, job)
             else:
                 job["minutes"] = (REVIEW_MINUTES if minutes is None else minutes) if kind == "review" else 0
                 target = lambda: self._study(platform, row, job["minutes"], job)
@@ -1461,279 +1449,6 @@ class Studia:
         finally:
             ai.session.close()
 
-    def _board(self, platform, row):
-        """Open the course's Q&A board, wrapped so what gets posted is remembered for the web list."""
-        z = row.get("zhs") or {}
-        # 共享课带 recruitId；智慧课程只有 classId，问答区 URL 需要两者之一。
-        course_id, recruit_id = z.get("courseId"), z.get("recruitId") or z.get("classId")
-        if not course_id or not recruit_id:
-            raise HttpError(400, "这门课没有可作答的问答区（缺少课程或班级 ID）")
-        record = lambda kind, question, text, post_id, qid=None: self._record_post(
-            course_id, kind, question, text, post_id, qid=qid, recruit=recruit_id)
-        return _Board(QaBridge(self.client(platform).access_token, course_id=course_id, recruit_id=recruit_id), record,
-                      peers=lambda: self.peers(course_id, recruit_id) if self.sharing_qa() else [])
-
-    def _pace(self, job, pace=None):
-        return lambda _interval: job["cancel"].wait(random.uniform(*(pace or QA_PACE)))  # wakes at once on stop
-
-    def _qa(self, platform, row, options, job):
-        """问答区：取题目 → AI 写回答 → 发布。只在平台返回 200 后计数。"""
-        ai = self._ai("请先在设置里添加 AI 模型")
-        limit = options["limit"]
-
-        def event(kind, name, status=""):
-            if kind == "begin":
-                self.progress_event(job, "begin", "问答区答题", total=limit, unit="条")
-            elif kind == "result":
-                self.progress_event(job, "result", name, status=status)
-
-        try:
-            with self._board(platform, row) as board:
-                stats = answer_questions(board, ai, max_answers=0, limit=limit, interval=1,
-                                         state_path=str(Path(self.store.path).parent / "zhs-qa-answers.json"),
-                                         should_stop=job["cancel"].is_set, on_event=event, sleep=self._pace(job),
-                                         voice=zlib.crc32((self.owner or "local").encode()))  # one person, one voice
-            return _tally("回答了 %d 条提问", stats["answered"], stats["failed"])
-        except AuthenticationExpired:
-            # 问答区每次进站都靠登录中心的票据认人，它比业务登录短命；被跳到登录页不等于整个登录失效。
-            # 只停下这个任务，不删登录：真过期了，学习任务会照常发现。
-            raise NeedsRetry(self.board_refused(platform)) from None
-        finally:
-            ai.session.close()
-
-    def _ask(self, platform, row, texts, job):
-        """问答区提问：把用户确认过的提问逐条发布。"""
-        def event(kind, name, status=""):
-            if kind == "begin":
-                self.progress_event(job, "begin", "问答区提问", total=len(texts), unit="条")
-            elif kind == "result":
-                self.progress_event(job, "result", name, status=status)
-
-        try:
-            with self._board(platform, row) as board:
-                stats = publish_questions(board, texts, interval=1, should_stop=job["cancel"].is_set,
-                                          on_event=event, sleep=self._pace(job, ASK_PACE))
-            return _tally("发布了 %d 条提问", stats["published"], stats["failed"])
-        except AuthenticationExpired:
-            raise NeedsRetry(self.board_refused(platform)) from None
-
-    def qa_room(self, platform, row):
-        """How many questions and answers this course can still take: what is left under the caps that score
-        and today's share of the daily limit. The platform counts yesterday's posts by this morning; today's
-        come from our own record."""
-        z = row.get("zhs") or {}
-        today = _beijing_day(time.time())
-        posted = {"ask": 0, "answer": 0}
-        for post in self._posts():
-            if str(post.get("course")) == str(z.get("courseId")) and _beijing_day(post.get("at") or 0) == today:
-                posted[post.get("kind")] = posted.get(post.get("kind"), 0) + 1
-        try:
-            counts = self._cached(platform, ("earned", z.get("courseId")), False,
-                                  lambda: self.client(platform).score_earned(z["courseId"], z["recruitId"]))["qa"]
-        except Exception:  # without the score the daily limit still holds
-            counts = {}
-        counts = counts if isinstance(counts, dict) else {}
-        number = lambda value: value if isinstance(value, (int, float)) else 0
-        valid_questions = number(counts.get("questions"))
-        valid_answers = number(counts.get("answers"))
-        room = {
-            "ask": qa_room(valid_questions, posted["ask"], QUESTION_CAP, DAILY_QUESTIONS),
-            "answer": qa_room(valid_answers, posted["answer"], ANSWER_CAP, DAILY_ANSWERS, after_cap=DAILY_ANSWERS_FULL),
-        }
-        why = {
-            "ask": ("提问数量分已达上限（含今日待统计）；有效提问获得 5 个有效回答仍可加分"
-                    if valid_questions + posted["ask"] >= QUESTION_CAP else "今天问满了，明天再来"),
-            "answer": ("回答数量分已满，今天额外 %d 条已答满，明天再来" % DAILY_ANSWERS_FULL
-                       if valid_answers >= ANSWER_CAP else "今天答满了，明天再来"),
-        }
-        return dict(room, posted=posted, why=why)
-
-    def qa_draft(self, pid, body):
-        """AI drafts new questions for one course, picking up threads its board has barely answered.
-        Nothing is posted: the person reads and edits them, then starts an "ask" job."""
-        platform = self.platform(pid)
-        course_id = str(body.get("course", ""))
-        row = self.find_row(platform, course_id)
-        shares = (platform.cache.get(("shares", (row.get("zhs") or {}).get("courseId"))) or (0, None))[1]
-        if not course_features(platform.id, row, shares)["qa"]:
-            raise HttpError(400, "这门课的考核里没有问答互动分，不用刷问答区")
-        # The page asks for one question at a time and shows each as it comes; the ones it already has
-        # lead the reference list, so the model steers away from them and a repeat is dropped.
-        have = [str(text)[:MAX_QUESTION] for text in body.get("have") or [] if isinstance(text, str)][:5] \
-            if isinstance(body.get("have"), list) else []
-        ai = self._ai("请先在设置里添加 AI 模型", timeout=DRAFT_TIMEOUT)
-        try:
-            try:
-                reference = self._cached(platform, ("qa_reference", course_id), False, lambda: self._reference(platform, row))
-            except AuthenticationExpired:
-                raise HttpError(409, self.board_refused(platform)) from None
-            try:
-                units = self._cached(platform, ("units", course_id), False, lambda: platform.spec["units"](self.client(platform), row))
-            except Exception:  # without the lesson list the model asks about the course as a whole
-                units = []
-            topics = [unit["name"] for chapter in units for unit in chapter.get("units", [])]
-            return {"questions": write_questions(ai, have + reference, 1, course_name=row.get("courseName") or "这门课",
-                                                 topics=topics)}
-        finally:
-            ai.session.close()
-
-    def _reference(self, platform, row):
-        with self._board(platform, row) as board:
-            return [item["content"] for item in board.bridge.questions(max_answers=REFERENCE_ANSWERS, limit=30)]
-
-    def qa_posts(self, pid, course_id):
-        platform = self.platform(pid)
-        z = self.find_row(platform, course_id).get("zhs") or {}
-        row = self.find_row(platform, course_id)
-        mine = [p for p in self._posts() if str(p.get("course")) == str(z.get("courseId"))]
-        return {"posts": mine[-50:][::-1], "room": self.qa_room(platform, row), "peers": self.sharing_qa()}
-
-    # 站内互答 is opt-in both ways: answer classmates' questions first, and let them answer mine. A marker file next
-    # to the person's records, so the site (Hub.peer_questions) can see who takes part without opening their settings.
-    def _peers_marker(self):
-        return Path(self.store.path).parent / PEERS_MARKER
-
-    def sharing_qa(self):
-        return self._peers_marker().exists()
-
-    def set_qa_peers(self, pid, body):
-        self.platform(pid)
-        marker = self._peers_marker()
-        if body.get("on") is True:
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.touch()
-        else:
-            marker.unlink(missing_ok=True)
-        return {"peers": self.sharing_qa()}
-
-    def _posts_path(self):
-        return Path(self.store.path).parent / "zhs-qa-posts.json"
-
-    def _posts(self):
-        try:
-            data = json.loads(self._posts_path().read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return []
-        return data if isinstance(data, list) else []
-
-    def _record_post(self, course_id, kind, question, text, post_id, qid=None, recruit=None):
-        with self.lock:
-            posts = self._posts()
-            # recruit and qid let other people on the site find this class's questions and count who answered them.
-            posts.append({"course": course_id, "recruit": recruit, "kind": kind, "question": question, "text": text,
-                          "id": post_id, "qid": qid, "at": time.time()})
-            path = self._posts_path()
-            temporary = path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(posts[-QA_POSTS:], ensure_ascii=False), encoding="utf-8")
-            os.replace(temporary, path)
-
-    # ------------------------------------------------------------ settings
-
-    def settings(self):
-        models = []
-        for profile in self.store.ai_profiles():
-            config, health = profile.config, self.store.ai_health(profile.config)
-            models.append({"id": profile.id, "provider": config.provider_name, "model": config.model,
-                           "base_url": config.base_url, "key_hint": key_hint(config.api_key), "active": profile.active,
-                           "health": health.get("status") or "", "health_message": health.get("message") or "",
-                           "deletable": profile.id != DEFAULT_PROFILE_ID})
-        return {"models": models, "concurrency": self.store.concurrency(), "pace": self.answer_pace(),
-                "pace_locked": self.pace_locked, "issue_report": self.issue_report(),
-                "issue_report_locked": self.issue_report_locked}
-
-    def _profile(self, profile_id):
-        for profile in self.store.ai_profiles():
-            if profile.id == profile_id:
-                return profile
-        raise HttpError(404, "没有找到这个模型")
-
-    def _config(self, body, previous=None):
-        key = str(body.get("api_key", "")).strip() or (previous.api_key if previous else "")
-        try:
-            config = AIConfig(str(body.get("base_url", "")), str(body.get("model", "")), key,
-                              provider_name=str(body.get("provider_name", "")),
-                              api_format=previous.api_format if previous else "auto")
-        except ValueError as exc:
-            raise HttpError(400, str(exc))
-        if self.public_endpoints_only:
-            public_endpoint(config.base_url)
-        return config
-
-    def add_model(self, body):
-        try:
-            profile_id = self.store.save_ai_profile(self._config(body))
-            if body.get("activate", True):
-                self.store.activate_ai_profile(profile_id)
-        except SettingsError as exc:
-            raise HttpError(400, str(exc))
-        return {"id": profile_id}
-
-    def update_model(self, profile_id, body):
-        profile = self._profile(profile_id)
-        try:
-            self.store.save_ai_profile(self._config(body, profile.config), profile_id)
-        except SettingsError as exc:
-            raise HttpError(400, str(exc))
-        return {"id": profile_id}
-
-    def delete_model(self, profile_id):
-        self._profile(profile_id)
-        try:
-            self.store.delete_ai_profile(profile_id)
-        except SettingsError as exc:
-            raise HttpError(400, str(exc))
-        return {}
-
-    def test_model(self, profile_id):
-        config = self._profile(profile_id).config
-        if self.public_endpoints_only and profile_id != DEFAULT_PROFILE_ID:  # the site's own model is the admin's choice
-            public_endpoint(config.base_url)
-        client = AIClient(replace(config))
-        try:
-            client.check_connection()
-        except AIError as exc:
-            self.store.save_ai_health(config, "error", str(exc))
-            return {"health": "error", "message": str(exc)}
-        finally:
-            client.session.close()
-        self.store.save_ai_health(client.config, "ok", previous_config=config)
-        return {"health": "ok", "message": "连接正常"}
-
-    def activate_model(self, body):
-        try:
-            self.store.activate_ai_profile(str(body.get("id", "")))
-        except (KeyError, SettingsError, ValueError):
-            raise HttpError(404, "没有找到这个模型")
-        return {}
-
-    def save_concurrency(self, body):
-        try:
-            self.store.save_concurrency(body.get("ai"), body.get("study"))
-        except SettingsError as exc:
-            raise HttpError(400, str(exc))
-        return {}
-
-    def save_pace(self, body):
-        if self.pace_locked:
-            raise HttpError(403, "答题节奏由管理员在管理后台设置")
-        try:
-            self.store.save_answer_pace(body.get("pace"))
-        except SettingsError as exc:
-            raise HttpError(400, str(exc))
-        return {}
-
-    def save_issue_report(self, body):
-        if self.issue_report_locked:
-            raise HttpError(403, "适配检查与上报开关由管理员在管理后台设置")
-        enabled = (body or {}).get("enabled")
-        if not isinstance(enabled, bool):
-            raise HttpError(400, "开关参数不正确")
-        try:
-            self.store.save_issue_report(enabled)
-        except SettingsError as exc:
-            raise HttpError(400, str(exc))
-        return {"issue_report": self.issue_report()}
-
     def issue_check_for(self, job_id):
         """Return the server-built sanitized post-task check for a recent job, or None."""
         job_id = str(job_id or "").strip()
@@ -1812,99 +1527,6 @@ def _mooc_catalog(client, row):
     # Papers not checked (closed, attempts used up) still count as handed in when they carry a score.
     return [(course, dict(item, _completion_status=completion_with_score(item, statuses.get(paper_exam_id(item), "unknown"))), category)
             for course, item, category in listed]
-
-
-class NeedsRetry(Exception):
-    """A job stops and waits for the person, without the platform sign-in being dropped."""
-
-
-def _tally(done, count, failed):
-    """A Q&A job's summary: what it did, and failures only when there were some."""
-    return done % count + ("，失败 %d 条" % failed if failed else "")
-
-
-def _qa_number(body, name, default, low, high):
-    value = body.get(name)
-    if value is None or value == "":
-        return default
-    try:
-        value = int(value)
-    except (TypeError, ValueError):
-        raise HttpError(400, "问答区参数 %s 必须是整数" % name)
-    if not low <= value <= high:
-        raise HttpError(400, "问答区参数 %s 要在 %d–%d 之间" % (name, low, high))
-    return value
-
-
-def _beijing_day(stamp):
-    """The platform's day (Beijing time), whatever the server's time zone: daily limits and its morning update follow it."""
-    return time.strftime("%Y-%m-%d", time.gmtime(stamp + 8 * 3600))
-
-
-def _qa_options(body):
-    """问答区答题只让人选一次发几条（1–50）；挑哪些题、隔多久由 _Board 和 QA_PACE 决定。"""
-    return {"limit": _qa_number(body, "limit", 10, 1, 50)}
-
-
-def _ask_texts(body):
-    """要发布的提问：1–5 条，每条清理后按问答区规则检查（question_flaw），不重复。"""
-    raw = body.get("texts")
-    if not isinstance(raw, list) or not 1 <= len(raw) <= 5:
-        raise HttpError(400, "一次发布 1–5 条提问")
-    texts = []
-    for number, item in enumerate(raw, 1):
-        text = _clean_question(item if isinstance(item, str) else "")
-        flaw = question_flaw(text)
-        if flaw:  # the board's own rules: it would be judged invalid or deleted, and the answers under it too
-            raise HttpError(400, "第 %d 条%s" % (number, flaw))
-        if text not in texts:
-            texts.append(text)
-    return texts
-
-
-class _Board:
-    """The Q&A board for one job. Picks questions nobody has answered first, then those with a few
-    answers; remembers each post (question and text) so the web page can list what went out."""
-
-    def __init__(self, bridge, record, peers=lambda: []):
-        self.bridge, self.record, self.peers, self.asked = bridge, record, peers, {}
-
-    def __enter__(self):
-        self.bridge.__enter__()
-        return self
-
-    def __exit__(self, *exc):
-        self.bridge.__exit__(*exc)
-
-    def questions(self, max_answers=0, limit=10, **_):
-        # Classmates on this site first: each of their questions that gets 5 valid answers earns its asker a point,
-        # and it is a real question, not one of the floods the board is full of. Not right after it went up, though:
-        # a ring of accounts answering each other within minutes is exactly what the board cleans out.
-        now = time.time()
-        found = [{"id": q["id"], "content": q["text"], "answers": q["ours"], "at": q["at"] * 1000, "peer": True,
-                  "seen": q.get("replies") or []}
-                 for q in self.peers() if q["ours"] < PEER_ANSWERS and now - q["at"] > PEER_DELAY][:limit]
-        have = {q["id"] for q in found}
-        found += [q for q in self.bridge.questions(max_answers=0, limit=limit) if q["id"] not in have]
-        if len(found) < limit:
-            # Most quiet threads on a busy board are floods or junk that answer_questions passes over;
-            # an ordinary thread with a few answers still scores the same.
-            have = {q["id"] for q in found}
-            found += [q for q in self.bridge.questions(max_answers=5, limit=limit) if q["id"] not in have]
-        self.asked.update((q["id"], q["content"]) for q in found)
-        return found[:limit]
-
-    def publish(self, question_id, text):
-        answer_id = self.bridge.publish(question_id, text)
-        if answer_id:
-            self.record("answer", self.asked.get(question_id, ""), text, answer_id, qid=question_id)
-        return answer_id
-
-    def ask(self, text):
-        question_id = self.bridge.ask(text)
-        if question_id:
-            self.record("ask", text, "", question_id)
-        return question_id
 
 
 def _history_line(event):
@@ -2006,9 +1628,9 @@ ROUTES = [
     ("POST", r"/api/platforms/(\w+)/logout", lambda app, m, q, b: app.logout(m[1])),
     ("GET", r"/api/platforms/(\w+)/courses", lambda app, m, q, b: app.courses(m[1])),
     ("GET", r"/api/platforms/(\w+)/units", lambda app, m, q, b: app.units(m[1], (q.get("course") or [""])[0], (q.get("fresh") or [""])[0] == "1")),
-    ("GET", r"/api/platforms/(\w+)/qa", lambda app, m, q, b: app.qa_posts(m[1], (q.get("course") or [""])[0])),
-    ("POST", r"/api/platforms/(\w+)/qa/peers", lambda app, m, q, b: app.set_qa_peers(m[1], b)),
-    ("POST", r"/api/platforms/(\w+)/qa/draft", lambda app, m, q, b: app.qa_draft(m[1], b)),
+    ("GET", r"/api/platforms/(\w+)/qa", lambda app, m, q, b: app.qa.posts(m[1], (q.get("course") or [""])[0])),
+    ("POST", r"/api/platforms/(\w+)/qa/peers", lambda app, m, q, b: app.qa.set_peers(m[1], b)),
+    ("POST", r"/api/platforms/(\w+)/qa/draft", lambda app, m, q, b: app.qa.draft(m[1], b)),
     ("GET", r"/api/platforms/(\w+)/score", lambda app, m, q, b: app.score(m[1], (q.get("course") or [""])[0], (q.get("fresh") or [""])[0] == "1")),
     ("GET", r"/api/platforms/(\w+)/exam-captcha", lambda app, m, q, b: app.exam_captcha(m[1], (q.get("course") or [""])[0], (q.get("task") or [""])[0])),
     ("POST", r"/api/platforms/(\w+)/exam-captcha", lambda app, m, q, b: app.exam_captcha_check(m[1], b)),
@@ -2019,15 +1641,15 @@ ROUTES = [
     ("POST", r"/api/jobs", lambda app, m, q, b: app.start_job(b)),
     ("POST", r"/api/jobs/stop", lambda app, m, q, b: app.stop_job((b or {}).get("id"))),
     ("POST", r"/api/jobs/(pause|continue|move)", lambda app, m, q, b: app.act_job(m[1], str((b or {}).get("id", "")), b)),
-    ("GET", r"/api/settings", lambda app, m, q, b: app.settings()),
-    ("POST", r"/api/settings/models", lambda app, m, q, b: app.add_model(b)),
-    ("POST", r"/api/settings/models/activate", lambda app, m, q, b: app.activate_model(b)),
-    ("POST", r"/api/settings/models/([\w-]+)", lambda app, m, q, b: app.update_model(m[1], b)),
-    ("POST", r"/api/settings/models/([\w-]+)/delete", lambda app, m, q, b: app.delete_model(m[1])),
-    ("POST", r"/api/settings/models/([\w-]+)/test", lambda app, m, q, b: app.test_model(m[1])),
-    ("POST", r"/api/settings/concurrency", lambda app, m, q, b: app.save_concurrency(b)),
-    ("POST", r"/api/settings/pace", lambda app, m, q, b: app.save_pace(b)),
-    ("POST", r"/api/settings/issue-report", lambda app, m, q, b: app.save_issue_report(b)),
+    ("GET", r"/api/settings", lambda app, m, q, b: app.preferences.public()),
+    ("POST", r"/api/settings/models", lambda app, m, q, b: app.preferences.add_model(b)),
+    ("POST", r"/api/settings/models/activate", lambda app, m, q, b: app.preferences.activate_model(b)),
+    ("POST", r"/api/settings/models/([\w-]+)", lambda app, m, q, b: app.preferences.update_model(m[1], b)),
+    ("POST", r"/api/settings/models/([\w-]+)/delete", lambda app, m, q, b: app.preferences.delete_model(m[1])),
+    ("POST", r"/api/settings/models/([\w-]+)/test", lambda app, m, q, b: app.preferences.test_model(m[1])),
+    ("POST", r"/api/settings/concurrency", lambda app, m, q, b: app.preferences.save_concurrency(b)),
+    ("POST", r"/api/settings/pace", lambda app, m, q, b: app.preferences.save_pace(b)),
+    ("POST", r"/api/settings/issue-report", lambda app, m, q, b: app.preferences.save_issue_report(b)),
 ]
 
 
@@ -2082,23 +1704,6 @@ def static_build():
 STREAMS_PER_PERSON = 6
 STREAMS_LOCK = threading.Lock()
 STREAM_PING = 15  # seconds between pings, and between checks that the session behind a stream still holds
-
-
-def resolve_host(host):
-    return {info[4][0] for info in socket.getaddrinfo(host, None)}
-
-
-def public_endpoint(base_url):
-    """On a shared server a member's model URL must name a public service: not this machine, its LAN or the
-    cloud metadata address, which members could otherwise probe through connection tests and read the answers."""
-    try:
-        addresses = resolve_host(urlsplit(base_url).hostname or "")
-    except (OSError, UnicodeError):
-        raise HttpError(400, "找不到这个 API 地址，请检查域名")
-    for address in addresses:
-        ip = ipaddress.ip_address(address.split("%")[0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
-            raise HttpError(400, "API 地址必须是公网上的服务，不能指向服务器本机或内网")
 
 
 # Files the page names with "?v=<build>": that URL never changes content, so browsers may keep it for good.

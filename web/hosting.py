@@ -39,8 +39,10 @@ from ai.client import AIClient, AIError
 from core.ai_config import AIConfig, DEFAULT_PROVIDER_NAME, default_config
 from core.settings import ANSWER_PACES, SettingsError, SettingsStore
 from web.accounts import EMAIL, AccountError, Accounts, Sessions, Throttle
-from web.server import MAX_JOBS, MAX_PENDING, NOT_HANDLED, PEERS_MARKER, HttpError, Reply, Studia, StudiaServer, _EventLogHandler, drain, \
-    keep_passports, key_hint, make_handler
+from web.preferences import key_hint
+from web.qa import PEERS_MARKER, POSTS_FILE
+from web.server import MAX_JOBS, MAX_PENDING, NOT_HANDLED, HttpError, Reply, Studia, StudiaServer, _EventLogHandler, drain, \
+    keep_passports, make_handler
 
 COOKIE = "studia_session"
 OAUTH_STATE_COOKIE = "studia_oauth_state"
@@ -345,11 +347,11 @@ class Hub:
 
     def peer_questions(self, uid, course_id, recruit_id):
         """Questions the other people on this site asked in the same Zhihuishu class, oldest first, each with how many
-        of us have answered it ("ours"). Read from everyone's post records (Studia._record_post); the questions are
+        of us have answered it ("ours"). Read from everyone's post records (Qa._record_post); the questions are
         public on the board anyway. Only records that name the class count: a question from another class is not on
         this person's board."""
         asked, ours, replies = [], collections.Counter(), collections.defaultdict(list)
-        for path in sorted((self.data / "users").glob("*/zhs-qa-posts.json")):
+        for path in sorted((self.data / "users").glob("*/" + POSTS_FILE)):
             sharing = (path.parent / PEERS_MARKER).exists()  # only those who turned 站内互答 on offer their questions
             try:
                 posts = json.loads(path.read_text(encoding="utf-8"))

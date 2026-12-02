@@ -44,7 +44,7 @@ class HostedServerTest(unittest.TestCase):
         self.port = self.server.server_address[1]
         self.hub = Hub(directory.name, "http://127.0.0.1:%d" % self.port, key=os.urandom(32))
         self.hub.later = lambda fn, *args: fn(*args)  # mail the request doesn't wait for: inline, so tests can read it
-        resolve = patch("web.server.resolve_host", return_value={"93.184.216.34"})  # model hosts: public, without DNS
+        resolve = patch("web.preferences.resolve_host", return_value={"93.184.216.34"})  # model hosts: public, without DNS
         self.resolved = resolve.start()
         self.addCleanup(resolve.stop)
         self.server.RequestHandlerClass = make_handler(HostedAccess(self.hub, self.port))
@@ -480,8 +480,8 @@ class HostedServerTest(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/admin/settings", {"default_model": form}, cookie=token, csrf=csrf)[0], 200)
         def detect(client):
             client.config.api_format = "responses"
-        with patch("web.server.AIClient.check_connection", detect):
-            self.assertEqual(app.test_model(DEFAULT_PROFILE_ID)["health"], "ok")
+        with patch("web.preferences.AIClient.check_connection", detect):
+            self.assertEqual(app.preferences.test_model(DEFAULT_PROFILE_ID)["health"], "ok")
         self.assertEqual(app.store.ai_config().api_format, "responses")
         self.assertEqual(app.store.ai_health(app.store.ai_config())["status"], "ok")
 

@@ -250,7 +250,7 @@ class WebServerTest(unittest.TestCase):
         store = self.app.store
         store.ensure_default_model(AIConfig("https://mochif.com/v1", "gemini-3.8-flash", "test-shared-key"))
         profile_id = store.save_ai_profile(AIConfig("https://api.example.com/v1", "m", "sk-secret-value-1234"))
-        with unittest.mock.patch("web.server.AIClient") as client:
+        with unittest.mock.patch("web.preferences.AIClient") as client:
             client.return_value.check_connection.side_effect = __import__("ai.client", fromlist=["AIError"]).AIError("401")
             status, body = self.request("POST", "/api/settings/models/%s/test" % profile_id)
         self.assertEqual((status, json.loads(body)["health"]), (200, "error"))

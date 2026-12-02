@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 
 from core.auth import AuthenticationExpired
 from core.settings import SettingsStore
-from web.server import INTERRUPTED, JOBS, HttpError, Studia, _qa_options, drain
+from web.qa import answer_options
+from web.server import INTERRUPTED, JOBS, HttpError, Studia, drain
 
 
 class ResumeJobsTest(unittest.TestCase):
@@ -138,10 +139,10 @@ class ResumeJobsTest(unittest.TestCase):
 
     def test_qa_options_are_checked_and_stop_does_not_wait_out_the_interval(self):
         with self.assertRaises(HttpError):
-            _qa_options({"limit": 0})
+            answer_options({"limit": 0})
         with self.assertRaises(HttpError):
-            _qa_options({"limit": "ten"})
-        self.assertEqual(_qa_options({}), {"limit": 10})
+            answer_options({"limit": "ten"})
+        self.assertEqual(answer_options({}), {"limit": 10})
 
         app = self.app()
         app.platforms["zhs"].rows = [{"courseName": "网络课", "zhs": {"kind": "shared", "courseId": "c1", "recruitId": "r1"}}]
@@ -154,7 +155,7 @@ class ResumeJobsTest(unittest.TestCase):
             def publish(self, qid, text): posted.set(); return 100 + qid
 
         app._ai = Mock(return_value=Mock(answer=Mock(return_value={"answer": "这是一段足够长的回答，" * 5})))
-        with patch("web.server.QaBridge", return_value=Board()):
+        with patch("web.qa.QaBridge", return_value=Board()):
             app.start_job({"platform": "zhs", "type": "qa", "course": "shared-c1", "interval": 600})
             self.assertTrue(posted.wait(5))
             started = time.time()
@@ -168,7 +169,7 @@ class ResumeJobsTest(unittest.TestCase):
         app = self.app()
         app.platforms["zhs"].rows = [{"courseName": "网络课", "zhs": {"kind": "shared", "courseId": "c1", "recruitId": "r1"}}]
         app._ai = Mock()
-        with patch("web.server.QaBridge", side_effect=AuthenticationExpired("智慧树登录已过期，请重新扫码")):
+        with patch("web.qa.QaBridge", side_effect=AuthenticationExpired("智慧树登录已过期，请重新扫码")):
             app.start_job({"platform": "zhs", "type": "qa", "course": "shared-c1"})
             drain(5)
         self.assertEqual(app.history[0]["state"], "waiting")

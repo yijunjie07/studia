@@ -725,9 +725,9 @@ class StudiaJobCheckAndHostedFlowTest(unittest.TestCase):
             self.assertIsNone(job_stop.get("issue_check"))
 
             # Turned off via toggle -> no issue_check attached
-            app.save_issue_report({"enabled": False})
+            app.preferences.save_issue_report({"enabled": False})
             self.assertFalse(app.state()["issue_report"])
-            self.assertFalse(app.settings()["issue_report"])
+            self.assertFalse(app.preferences.public()["issue_report"])
             job_off, _ = self._run_stub_job(app, lambda: "学习完成", findings=[finding])
             self.assertIsNone(job_off.get("issue_check"))
 
@@ -750,9 +750,9 @@ class StudiaJobCheckAndHostedFlowTest(unittest.TestCase):
 
             # Hosted user cannot change site-locked toggle via /api/settings/issue-report
             alice_app = hub.app(alice_id)
-            self.assertTrue(alice_app.settings()["issue_report_locked"])
+            self.assertTrue(alice_app.preferences.public()["issue_report_locked"])
             with self.assertRaises(HttpError) as ctx_err:
-                alice_app.save_issue_report({"enabled": False})
+                alice_app.preferences.save_issue_report({"enabled": False})
             self.assertEqual(ctx_err.exception.status, 403)
 
             # Alice finishes a job with an unhandled resource and submits report
