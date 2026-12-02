@@ -54,15 +54,3 @@ class Reporter:
 def child_thread_name(kind):
     """Name a helper thread after the thread starting it, so the web UI can tell which job logged a line."""
     return f"{threading.current_thread().name}/{kind}"
-
-
-def log_callback(callback, message):
-    """Compatibility for injected output callbacks, with no console dependency."""
-    if callback is None:
-        from core.log import Logger
-        Logger("ai.runner").get_log().info(message)
-    else:
-        try:
-            callback(message)
-        except Exception:
-            logging.getLogger(__name__).debug("Log observer failed", exc_info=True)

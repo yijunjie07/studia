@@ -13,7 +13,7 @@ from rich.console import Console
 from terminal import checklist
 from core import task_capabilities as capability
 from terminal import theme
-from ai.runner import AnswerRunner, report_path, write_report
+from mooc.answer import AnswerRunner, report_path, write_report
 from terminal.app import Application
 from mooc.exam_api import ExamError
 from mooc.export_questions import QuizExportHandler

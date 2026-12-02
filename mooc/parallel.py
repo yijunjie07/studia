@@ -5,7 +5,7 @@ import threading
 import time
 
 from ai.client import AIClient, AIError, AIServiceError
-from ai.questions import model_question, prepare_question
+from mooc.questions import model_question, prepare_question
 from core.reporting import child_thread_name
 
 

@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from ai.client import AIResponseError, AIServiceError, AITransientServiceError
-from ai.runner import AnswerRunner
+from mooc.answer import AnswerRunner
 from mooc.exam_api import ExamError
 from terminal.app import Application
 from core.settings import SettingsStore
@@ -28,7 +28,7 @@ class FullyAIAnswerTests(unittest.TestCase):
         self.ai = Mock()
         self.ai.config.model = "model"
         self.ai.answer.return_value = self.good
-        sleep = patch("ai.runner.time.sleep")
+        sleep = patch("mooc.answer.time.sleep")
         sleep.start()
         self.addCleanup(sleep.stop)
 
@@ -129,7 +129,7 @@ class FullyAIAnswerTests(unittest.TestCase):
 
         def expire(_):
             clock.check.side_effect = ExamError("时间已用尽")
-        with patch("ai.runner.time.sleep", side_effect=expire):
+        with patch("mooc.answer.time.sleep", side_effect=expire):
             report = self.run_paper(clock_factory=lambda *args: clock)
         self.assertEqual(report["status"], "error")
         self.assertEqual(self.ai.answer.call_count, 1)

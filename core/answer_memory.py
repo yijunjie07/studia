@@ -1,7 +1,7 @@
 """答案记忆：记住平台判定过的答案，同一门课再遇到时优先复用或避开。
 
 这里只管存取；题目怎么认（key）、答案顺序算不算数（ordered）由各平台的子类决定：
-智慧树在 zhs/memory.py，智慧职教在 ai/memory.py。"""
+智慧树在 zhs/memory.py，智慧职教在 mooc/memory.py。"""
 from __future__ import annotations
 
 import json

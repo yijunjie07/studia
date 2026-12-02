@@ -71,7 +71,7 @@ class AIHealthTests(unittest.TestCase):
         self.assertIn('失败', self.app.ai_status_text(self.config))
 
     def test_service_failure_mid_paper_stops_without_manual_review_or_submission(self):
-        from ai.runner import AnswerRunner
+        from mooc.answer import AnswerRunner
         from tests.test_ai import question, FakeClock
         api = Mock(user_id='user')
         api.records.return_value = []

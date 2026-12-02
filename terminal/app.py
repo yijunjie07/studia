@@ -16,8 +16,8 @@ from zhs.memory import ZhsAnswerMemory
 from zhs.login import qr_login
 from mooc.oauth_login import oauth_login
 from ai.client import AIClient, AIError
-from ai.memory import MoocAnswerMemory
-from ai.runner import AnswerRunner
+from mooc.memory import MoocAnswerMemory
+from mooc.answer import AnswerRunner
 from core.reporting import Reporter
 from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.concurrency import INTERACTIVE_WORKERS

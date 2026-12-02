@@ -1,7 +1,7 @@
 """Human answers are converted to the same typed values the AI path produces."""
 import unittest
 
-from ai.questions import manual_answer_value, prepare_question, question_fingerprint
+from mooc.questions import manual_answer_value, prepare_question, question_fingerprint
 from tests.test_ai import question
 
 

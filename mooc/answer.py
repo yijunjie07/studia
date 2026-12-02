@@ -18,15 +18,26 @@ from core.observability.events import record_paper_summary
 from core.observability.findings import MAX_FINDINGS, make_finding, normalize_evidence
 from core.observability.redact import snapshot
 from core.text import clean_html_text
-from core.reporting import Reporter, child_thread_name, log_callback
-from ai.memory import learn as learn_answers, remembered_value, scope as answer_scope
+from core.reporting import Reporter, child_thread_name
+from mooc.memory import learn as learn_answers, remembered_value, scope as answer_scope
 from ai.client import AIError, AIServiceError
-from ai.concurrency import ParallelAnswers, prepared_items
+from mooc.parallel import ParallelAnswers, prepared_items
 from core.concurrency import validate_workers
-from ai.questions import answer_record, model_question, question_fingerprint
+from mooc.questions import answer_record, model_question, question_fingerprint
 from core.task_capabilities import task_availability, task_type_label
 
 logger = Logger(__name__).get_log()
+
+
+def log_callback(callback, message):
+    """Send a progress line to the injected output callback, or to this module's log when there is none."""
+    if callback is None:
+        logger.info(message)
+    else:
+        try:
+            callback(message)
+        except Exception:
+            logger.debug("Log observer failed", exc_info=True)
 
 
 class _PaperExamError(ExamError):
@@ -340,7 +351,7 @@ class AnswerRunner:
         self.service_cooldown_until = 0.0
         self.manual_answer = manual_answer
         self.confirm_submit = confirm_submit
-        # Standard answers the platform revealed for submitted attempts (ai.memory).
+        # Standard answers the platform revealed for submitted attempts (mooc.memory).
         self.memory = memory
         self.learned = set()
 

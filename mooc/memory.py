@@ -12,7 +12,7 @@ import hashlib
 import json
 import re
 
-from ai.questions import prepare_question
+from mooc.questions import prepare_question
 from core.answer_memory import AnswerMemory, DatabaseAnswerMemory
 
 JUDGEMENT = {"1": "正确", "0": "错误"}

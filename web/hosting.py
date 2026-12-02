@@ -34,7 +34,7 @@ from core.log import Logger
 from core.observability.storage import AuditLog, export_logs
 from mooc.oauth_login import SSO_AUTH_URL, SSO_SOURCE
 from zhs.memory import ZhsDatabaseAnswerMemory
-from ai.memory import MoocDatabaseAnswerMemory
+from mooc.memory import MoocDatabaseAnswerMemory
 from ai.client import AIClient, AIError
 from core.ai_config import AIConfig, DEFAULT_PROVIDER_NAME, default_config
 from core.settings import ANSWER_PACES, SettingsError, SettingsStore
@@ -285,7 +285,7 @@ class Hub:
         # Answers the platform has judged, shared by every user: one user's graded paper
         # spares everyone else the AI call (and the wrong answer) next time.
         self.memory = ZhsDatabaseAnswerMemory(self.accounts.path)
-        # MOOC answers are only shared within the same course offering and paper (ai.memory).
+        # MOOC answers are only shared within the same course offering and paper (mooc.memory).
         self.mooc_memory = MoocDatabaseAnswerMemory(self.accounts.path)
         for legacy in sorted((self.data / "users").glob("*/zhs-answers.json")):
             try:

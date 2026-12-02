@@ -22,7 +22,7 @@ from rich.text import Text
 from terminal import theme
 from terminal.name_animation import NameAnimation, terminal_color_depth
 from core.reporting import ProgressEvent
-from ai.questions import manual_answer_value
+from mooc.questions import manual_answer_value
 
 _active_ui = ContextVar("active_terminal_ui", default=None)
 

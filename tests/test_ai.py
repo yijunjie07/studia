@@ -13,8 +13,8 @@ import requests
 from ai.client import AIClient, AIError, AIResponseError
 from core.ai_config import AIConfig
 from terminal.ui import prompt_ai_config
-from ai.questions import answer_record, prepare_question
-from ai.runner import AnswerRunner, AttemptClock, report_path
+from mooc.questions import answer_record, prepare_question
+from mooc.answer import AnswerRunner, AttemptClock, report_path
 from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, checked_list
 
 
@@ -409,7 +409,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(findings[0]["evidence"]["stage"], "submit")
 
     def test_run_paper_emits_record_paper_summary_info_log(self):
-        with self.assertLogs("ai.runner", "INFO") as captured:
+        with self.assertLogs("mooc.answer", "INFO") as captured:
             report = self.run_paper()
         self.assertEqual(report["status"], "submitted")
         lines = [line for line in captured.output if "汇总：" in line]
@@ -429,7 +429,7 @@ class WorkflowTests(unittest.TestCase):
         ]
         self.ai.guess.return_value = {"answer": "B", "confidence": 0.3, "explanation": "guess"}
         runner = AnswerRunner(self.api, self.ai, self.temp.name, auto_submit=True, output=Mock(), clock_factory=FakeClock)
-        with patch("ai.runner.time.sleep", return_value=None), self.assertLogs("ai.runner", "INFO") as captured:
+        with patch("mooc.answer.time.sleep", return_value=None), self.assertLogs("mooc.answer", "INFO") as captured:
             report = runner.run_paper(self.course, {"id": "exam-metrics", "name": "统计测试"}, 3)
         self.assertEqual(report["status"], "submitted")
         lines = [line for line in captured.output if "汇总：" in line]

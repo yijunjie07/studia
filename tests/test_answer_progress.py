@@ -8,7 +8,7 @@ from rich.console import Console
 from terminal import theme
 
 from ai.client import AIResponseError
-from ai.runner import AnswerRunner
+from mooc.answer import AnswerRunner
 from core.reporting import ProgressEvent
 from tests.test_ai import FakeClock, question
 from terminal.ui import TerminalUI
@@ -34,7 +34,7 @@ class AnswerProgressTests(unittest.TestCase):
         runner = AnswerRunner(self.api, self.ai, self.temp.name, auto_submit=True,
                               clock_factory=FakeClock, output=Mock(),
                               on_progress=self.events.append)
-        with patch('ai.runner.time.sleep'):
+        with patch('mooc.answer.time.sleep'):
             return runner.run_paper({'id': 'ci', 'courseId': 'c'}, {'id': 'exam'}, 3)
 
     def test_questions_advance_after_answers_and_submission_has_separate_stages(self):

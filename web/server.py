@@ -23,7 +23,7 @@ import core.log
 from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, TaskUnavailableError
 from mooc.export_questions import paper_display_name
 from ai.client import AIClient, AIError, AIServiceError
-from ai.runner import AnswerRunner
+from mooc.answer import AnswerRunner
 from core.api_client import RequestRateLimited
 from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.issue_check import build_issue_check, make_finding, should_report_failure
@@ -40,7 +40,7 @@ from web.login import PASSPORT_LAPSED, Login
 from web.platforms import PLATFORMS, Platform, course_features
 from web.preferences import Preferences
 from web.qa import Qa, answer_options, ask_texts
-from ai.memory import MoocAnswerMemory
+from mooc.memory import MoocAnswerMemory
 
 STATIC = Path(__file__).resolve().parent / "static"
 REVIEW_MINUTES = 30

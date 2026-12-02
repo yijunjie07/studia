@@ -10,8 +10,8 @@ from unittest.mock import Mock, patch
 
 from ai.client import AIClient, AITransientServiceError
 from core.ai_config import AIConfig
-from ai.concurrency import ParallelAnswers, prepared_questions
-from ai.runner import AnswerRunner, write_report
+from mooc.parallel import ParallelAnswers, prepared_questions
+from mooc.answer import AnswerRunner, write_report
 from mooc.exam_api import ExamError
 from tests.test_ai import FakeClock, question
 from tests.test_ai_retry import response
@@ -74,7 +74,7 @@ class AIConcurrencyTests(unittest.TestCase):
             self.assertEqual(threading.get_ident(), self.owner)
             write_report(path, report)
         with patch('ai.client.requests.Session', side_effect=transport.session), \
-                patch('ai.runner.write_report', side_effect=save):
+                patch('mooc.answer.write_report', side_effect=save):
             return runner.run_paper({'id': 'ci', 'courseId': 'c'}, {'id': 'exam'}, 3)
 
     def test_real_overlap_respects_two_and_eight_worker_caps_and_submits_once(self):
@@ -312,7 +312,7 @@ class AIConcurrencyTests(unittest.TestCase):
                 pool = ParallelAnswers(self.ai, questions, 2, Mock())
                 try:
                     with patch('ai.client.requests.Session', side_effect=transport.session), \
-                            patch('ai.concurrency.time.monotonic', side_effect=lambda: now[0]), \
+                            patch('mooc.parallel.time.monotonic', side_effect=lambda: now[0]), \
                             patch.object(pool.stopped, 'wait', side_effect=advance):
                         with self.assertRaises(AITransientServiceError) as exhausted:
                             pool._generate(questions[0])

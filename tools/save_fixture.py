@@ -27,7 +27,7 @@ _WORD = re.compile(r"[A-Za-z]{2,}")
 
 def replay(fx):
     """Feed a fixture to the parser it names; returns what it prepared, raises what it raised."""
-    from ai.concurrency import prepared_items
+    from mooc.parallel import prepared_items
     from zhs.answer import prepare, prepare_shared_items
 
     parser, question = fx["parser"], fx["question"]

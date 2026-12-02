@@ -8,7 +8,7 @@ import requests
 
 from ai.client import AIClient, AIResponseError, AIServiceError, AITransientServiceError
 from core.ai_config import AIConfig
-from ai.runner import AnswerRunner
+from mooc.answer import AnswerRunner
 from tests.test_ai import FakeClock, question
 
 
@@ -170,7 +170,7 @@ class ProtocolTests(unittest.TestCase):
         api.paper.return_value = {'questions': [question()],
                                   'taskExamRecord': {'id': 'task', 'status': 0}}
         api.verify_submitted.return_value = True
-        with tempfile.TemporaryDirectory() as directory, patch('ai.runner.time.sleep'):
+        with tempfile.TemporaryDirectory() as directory, patch('mooc.answer.time.sleep'):
             runner = AnswerRunner(api, client, directory, auto_submit=True,
                                   output=Mock(), clock_factory=FakeClock)
             result = runner.run_paper({'id': 'ci', 'courseId': 'c'}, {'id': 'exam'}, 3)

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from mooc.exam_api import ExamError
-from ai.runner import AnswerRunner
+from mooc.answer import AnswerRunner
 from core.study import run_resources
 from core.reporting import Reporter
 from tests.test_ai import FakeClock, question
@@ -42,7 +42,7 @@ class TaskSchedulingTests(unittest.TestCase):
             observations.append((len(report['answers']), completed))
             return self.ai.answer.return_value
         self.ai.answer.side_effect = answer
-        with patch('ai.runner.time.sleep') as sleep:
+        with patch('mooc.answer.time.sleep') as sleep:
             result = self.run_paper(clock_factory=FakeClock)
         self.assertEqual(result['status'], 'preview')
         self.assertEqual(observations, [(0, 0), (1, 1), (2, 2)])
@@ -50,7 +50,7 @@ class TaskSchedulingTests(unittest.TestCase):
 
     def test_single_question_has_no_inter_task_pause(self):
         self.api.paper.return_value['questions'] = [question()]
-        with patch('ai.runner.time.sleep') as sleep:
+        with patch('mooc.answer.time.sleep') as sleep:
             self.assertEqual(self.run_paper(clock_factory=FakeClock)['status'], 'preview')
         sleep.assert_not_called()
 
@@ -58,7 +58,7 @@ class TaskSchedulingTests(unittest.TestCase):
         self.ai.answer.side_effect = [
             {'answer': 'A', 'confidence': .1, 'explanation': 'unsure'},
             self.ai.answer.return_value, self.ai.answer.return_value]
-        with patch('ai.runner.time.sleep') as sleep:
+        with patch('mooc.answer.time.sleep') as sleep:
             result = self.run_paper(auto_submit=True, clock_factory=FakeClock)
         self.assertEqual(result['status'], 'submitted')
         self.assertEqual([row['answer'] for row in result['answers']], ['A', 'A', 'A'])
@@ -139,7 +139,7 @@ class TaskSchedulingTests(unittest.TestCase):
     def test_one_question_papers_have_no_added_pause(self):
         self.api.paper.return_value['questions'] = [question()]
         runner = AnswerRunner(self.api, self.ai, self.temp.name, clock_factory=FakeClock)
-        with patch('ai.runner.time.sleep') as sleep:
+        with patch('mooc.answer.time.sleep') as sleep:
             for paper in ('first', 'second'):
                 result = runner.run_paper({'id': 'ci', 'courseId': 'c'}, {'id': paper}, 3)
                 self.assertEqual(result['status'], 'preview')

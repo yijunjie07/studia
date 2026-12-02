@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from rich.console import Console
 from mooc import exam_api
 from mooc.exam_api import ExamAPI, ExamError
-from ai.runner import AnswerRunner, AttemptClock, report_path
+from mooc.answer import AnswerRunner, AttemptClock, report_path
 from terminal.app import Application
 from core.reporting import ProgressEvent
 from core.settings import SettingsStore

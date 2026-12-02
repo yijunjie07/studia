@@ -9,7 +9,7 @@ from rich.console import Console
 
 from terminal import theme
 from terminal.app import Application
-from ai.runner import AnswerRunner
+from mooc.answer import AnswerRunner
 from mooc.exam_api import ExamError
 from mooc.export_questions import QuizExportHandler
 from core.settings import SettingsStore

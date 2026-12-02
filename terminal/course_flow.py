@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from mooc.export_questions import QuizExportHandler, paper_exam_id
-from ai.runner import report_path
+from mooc.answer import report_path
 from terminal.ui import Back, Cancelled
 
 REVIEW_MINUTES = 30

@@ -8,8 +8,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LAYER = {"core": 0, "ai": 1, "mooc": 2, "zhs": 2, "terminal": 3, "web": 3, "tools": 4}
-# MOOC's paper workflow still lives in ai/; it belongs in mooc/.
-KNOWN = {("ai/runner.py", "mooc")}
 
 
 def imported_packages(path):
@@ -33,13 +31,9 @@ class LayeringTest(unittest.TestCase):
             for path in sorted((ROOT / package).rglob("*.py")):
                 where = path.relative_to(ROOT).as_posix()
                 for target in sorted(set(imported_packages(path))):
-                    if target != package and LAYER[target] >= layer and (where, target) not in KNOWN:
+                    if target != package and LAYER[target] >= layer:
                         wrong.append("%s imports %s" % (where, target))
         self.assertEqual(wrong, [])
-
-    def test_known_exceptions_are_still_needed(self):
-        for where, target in KNOWN:
-            self.assertIn(target, set(imported_packages(ROOT / where)), "%s no longer imports %s" % (where, target))
 
 
 if __name__ == "__main__":

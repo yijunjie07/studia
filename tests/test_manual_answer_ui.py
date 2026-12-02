@@ -5,8 +5,8 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
-from ai.questions import prepare_question
-from ai.runner import AnswerRunner
+from mooc.questions import prepare_question
+from mooc.answer import AnswerRunner
 from rich.console import Console
 from terminal import theme
 from tests.test_ai import FakeClock, question
@@ -162,7 +162,7 @@ class LiveHandoffTests(unittest.TestCase):
         view, output = ManualPromptTests().make_view(["B", "y"])
         runner = AnswerRunner(api, ai, temp.name, auto_submit=True, clock_factory=FakeClock, output=Mock(),
                               manual_answer=view.manual_answer, confirm_submit=view.confirm_submit)
-        with patch("ai.runner.time.sleep"):
+        with patch("mooc.answer.time.sleep"):
             report = None
             try:
                 with view.activity("AI 答题"):

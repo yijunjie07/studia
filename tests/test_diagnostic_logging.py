@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import core.log
-from ai.runner import AnswerRunner
+from mooc.answer import AnswerRunner
 from core.api_client import BaseAPIClient
 from core.study import check_study_response, run_resources
 from mooc.activities import CourseActivities
@@ -319,7 +319,7 @@ class MoocDiagnosticLoggingTest(unittest.TestCase):
         ai.config = Mock(model="test-model")
         with tempfile.TemporaryDirectory() as directory:
             runner = AnswerRunner(api, ai, output_dir=directory, auto_submit=True)
-            log, handler = _capture("ai.runner")
+            log, handler = _capture("mooc.answer")
             try:
                 report = runner.run_paper(
                     {"id": "ci1", "courseId": "c1", "courseName": "Python程序设计"},

@@ -10,8 +10,8 @@ from unittest.mock import Mock, patch
 
 from ai.client import AIClient, AIServiceError
 from core.ai_config import AIConfig
-from ai.questions import answer_record, model_question, prepare_question, question_fingerprint
-from ai.runner import AnswerRunner, report_path
+from mooc.questions import answer_record, model_question, prepare_question, question_fingerprint
+from mooc.answer import AnswerRunner, report_path
 from mooc.exam_api import ExamError, ExamServiceError
 from terminal.app import Application
 from rich.console import Console
@@ -37,7 +37,7 @@ class RunnerMixin:
         self.ai.answer.return_value = {"answer": "A", "confidence": .9, "explanation": "ok"}
         # Asked for a best guess, this model still has nothing: the paper then waits for a person.
         self.ai.guess.return_value = {"answer": None, "confidence": .1, "explanation": "缺少材料"}
-        sleep = patch("ai.runner.time.sleep")
+        sleep = patch("mooc.answer.time.sleep")
         sleep.start()
         self.addCleanup(sleep.stop)
 
@@ -65,7 +65,7 @@ class RunnerMixin:
                 "options": model_question(prepared)["options"],
                 "answer": answer, "record": answer_record(prepared, answer), "source": source}
         if fingerprint:
-            from ai.questions import question_fingerprint
+            from mooc.questions import question_fingerprint
             item["question_fingerprint"] = question_fingerprint(prepared)
         else:
             item["record"]["paperId"] = str(position)
@@ -485,7 +485,7 @@ class ConfirmCancelTests(unittest.TestCase):
         self.ai = Mock()
         self.ai.config.model = "model"
         self.ai.guess.return_value = {"answer": None, "confidence": .1, "explanation": "缺少材料"}
-        sleep = patch("ai.runner.time.sleep")
+        sleep = patch("mooc.answer.time.sleep")
         sleep.start()
         self.addCleanup(sleep.stop)
 
@@ -639,7 +639,7 @@ class PreseedTests(RunnerMixin, unittest.TestCase):
         runner = AnswerRunner(self.api, self.ai_client(), self.temp.name, clock_factory=FakeClock,
                               output=Mock(), max_workers=workers, **options)
         # Any dispatch of a cached question reaches this patched worker client.
-        with patch("ai.concurrency.AIClient") as client:
+        with patch("mooc.parallel.AIClient") as client:
             report = runner.run_paper(self.course, self.item, 3)
         return report, client
 
@@ -739,7 +739,7 @@ class PreseedTests(RunnerMixin, unittest.TestCase):
         worker.return_value.answer.side_effect = AIServiceError("HTTP 401")
         runner = AnswerRunner(self.api, self.ai_client(), self.temp.name, auto_submit=False,
                               clock_factory=FakeClock, output=Mock(), max_workers=2)
-        with patch("ai.concurrency.AIClient", return_value=worker.return_value):
+        with patch("mooc.parallel.AIClient", return_value=worker.return_value):
             report = runner.run_paper(self.course, self.item, 3)
         self.assertEqual(report["status"], "ai_error")
         saved = self.saved_report()
@@ -807,7 +807,7 @@ class PendingResumeTests(RunnerMixin, unittest.TestCase):
                                       clock_factory=FakeClock, output=Mock(), max_workers=workers,
                                       manual_answer=lambda q, reason: prompts.append((q, reason)) or "B",
                                       confirm_submit=Mock(return_value=True))
-                with patch("ai.concurrency.AIClient") as client:
+                with patch("mooc.parallel.AIClient") as client:
                     client.return_value.answer.side_effect = AssertionError(
                         "the pending row must not be regenerated")
                     report = runner.run_paper(self.course, self.item, 3)

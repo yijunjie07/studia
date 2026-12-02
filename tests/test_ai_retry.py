@@ -8,7 +8,7 @@ import requests
 
 from ai.client import AIClient
 from core.ai_config import AIConfig
-from ai.runner import AnswerRunner
+from mooc.answer import AnswerRunner
 from mooc.exam_api import ExamError
 from tests.test_ai import FakeClock, question
 
@@ -34,7 +34,7 @@ class QuestionRetryTests(unittest.TestCase):
         self.session = Mock()
         self.ai = AIClient(AIConfig("https://example.org/v1", "model", "secret"), self.session)
         self.output = Mock()
-        sleep_patch = patch("ai.runner.time.sleep")
+        sleep_patch = patch("mooc.answer.time.sleep")
         self.sleep = sleep_patch.start()
         self.addCleanup(sleep_patch.stop)
 
@@ -142,7 +142,7 @@ class QuestionRetryTests(unittest.TestCase):
             return replies.pop(0)
         self.session.post.side_effect = request
         self.sleep.side_effect = lambda delay: now.__setitem__(0, now[0] + delay)
-        with patch('ai.runner.time.monotonic', side_effect=lambda: now[0]):
+        with patch('mooc.answer.time.monotonic', side_effect=lambda: now[0]):
             runner = AnswerRunner(self.api, self.ai, self.temp.name, clock_factory=FakeClock)
             report = runner.run_paper({'id': 'ci', 'courseId': 'c'}, {'id': 'exam'}, 3)
         self.assertEqual(report['status'], 'ai_error')
@@ -166,7 +166,7 @@ class QuestionRetryTests(unittest.TestCase):
                 runner = AnswerRunner(self.api, self.ai, self.temp.name)
                 if carried:
                     runner.service_cooldown_until = 300
-                with patch('ai.runner.time.monotonic', side_effect=lambda: now[0]):
+                with patch('mooc.answer.time.monotonic', side_effect=lambda: now[0]):
                     with self.assertRaises(ExamError):
                         runner.answer_question({'title': 'test'}, Clock())
                 self.assertLessEqual(now[0], 10.25)

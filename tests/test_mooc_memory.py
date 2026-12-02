@@ -5,9 +5,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from ai.memory import MoocAnswerMemory, MoocDatabaseAnswerMemory, learn, remembered_value, standard_texts
-from ai.questions import prepare_question
-from ai.runner import AnswerRunner
+from mooc.memory import MoocAnswerMemory, MoocDatabaseAnswerMemory, learn, remembered_value, standard_texts
+from mooc.questions import prepare_question
+from mooc.answer import AnswerRunner
 from tests.test_ai import FakeClock
 
 COURSE = {"id": "ci", "courseId": "c"}
@@ -67,7 +67,7 @@ class LearnAndReuseTests(unittest.TestCase):
         ai.config.model = "m"
         memory = MoocDatabaseAnswerMemory(self.dir / "studia.db")
         runner = AnswerRunner(self.api, ai, str(self.dir / "reports"), clock_factory=FakeClock, memory=memory)
-        with patch("ai.runner.time.sleep"):
+        with patch("mooc.answer.time.sleep"):
             report = runner.run_paper(COURSE, {"id": "exam"}, 1)
         ai.answer.assert_not_called()
         self.assertEqual(report["status"], "preview")
@@ -86,7 +86,7 @@ class LearnAndReuseTests(unittest.TestCase):
         ai.answer.return_value = {"answer": "C", "confidence": .9, "explanation": ""}
         runner = AnswerRunner(self.api, ai, str(self.dir / "reports"), clock_factory=FakeClock,
                               memory=MoocAnswerMemory(self.dir / "m.json"))
-        with patch("ai.runner.time.sleep"):
+        with patch("mooc.answer.time.sleep"):
             self.assertEqual(runner.run_paper(COURSE, {"id": "exam"}, 1)["status"], "preview")
         ai.answer.assert_called_once()
 
