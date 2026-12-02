@@ -83,7 +83,7 @@ class CourseFeaturesTest(unittest.TestCase):
         platform.client = Mock()
         platform.client.my_course_list.return_value = {"rows": [SHARED, MOOC_LIKE, AI]}
         platform.client.score_shares.side_effect = lambda cid, rid: EARNS if cid == 1000091138 else NEITHER
-        courses = {c["id"]: c for c in app.courses("zhs")["courses"]}
+        courses = {c["id"]: c for c in app.courses.list("zhs")["courses"]}
         self.assertEqual(courses["shared-1000091138"]["features"]["qa"], True)
         self.assertEqual(courses["shared-1000153421"]["shares"], NEITHER)
         self.assertEqual(courses["shared-1000153421"]["features"]["review"], False)
@@ -102,7 +102,7 @@ class CourseFeaturesTest(unittest.TestCase):
         platform.client = Mock()
         platform.client.my_course_list.return_value = {"rows": [SHARED]}
         platform.client.score_shares.side_effect = RuntimeError("timeout")
-        (course,) = app.courses("zhs")["courses"]
+        (course,) = app.courses.list("zhs")["courses"]
         self.assertEqual((course["shares"], course["features"]["review"]), (None, True))
 
 

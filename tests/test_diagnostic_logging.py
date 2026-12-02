@@ -13,6 +13,7 @@ from core.study import check_study_response, run_resources
 from mooc.activities import CourseActivities
 from mooc.exam_api import ExamAPI, ExamError
 from mooc.main import AIMoocHandler
+from web.courses import Courses
 from web.exam_entry import ExamEntry
 from web.platforms import Platform
 from web.server import JOBS, Studia
@@ -96,7 +97,7 @@ class RequestAndJobContextLoggingTest(unittest.TestCase):
         app.closing = False
         app.publish = lambda event: None
         app.job_limit = lambda: 2
-        app._forget = lambda platform, cid: None
+        app.courses = Mock()
         app.save_sessions = lambda platform=None: None
 
         job = {
@@ -137,6 +138,7 @@ class RequestAndJobContextLoggingTest(unittest.TestCase):
         app.owner = "alice"
         app.lock = threading.RLock()
         app.client = lambda platform: Mock()
+        app.courses = Courses(app)
         platform = Platform("mooc")
         row = {"courseName": "职业素养", "courseId": "c1", "id": "ci1"}
         attachment_item = {
@@ -150,10 +152,10 @@ class RequestAndJobContextLoggingTest(unittest.TestCase):
             "fileUploadRequired": True,
             "_completion_status": "not_started",
         }
-        log, handler = _capture("web.server", logging.INFO)
+        log, handler = _capture("web.courses", logging.INFO)
         try:
-            with patch("web.server._mooc_catalog", return_value=[(row, attachment_item, 1)]):
-                app._read_tasks(platform, row)
+            with patch("web.courses._mooc_catalog", return_value=[(row, attachment_item, 1)]):
+                app.courses._read_tasks(platform, row)
         finally:
             log.removeHandler(handler)
 

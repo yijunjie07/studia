@@ -12,7 +12,8 @@ from core.auth import PlatformUnavailable
 from core.reporting import ProgressEvent
 from core.settings import SettingsStore
 from web.platforms import PLATFORMS
-from web.server import HttpError, LocalAccess, Studia, StudiaServer, _course, make_handler
+from web.courses import _course
+from web.server import HttpError, LocalAccess, Studia, StudiaServer, make_handler
 
 
 class WebServerTest(unittest.TestCase):
@@ -267,7 +268,7 @@ class WebServerTest(unittest.TestCase):
         platform.rows, platform.client = [row], Mock()
         entries = [(row, {"id": "e/1", "name": "第一单元作业", "score": 92, "_completion_status": "submitted"}, 1),
                    (row, {"id": "q2", "title": "随堂测验", "score": None, "_completion_status": "not_started"}, 3)]
-        with unittest.mock.patch("web.server._mooc_catalog", return_value=entries):
+        with unittest.mock.patch("web.courses._mooc_catalog", return_value=entries):
             status, body = self.request("GET", "/api/platforms/mooc/tasks?course=c1")
         tasks = json.loads(body)["tasks"]
         self.assertEqual(status, 200)
@@ -338,7 +339,7 @@ class WebServerTest(unittest.TestCase):
             reads.append(1)
             return [(row, dict(waiting) if len(reads) == 1 else {"id": "e1", "name": "期末考试"}, 2)]
 
-        with unittest.mock.patch("web.server._mooc_catalog", side_effect=catalog):
+        with unittest.mock.patch("web.courses._mooc_catalog", side_effect=catalog):
             first = json.loads(self.request("GET", "/api/platforms/mooc/tasks?course=c1")[1])["tasks"][0]
             self.assertEqual((first["available"], first["waiting"]), (False, True))
             self.request("GET", "/api/platforms/mooc/tasks?course=c1")
@@ -457,7 +458,7 @@ class WebServerTest(unittest.TestCase):
             reads.append(1)
             return [(row, {"id": "e%d" % len(reads), "name": "作业"}, 1)]
 
-        with unittest.mock.patch("web.server._mooc_catalog", side_effect=catalog):
+        with unittest.mock.patch("web.courses._mooc_catalog", side_effect=catalog):
             self.request("GET", "/api/platforms/mooc/tasks?course=c1")
             self.request("GET", "/api/platforms/mooc/tasks?course=c1")
             self.assertEqual(len(reads), 1)
@@ -474,13 +475,13 @@ class WebServerTest(unittest.TestCase):
             return "0 分"
 
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(self.app._cached, platform, ("tasks", "c1"), False, before_the_paper)
+            pending = pool.submit(self.app.courses.cached, platform, ("tasks", "c1"), False, before_the_paper)
             self.assertTrue(entered.wait(2))
-            self.app._forget(platform, "c1")
+            self.app.courses.forget(platform, "c1")
             release.set()
             self.assertEqual(pending.result(), "0 分")
         self.assertNotIn(("tasks", "c1"), platform.cache)
-        self.assertEqual(self.app._cached(platform, ("tasks", "c1"), False, lambda: "92 分"), "92 分")
+        self.assertEqual(self.app.courses.cached(platform, ("tasks", "c1"), False, lambda: "92 分"), "92 分")
         self.assertEqual(platform.cache[("tasks", "c1")][1], "92 分")
 
     def test_settings_never_return_full_api_key(self):

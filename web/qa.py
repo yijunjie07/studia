@@ -182,7 +182,7 @@ class Qa:
             if str(post.get("course")) == str(z.get("courseId")) and _beijing_day(post.get("at") or 0) == today:
                 posted[post.get("kind")] = posted.get(post.get("kind"), 0) + 1
         try:
-            counts = self.app._cached(platform, ("earned", z.get("courseId")), False,
+            counts = self.app.courses.cached(platform, ("earned", z.get("courseId")), False,
                                   lambda: self.app.client(platform).score_earned(z["courseId"], z["recruitId"]))["qa"]
         except Exception:  # without the score the daily limit still holds
             counts = {}
@@ -207,8 +207,8 @@ class Qa:
         Nothing is posted: the person reads and edits them, then starts an "ask" job."""
         platform = self.app.platform(pid)
         course_id = str(body.get("course", ""))
-        row = self.app.find_row(platform, course_id)
-        if not self.app.features(platform, row)["qa"]:
+        row = self.app.courses.find_row(platform, course_id)
+        if not self.app.courses.features(platform, row)["qa"]:
             raise HttpError(400, "这门课的考核里没有问答互动分，不用刷问答区")
         # The page asks for one question at a time and shows each as it comes; the ones it already has
         # lead the reference list, so the model steers away from them and a repeat is dropped.
@@ -217,11 +217,11 @@ class Qa:
         ai = self.app._ai("请先在设置里添加 AI 模型", timeout=DRAFT_TIMEOUT)
         try:
             try:
-                reference = self.app._cached(platform, ("qa_reference", course_id), False, lambda: self._reference(platform, row))
+                reference = self.app.courses.cached(platform, ("qa_reference", course_id), False, lambda: self._reference(platform, row))
             except AuthenticationExpired:
                 raise HttpError(409, self.app.board_refused(platform)) from None
             try:
-                units = self.app._cached(platform, ("units", course_id), False, lambda: platform.spec["units"](self.app.client(platform), row))
+                units = self.app.courses.cached(platform, ("units", course_id), False, lambda: platform.spec["units"](self.app.client(platform), row))
             except Exception:  # without the lesson list the model asks about the course as a whole
                 units = []
             topics = [unit["name"] for chapter in units for unit in chapter.get("units", [])]
@@ -236,8 +236,8 @@ class Qa:
 
     def posts(self, pid, course_id):
         platform = self.app.platform(pid)
-        z = self.app.find_row(platform, course_id).get("zhs") or {}
-        row = self.app.find_row(platform, course_id)
+        z = self.app.courses.find_row(platform, course_id).get("zhs") or {}
+        row = self.app.courses.find_row(platform, course_id)
         mine = [p for p in self._posts() if str(p.get("course")) == str(z.get("courseId"))]
         return {"posts": mine[-50:][::-1], "room": self.room(platform, row), "peers": self.sharing()}
 

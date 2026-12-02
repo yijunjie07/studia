@@ -126,8 +126,8 @@ class UnitsPageTests(unittest.TestCase):
             return answer
         platform.spec = dict(platform.spec, units=units)
         with self.assertRaises(PlatformUnavailable):
-            app.units("mooc", "c1")
-        self.assertEqual(app.units("mooc", "c1")["chapters"][0]["name"], "第一章")
+            app.courses.units("mooc", "c1")
+        self.assertEqual(app.courses.units("mooc", "c1")["chapters"][0]["name"], "第一章")
 
 
 if __name__ == "__main__":

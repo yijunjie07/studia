@@ -70,7 +70,7 @@ class WebQaTest(unittest.TestCase):
             second_started.set()
             return self.app.qa.posts("zhs", "shared-1000091138")
         with ThreadPoolExecutor(max_workers=2) as pool:
-            score = pool.submit(self.app.score, "zhs", "shared-1000091138")
+            score = pool.submit(self.app.courses.score, "zhs", "shared-1000091138")
             self.assertTrue(entered.wait(2))
             posts = pool.submit(read_posts)
             self.assertTrue(second_started.wait(2))
@@ -84,7 +84,7 @@ class WebQaTest(unittest.TestCase):
         platform = self.app.platforms["zhs"]
         platform.client.score_earned.side_effect = [RuntimeError("读取失败"), {"qa": {"questions": 1, "answers": 0}}]
         with self.assertRaisesRegex(RuntimeError, "读取失败"):
-            self.app.score("zhs", "shared-1000091138")
+            self.app.courses.score("zhs", "shared-1000091138")
         self.assertEqual(self.app.qa.posts("zhs", "shared-1000091138")["room"]["ask"], 5)
         self.assertEqual(platform.client.score_earned.call_count, 2)
 
@@ -96,7 +96,7 @@ class WebQaTest(unittest.TestCase):
             self.assertTrue(release.wait(3))
             return {"qa": {"questions": 10}}
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(self.app._cached, platform, ("earned", 1000091138), False, read)
+            pending = pool.submit(self.app.courses.cached, platform, ("earned", 1000091138), False, read)
             self.assertTrue(entered.wait(2))
             self.app.drop(platform)
             release.set()
@@ -112,9 +112,9 @@ class WebQaTest(unittest.TestCase):
             self.assertTrue(release.wait(3))
             return 9
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(self.app._cached, platform, key, False, old_score)
+            pending = pool.submit(self.app.courses.cached, platform, key, False, old_score)
             self.assertTrue(entered.wait(2))
-            self.assertEqual(self.app._cached(platform, key, True, lambda: 10), 10)
+            self.assertEqual(self.app.courses.cached(platform, key, True, lambda: 10), 10)
             release.set()
             self.assertEqual(pending.result(), 9)
         self.assertEqual(platform.cache[key][1], 10)
@@ -128,7 +128,7 @@ class WebQaTest(unittest.TestCase):
             self.assertTrue(release.wait(3))
             return 9
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(self.app._cached, platform, key, True, old_score)
+            pending = pool.submit(self.app.courses.cached, platform, key, True, old_score)
             self.assertTrue(entered.wait(2))
             self.app.drop(platform)
             release.set()
@@ -144,9 +144,9 @@ class WebQaTest(unittest.TestCase):
             self.assertTrue(release.wait(3))
             return 9
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(self.app._cached, platform, key, True, old_score)
+            pending = pool.submit(self.app.courses.cached, platform, key, True, old_score)
             self.assertTrue(entered.wait(2))
-            self.assertEqual(self.app._cached(platform, key, True, lambda: 10), 10)
+            self.assertEqual(self.app.courses.cached(platform, key, True, lambda: 10), 10)
             release.set()
             self.assertEqual(pending.result(), 9)
         self.assertEqual(platform.cache[key][1], 10)

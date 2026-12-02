@@ -19,28 +19,25 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from concurrent.futures import Future, ThreadPoolExecutor
-
 import core.log
 from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, TaskUnavailableError
-from mooc.export_questions import paper_display_name, paper_exam_id
+from mooc.export_questions import paper_display_name
 from ai.client import AIClient, AIError, AIServiceError
 from ai.runner import AnswerRunner
 from core.api_client import RequestRateLimited
-from core.concurrency import INTERACTIVE_WORKERS
 from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.issue_check import build_issue_check, make_finding, should_report_failure
 from mooc.oauth_login import oauth_login
 from core.settings import SettingsStore
-from core.task_capabilities import task_availability, task_type_label
-from core.task_metrics import completion_with_score, score_text
-from zhs.answer import ZHSAnswerRunner, catalog
+from core.task_capabilities import task_type_label
+from zhs.answer import ZHSAnswerRunner
 from zhs.api import CaptchaRequired, StudyTimeLimit, ZHSError
 from zhs.memory import ZhsAnswerMemory
+from web.courses import Courses, _course, _task_id
 from web.errors import HttpError, NeedsRetry
 from web.exam_entry import ExamEntry
 from web.login import PASSPORT_LAPSED, Login
-from web.platforms import CACHE_TTL, PLATFORMS, WAITING_TTL, Platform, _course_id, course_features
+from web.platforms import PLATFORMS, Platform, course_features
 from web.preferences import Preferences
 from web.qa import Qa, answer_options, ask_texts
 from ai.memory import MoocAnswerMemory
@@ -142,6 +139,7 @@ class Studia:
         # Set while the service shuts down: what was running stays on disk for resume().
         self.closing = False
         self.subscribers = set()
+        self.courses = Courses(self)
         self.qa = Qa(self)
         self.preferences = Preferences(self)
         self.login = Login(self)
@@ -335,199 +333,6 @@ class Studia:
 
     # ------------------------------------------------------------ courses
 
-    def courses(self, pid):
-        platform = self.platform(pid)
-        client = self.client(platform)
-        try:
-            result = client.my_course_list(page_size=9999, strict=True) if pid != "zhs" else client.my_course_list()
-        except AuthenticationExpired:
-            raise self.expire(platform)
-        rows = result.get("rows") if isinstance(result, dict) else None
-        if not isinstance(rows, list):
-            raise PlatformUnavailable("课程列表读取失败，请稍后重试")
-        shares = self._score_shares(platform, client, rows)
-        with self.lock:
-            platform.rows = rows
-        return {"courses": [_course(pid, row, shares.get(_course_id(pid, row))) for row in rows]}
-
-    def _score_shares(self, platform, client, rows):
-        """Each shared course's assessment rule (course id -> shares), read side by side and kept a while.
-        A course whose rule cannot be read is left out, so it keeps the platform's features."""
-        shared = [row for row in rows if (row.get("zhs") or {}).get("kind") == "shared"]
-
-        def read(row):
-            z = row["zhs"]
-            try:
-                return self._cached(platform, ("shares", z["courseId"]), False,
-                                    lambda: client.score_shares(z["courseId"], z["recruitId"]))
-            except AuthenticationExpired:
-                raise
-            except Exception as exc:
-                logger.info("读不到「%s」的考核规则：%s", row.get("courseName"), exc)
-                return None
-
-        if not shared:
-            return {}
-        with ThreadPoolExecutor(min(len(shared), INTERACTIVE_WORKERS)) as pool:
-            found = list(pool.map(read, shared))
-        return {_course_id(platform.id, row): value for row, value in zip(shared, found) if value is not None}
-
-    def score(self, pid, course_id, fresh=False):
-        """One shared course's earned points per share (the 成绩分析 page), read when its page opens."""
-        platform = self.platform(pid)
-        row = self.find_row(platform, course_id)
-        z = row.get("zhs") or {}
-        if pid != "zhs" or z.get("kind") != "shared":
-            raise HttpError(400, "这门课没有考核得分可读")
-        client = self.client(platform)
-        try:
-            return {"earned": self._cached(platform, ("earned", z["courseId"]), fresh,
-                                           lambda: client.score_earned(z["courseId"], z["recruitId"]))}
-        except AuthenticationExpired:
-            raise self.expire(platform)
-
-    def find_row(self, platform, course_id):
-        if not platform.rows:
-            self.courses(platform.id)
-        for row in platform.rows:
-            if _course_id(platform.id, row) == course_id:
-                return row
-        raise HttpError(404, "没有找到这门课程，请刷新课程列表")
-
-    def features(self, platform, row):
-        """course_features for one course, narrowed by the assessment shares read with its score."""
-        shares = (platform.cache.get(("shares", (row.get("zhs") or {}).get("courseId"))) or (0, None))[1]
-        return course_features(platform.id, row, shares)
-
-    def _cached(self, platform, key, fresh, load):
-        with platform.cache_lock:
-            hit = platform.cache.get(key)
-            if hit and not fresh and time.time() - hit[0] < CACHE_TTL:
-                return hit[1]
-            epoch = platform.epoch
-            pending = platform.score_reads.get(key) if key[0] == "earned" and not fresh else None
-            leader = pending is None
-            if leader and key[0] == "earned":
-                platform.score_reads[key] = pending = Future()
-        if not leader:
-            return pending.result()
-        try:
-            value = load()
-        except BaseException as exc:
-            if pending:
-                with platform.cache_lock:
-                    if platform.score_reads.get(key) is pending:
-                        del platform.score_reads[key]
-                    pending.set_exception(exc)
-            raise
-        with platform.cache_lock:
-            if (pending is None or platform.score_reads.get(key) is pending) and platform.epoch == epoch:
-                platform.cache[key] = (time.time(), value)
-            if pending:
-                if platform.score_reads.get(key) is pending:
-                    del platform.score_reads[key]
-                pending.set_result(value)
-        return value
-
-    def tasks(self, pid, course_id, fresh=False):
-        platform = self.platform(pid)
-        if not platform.spec["answer"]:
-            raise HttpError(400, "%s 的网页版答题还在接入中，请先用终端版" % platform.spec["name"])
-        row = self.find_row(platform, course_id)
-        with platform.cache_lock:
-            hit = platform.cache.get(("tasks", course_id))
-        if hit and time.time() - hit[0] >= WAITING_TTL and any(t.get("waiting") for t in hit[1][1]):
-            fresh = True
-        listed, result = self._cached(platform, ("tasks", course_id), fresh, lambda: self._read_tasks(platform, row))
-        with self.lock:
-            platform.entries[course_id] = listed
-        return {"tasks": result}
-
-    def _read_tasks(self, platform, row):
-        pid = platform.id
-        client = self.client(platform)
-        try:
-            entries = catalog(client, row) if pid == "zhs" else _mooc_catalog(client, row)
-        except AuthenticationExpired:
-            raise self.expire(platform)
-        except CaptchaRequired as exc:
-            raise HttpError(409, str(exc))
-        except ExamError as exc:
-            raise HttpError(502, str(exc) or "试卷列表读取失败")
-        listed = {}
-        result = []
-        course_name = row.get("courseName") or "未知课程"
-        course_id = _course_id(pid, row)
-        pname = platform.spec["name"]
-        diagnostic_labels = ("暂不支持", "状态未知", "时间未知", "需要验证", "禁止考试")
-        for entry in entries:
-            _, item, category = entry
-            task_id = _task_id(pid, item, category)
-            listed[task_id] = entry
-            availability = task_availability(item, category)
-            done = item.get("_completion_status") == "submitted"
-            if pid == "zhs":
-                score = item.get("score")
-                if score == "":
-                    score = None
-            else:
-                score = score_text(item)
-                score = None if score in ("?", "--") else score
-            name = (item.get("name") if pid == "zhs" else paper_display_name(item)) or "未命名试卷"
-            kind_label = "作业" if pid == "zhs" and category == 1 else "考试" if pid == "zhs" else task_type_label(item, category)
-            status_label = ("已提交" if done else availability.label or ("未开考" if item.get("_start") else None)
-                            or STATUS_LABEL.get(item.get("_completion_status"), "未作答"))
-            unknown_mooc_type = pid == "mooc" and item.get("typeId") not in (None, "", 1, "1", 3, "3", 4, "4")
-            if (not availability.available and availability.label in diagnostic_labels) or unknown_mooc_type:
-                field_keys = ("id", "examId", "categoryId", "typeId", "questionSettingMethod",
-                              "status", "answerCount", "startTime", "endTime", "tjzt", "score") if pid == "mooc" else (
-                              "id", "startTime", "endTime", "score", "answerCount", "frequency", "zhs", "_entry")
-                logger.warning(
-                    "发现未适配或受限试卷 · %s · 课程「%s」（%s）· 试卷「%s」（%s）· 状态：%s · 原因：%s · 原始字段：%s",
-                    pname, course_name, course_id, name, kind_label,
-                    availability.label or status_label,
-                    availability.reason or "未知类型",
-                    core.log.summarize_fields(item, keys=field_keys),
-                )
-            result.append({
-                "id": task_id,
-                "name": name,
-                "category": kind_label,
-                # A handed-in paper reads 已提交 even once closed or out of attempts; the reason says which.
-                "status": status_label,
-                "score": score,
-                "available": availability.available,
-                "done": done and not item.get("_redo"),
-                "reason": availability.reason,
-                # Opened on the platform, not here: the page reads the list again when the student comes back.
-                "waiting": bool(item.get("_waiting")),
-                # Entered with the platform's picture code: the page asks for it before starting the job.
-                "captcha": bool(item.get("_captcha")),
-                "start": bool(item.get("_start")),  # and entering it starts the exam
-                "hint": item.get("_hint", ""),
-                "redo": bool(item.get("_redo")),
-                "redo_left": item.get("answerCount") if item.get("_redo") else None,
-            })
-        avail_count = sum(1 for r in result if r["available"])
-        done_count = sum(1 for r in result if r["done"])
-        logger.info("读取试卷列表 · %s · 课程「%s」（%s）· 共 %d 项（可做 %d / 已完成 %d / 不可做 %d）",
-                    pname, course_name, course_id, len(result), avail_count, done_count, len(result) - avail_count)
-        return listed, result
-
-    def units(self, pid, course_id, fresh=False):
-        """Every learning unit of one course by chapter, for the course grid."""
-        platform = self.platform(pid)
-        if platform.spec["units"] is None:
-            raise HttpError(400, "%s 暂不支持查看学习单元" % platform.spec["name"])
-        row = self.find_row(platform, course_id)
-        try:
-            return {"chapters": self._cached(platform, ("units", course_id), fresh,
-                                             lambda: platform.spec["units"](self.client(platform), row))}
-        except AuthenticationExpired:
-            raise self.expire(platform)
-        except CaptchaRequired as exc:
-            raise HttpError(409, str(exc))
-
     # ------------------------------------------------------------ jobs
 
     def start_job(self, body, *, minutes=None, resumes=0, paused=False):
@@ -540,7 +345,7 @@ class Studia:
                   ({"qa", "ask"} if platform.spec.get("qa") else set())
         if kind not in allowed:
             raise HttpError(400, "这个平台暂不支持该操作")
-        row = self.find_row(platform, course_id)
+        row = self.courses.find_row(platform, course_id)
         room = self.qa.room(platform, row) if kind in ("qa", "ask") else None  # reads the score: before the lock
         shares = (platform.cache.get(("shares", (row.get("zhs") or {}).get("courseId"))) or (0, None))[1]
         if kind in ("review", "qa", "ask"):
@@ -826,7 +631,7 @@ class Studia:
             state, summary = "error", str(exc) or "任务失败"
         finally:
             if platform is not None:
-                self._forget(platform, job["course"])
+                self.courses.forget(platform, job["course"])
                 self.save_sessions(platform)
             check_enabled = self.issue_report() if callable(getattr(self, "issue_report", None)) else False
             issue_check = None
@@ -858,16 +663,6 @@ class Studia:
                     pname, course_name, course_id, title, state, summary or "无")
             self.publish(dict(_job_public(job), type="job"))
             JOBS.pop(job["id"], None)
-
-    def _forget(self, platform, course_id):
-        """The job changed this course's progress and papers; read them afresh next time."""
-        with platform.cache_lock:
-            platform.cache.pop(("units", course_id), None)
-            platform.cache.pop(("tasks", course_id), None)
-            for stale in [k for k in platform.cache if k[0] == "earned"]:  # points may have moved
-                platform.cache.pop(stale, None)
-            platform.score_reads.clear()
-            platform.epoch += 1
 
     # ------------------------------------------------------------ restarts
 
@@ -1113,7 +908,7 @@ class Studia:
                 if status == "ai_error":
                     self.store.save_ai_health(ai.config, "error", result.get("message", "AI 服务失败"))
                 # Before the event: the page reads the papers again on a handed-in one, and must get its new score.
-                self._forget(platform, job["course"])
+                self.courses.forget(platform, job["course"])
                 self.progress_event(job, "result", name, status=status)
                 if result.get("message"):
                     self.publish({"type": "log", "text": f"{name}：{result['message']}", "job": job["id"],
@@ -1174,37 +969,6 @@ STATUS_TEXT = {"success": "完成", "skipped": "跳过", "error": "出错", "sub
                "ai_error": "AI 出错", "submission_unknown": "交卷结果未知", "waiting": "等你操作"}
 
 
-STATUS_LABEL = {"submitted": "已提交", "draft": "未提交", "not_started": "未作答", "unknown": "状态未知"}
-
-
-def _task_id(pid, item, category):
-    if pid == "zhs":
-        return str(item["id"])
-    return "%s-%s" % (category, re.sub(r"[^\w-]", "_", paper_exam_id(item)))
-
-
-def _mooc_catalog(client, row):
-    """MOOC homework, exams and quizzes with their completion state, read in parallel."""
-    api = ExamAPI(client)
-
-    def status(exam_id):
-        try:
-            return api.completion_status(exam_id)
-        except ExamError:
-            return "unknown"
-
-    with ThreadPoolExecutor(INTERACTIVE_WORKERS) as pool:
-        categories = (1, 2, 3)
-        listed = [(row, item, category) for category, items
-                  in zip(categories, pool.map(lambda category: api.catalog(row, category), categories)) for item in items]
-        open_ids = list(dict.fromkeys(paper_exam_id(item) for _, item, category in listed
-                                      if task_availability(item, category).available))
-        statuses = dict(zip(open_ids, pool.map(status, open_ids)))
-    # Papers not checked (closed, attempts used up) still count as handed in when they carry a score.
-    return [(course, dict(item, _completion_status=completion_with_score(item, statuses.get(paper_exam_id(item), "unknown"))), category)
-            for course, item, category in listed]
-
-
 def _history_line(event):
     if event["type"] == "log":
         return {"text": event.get("text", ""), "level": event.get("level", ""), "time": time.strftime("%H:%M")}
@@ -1260,34 +1024,22 @@ def _order(job):
     return job.get("order", job["started"])
 
 
-def _course(pid, row, shares=None):
-    z = row.get("zhs") or {}
-    progress = row.get("studySpeed", z.get("progress"))
-    try:
-        progress = round(float(progress))
-    except (TypeError, ValueError):
-        progress = None
-    return {"id": _course_id(pid, row), "platform": pid, "name": row.get("courseName") or "未命名课程",
-            "type": row.get("courseInfoName") or "", "kind": z.get("kind") or pid, "progress": progress,
-            "features": course_features(pid, row, shares), "shares": shares}
-
-
 ROUTES = [
     ("GET", r"/api/state", lambda app, m, q, b: app.state()),
     ("POST", r"/api/platforms/(\w+)/login", lambda app, m, q, b: app.login.start(m[1], b.get("here") is True)),
     ("GET", r"/api/platforms/(\w+)/login", lambda app, m, q, b: app.login.status(m[1], (q.get("id") or [""])[0])),
     ("POST", r"/api/platforms/(\w+)/logout", lambda app, m, q, b: app.login.logout(m[1])),
-    ("GET", r"/api/platforms/(\w+)/courses", lambda app, m, q, b: app.courses(m[1])),
-    ("GET", r"/api/platforms/(\w+)/units", lambda app, m, q, b: app.units(m[1], (q.get("course") or [""])[0], (q.get("fresh") or [""])[0] == "1")),
+    ("GET", r"/api/platforms/(\w+)/courses", lambda app, m, q, b: app.courses.list(m[1])),
+    ("GET", r"/api/platforms/(\w+)/units", lambda app, m, q, b: app.courses.units(m[1], (q.get("course") or [""])[0], (q.get("fresh") or [""])[0] == "1")),
     ("GET", r"/api/platforms/(\w+)/qa", lambda app, m, q, b: app.qa.posts(m[1], (q.get("course") or [""])[0])),
     ("POST", r"/api/platforms/(\w+)/qa/peers", lambda app, m, q, b: app.qa.set_peers(m[1], b)),
     ("POST", r"/api/platforms/(\w+)/qa/draft", lambda app, m, q, b: app.qa.draft(m[1], b)),
-    ("GET", r"/api/platforms/(\w+)/score", lambda app, m, q, b: app.score(m[1], (q.get("course") or [""])[0], (q.get("fresh") or [""])[0] == "1")),
+    ("GET", r"/api/platforms/(\w+)/score", lambda app, m, q, b: app.courses.score(m[1], (q.get("course") or [""])[0], (q.get("fresh") or [""])[0] == "1")),
     ("GET", r"/api/platforms/(\w+)/exam-captcha", lambda app, m, q, b: app.exam_entry.captcha(m[1], (q.get("course") or [""])[0], (q.get("task") or [""])[0])),
     ("POST", r"/api/platforms/(\w+)/exam-captcha", lambda app, m, q, b: app.exam_entry.captcha_check(m[1], b)),
     ("GET", r"/api/platforms/(\w+)/exam-location", lambda app, m, q, b: app.exam_entry.location_status(m[1], (q.get("course") or [""])[0], (q.get("task") or [""])[0])),
     ("POST", r"/api/platforms/(\w+)/exam-location", lambda app, m, q, b: app.exam_entry.location_qr(m[1], b)),
-    ("GET", r"/api/platforms/(\w+)/tasks", lambda app, m, q, b: app.tasks(m[1], (q.get("course") or [""])[0], (q.get("fresh") or [""])[0] == "1")),
+    ("GET", r"/api/platforms/(\w+)/tasks", lambda app, m, q, b: app.courses.tasks(m[1], (q.get("course") or [""])[0], (q.get("fresh") or [""])[0] == "1")),
     ("GET", r"/api/jobs", lambda app, m, q, b: app.jobs_state()),
     ("POST", r"/api/jobs", lambda app, m, q, b: app.start_job(b)),
     ("POST", r"/api/jobs/stop", lambda app, m, q, b: app.stop_job((b or {}).get("id"))),
