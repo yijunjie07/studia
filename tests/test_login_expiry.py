@@ -48,7 +48,7 @@ class ExpireTest(unittest.TestCase):
         self.app.subscribers.add(tab)
         self.expire(return_value=True)
         self.assertTrue(tab.empty())
-        self.app.logout("zhs")
+        self.app.login.logout("zhs")
         self.assertEqual(tab.get_nowait(), {"type": "account"})
 
     def test_mooc_asks_for_the_account(self):

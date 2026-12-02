@@ -13,7 +13,9 @@ from core.study import check_study_response, run_resources
 from mooc.activities import CourseActivities
 from mooc.exam_api import ExamAPI, ExamError
 from mooc.main import AIMoocHandler
-from web.server import JOBS, Platform, Studia
+from web.exam_entry import ExamEntry
+from web.platforms import Platform
+from web.server import JOBS, Studia
 from zhs.answer import ZHSAnswerRunner, catalog_ai
 from zhs.main import ZHSHandler
 
@@ -188,12 +190,13 @@ class RequestAndJobContextLoggingTest(unittest.TestCase):
         }
         app.platform = lambda pid: platform
         app.client = lambda p: Mock()
+        app.exam_entry = ExamEntry(app)
 
-        log, handler = _capture("web.server", logging.WARNING)
+        log, handler = _capture("web.exam_entry", logging.WARNING)
         try:
-            with patch("web.server.exam_entry_check", return_value=EntryCheck(blocked="学校开了人脸识别，只能到平台网页开考。")):
+            with patch("web.exam_entry.exam_entry_check", return_value=EntryCheck(blocked="学校开了人脸识别，只能到平台网页开考。")):
                 with self.assertRaises(HttpError):
-                    app.exam_captcha("zhs", "shared-99", "sex-1-2")
+                    app.exam_entry.captcha("zhs", "shared-99", "sex-1-2")
         finally:
             log.removeHandler(handler)
 

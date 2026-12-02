@@ -11,7 +11,8 @@ from unittest.mock import Mock, patch
 from core.auth import PlatformUnavailable
 from core.reporting import ProgressEvent
 from core.settings import SettingsStore
-from web.server import PLATFORMS, HttpError, LocalAccess, Studia, StudiaServer, _course, make_handler
+from web.platforms import PLATFORMS
+from web.server import HttpError, LocalAccess, Studia, StudiaServer, _course, make_handler
 
 
 class WebServerTest(unittest.TestCase):
@@ -211,7 +212,7 @@ class WebServerTest(unittest.TestCase):
         platform.client = Mock(access_token="renewed-while-running")
         self.app.shutdown()
         self.assertEqual(self.app.store.session("zhs")["access_token"], "renewed-while-running")
-        self.app.logout("zhs")
+        self.app.login.logout("zhs")
         self.app.save_sessions()
         self.assertIsNone(self.app.store.session("zhs"))
 
@@ -363,7 +364,7 @@ class WebServerTest(unittest.TestCase):
     def test_an_exam_picture_code_is_read_and_checked_with_the_accounts_login(self):
         from zhs.answer import EntryCheck
         platform = self._exam_with_captcha()
-        checks = patch("web.server.exam_entry_check", return_value=EntryCheck()).start()
+        checks = patch("web.exam_entry.exam_entry_check", return_value=EntryCheck()).start()
         self.addCleanup(patch.stopall)
         status, body = self.request("GET", "/api/platforms/zhs/exam-captcha?course=shared-3&task=2-sex-5XxWlDWz-wM3vWWJ5")
         self.assertEqual(status, 200)
@@ -400,7 +401,7 @@ class WebServerTest(unittest.TestCase):
         from zhs.answer import EntryCheck
         platform = self._exam_with_captcha()
         platform.client.shared_location_qr.side_effect = [b"\x89PNG-loc1", b"\x89PNG-loc2"]
-        with patch("web.server.exam_entry_check", return_value=EntryCheck(warning="注意异常", location=True)):
+        with patch("web.exam_entry.exam_entry_check", return_value=EntryCheck(warning="注意异常", location=True)):
             status, body = self.request("GET", "/api/platforms/zhs/exam-captcha?course=shared-3&task=2-sex-5XxWlDWz-wM3vWWJ5")
         self.assertEqual(status, 200)
         got = json.loads(body)
@@ -423,7 +424,7 @@ class WebServerTest(unittest.TestCase):
         self.assertEqual((status, json.loads(body)), (200, {"passed": True}))
 
         # Once location passed, the next exam-captcha call proceeds to the picture code.
-        with patch("web.server.exam_entry_check", return_value=EntryCheck()):
+        with patch("web.exam_entry.exam_entry_check", return_value=EntryCheck()):
             status, body = self.request("GET", "/api/platforms/zhs/exam-captcha?course=shared-3&task=2-sex-5XxWlDWz-wM3vWWJ5")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["step"], "captcha")
@@ -431,13 +432,13 @@ class WebServerTest(unittest.TestCase):
     def test_an_exam_the_platform_page_must_enter_says_why_instead_of_a_code(self):
         from zhs.answer import EntryCheck
         platform = self._exam_with_captcha()
-        with patch("web.server.exam_entry_check", return_value=EntryCheck(blocked="学校开了人脸识别，只能到平台网页开考。")):
+        with patch("web.exam_entry.exam_entry_check", return_value=EntryCheck(blocked="学校开了人脸识别，只能到平台网页开考。")):
             status, body = self.request("GET", "/api/platforms/zhs/exam-captcha?course=shared-3&task=2-sex-5XxWlDWz-wM3vWWJ5")
         self.assertEqual(status, 409)
         self.assertIn("人脸识别", json.loads(body)["error"])
         platform.client.shared_exam_captcha.assert_not_called()
         self.assertEqual((platform.captcha, platform.entry_checked), ({}, {}))
-        with patch("web.server.exam_entry_check", return_value=EntryCheck(warning="智慧树检测到这场考试有异常行为")):
+        with patch("web.exam_entry.exam_entry_check", return_value=EntryCheck(warning="智慧树检测到这场考试有异常行为")):
             got = json.loads(self.request("GET", "/api/platforms/zhs/exam-captcha?course=shared-3&task=2-sex-5XxWlDWz-wM3vWWJ5")[1])
         self.assertIn("异常行为", got["warning"])
 
@@ -509,7 +510,7 @@ class WebServerTest(unittest.TestCase):
         self.app.platforms["zhs"].qr = {"a": {"client": client, "qr": "q", "refreshes": 0}}
         self.app.store.save_session = Mock()
         # The page is told while the exam sign-on still runs: its redirects kept people watching the code.
-        self.assertEqual(self.app.login_status("zhs", "a")["status"], "done")
+        self.assertEqual(self.app.login.status("zhs", "a")["status"], "done")
         client.finish_qr_login.assert_called_once_with("once")
         self.app.store.save_session.assert_called_once_with("zhs", client)
         self.assertIs(self.app.platforms["zhs"].client, client)
@@ -522,20 +523,20 @@ class WebServerTest(unittest.TestCase):
 
     def test_each_page_keeps_its_own_qr_code(self):
         codes = iter(range(10))
-        from web.server import PLATFORMS
+        from web.platforms import PLATFORMS
         original = PLATFORMS["zhs"]["api"]
         PLATFORMS["zhs"]["api"] = lambda: Mock(
             login_qr=Mock(return_value=("q%d" % next(codes), b"png")),
             login_qr_status=Mock(return_value={"status": -1}))
         self.addCleanup(lambda: PLATFORMS["zhs"].__setitem__("api", original))
-        first = self.app.login_start("zhs")["id"]
-        second = self.app.login_start("zhs")["id"]  # a second tab opens the login page
+        first = self.app.login.start("zhs")["id"]
+        second = self.app.login.start("zhs")["id"]  # a second tab opens the login page
         platform = self.app.platforms["zhs"]
         platform.qr[first]["client"].login_qr_status.return_value = {"status": 1, "oncePassword": "o"}
         self.app.store.save_session = Mock()
         # Scanning the code the first tab shows still signs in, though the second tab asked later.
-        self.assertEqual(self.app.login_status("zhs", first)["status"], "done")
-        self.assertEqual(self.app.login_status("zhs", second)["status"], "failed")
+        self.assertEqual(self.app.login.status("zhs", first)["status"], "done")
+        self.assertEqual(self.app.login.status("zhs", second)["status"], "failed")
         self.assertEqual(platform.qr, {})
 
     def test_a_failed_qr_handover_is_reported_not_left_spinning(self):
@@ -543,7 +544,7 @@ class WebServerTest(unittest.TestCase):
         client.login_qr_status.return_value = {"status": 1, "oncePassword": "once"}
         client.finish_qr_login.side_effect = PlatformUnavailable("暂时无法连接智慧树")
         self.app.platforms["zhs"].qr = {"a": {"client": client, "qr": "q", "refreshes": 0}}
-        result = self.app.login_status("zhs", "a")
+        result = self.app.login.status("zhs", "a")
         self.assertEqual(result["status"], "failed")
         self.assertIn("暂时无法连接智慧树", result["message"])
         self.assertIsNone(self.app.platforms["zhs"].client)
@@ -554,12 +555,12 @@ class WebServerTest(unittest.TestCase):
         self.assertTrue(any(isinstance(h, logging.FileHandler) for h in server.logger.handlers))
 
     def test_browser_login_runs_in_background_and_reports_failure(self):
-        self.assertEqual(self.app.login_start("mooc")["status"], "waiting")
+        self.assertEqual(self.app.login.start("mooc")["status"], "waiting")
         for _ in range(50):
             if self.app.platforms["mooc"].login["status"] != "waiting":
                 break
             time.sleep(0.02)
-        result = self.app.login_status("mooc")
+        result = self.app.login.status("mooc")
         self.assertEqual(result["status"], "failed")
         self.assertIsNone(self.app.platforms["mooc"].login)
 
@@ -570,11 +571,11 @@ class WebServerTest(unittest.TestCase):
         client.my_course_list.return_value = {"rows": []}
         app = Studia(self.app.store, oauth_url=lambda pid, here=False: "https://sso.example/")
         with patch.dict(PLATFORMS["mooc"], {"api": lambda **kw: client}):
-            app.login_start("mooc")
-            app.finish_browser_login("mooc", "token")
-        app.logout("mooc")
+            app.login.start("mooc")
+            app.login.finish_browser("mooc", "token")
+        app.login.logout("mooc")
         with self.assertRaises(HttpError) as caught:
-            app.login_status("mooc")
+            app.login.status("mooc")
         self.assertEqual(caught.exception.status, 409)
 
 

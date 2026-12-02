@@ -406,7 +406,7 @@ class Hub:
             return False, "当前浏览器登录的 Studia 账号和发起登录的账号不一致，请换回原账号重试。", home
         if not token:
             return False, "没有收到职教云的登录结果，请重试。", back
-        threading.Thread(target=self.app(uid).finish_browser_login, args=(pid, token), daemon=True).start()
+        threading.Thread(target=self.app(uid).login.finish_browser, args=(pid, token), daemon=True).start()
         if not here:  # a tab of its own: the Studia tab that opened it carries on, this one is not a second Studia
             return True, "职教云登录成功，正在读取课程。可以关闭这个页面，回到 Studia。", None
         return True, "职教云登录成功，正在返回 Studia…", back

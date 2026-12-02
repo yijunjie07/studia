@@ -3,7 +3,8 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from core.settings import SettingsStore
-from web.server import HttpError, Studia, course_features
+from web.platforms import course_features
+from web.server import HttpError, Studia
 from zhs.api import ZHSApi
 
 SHARED = {"courseName": "新一代信息技术导论", "zhs": {"kind": "shared", "courseId": 1000091138, "recruitId": 444872, "secret": "s1"}}

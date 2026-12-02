@@ -1,7 +1,6 @@
 """Local web interface: a 127.0.0.1-only HTTP server for every supported platform."""
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
 import json
@@ -23,10 +22,8 @@ from urllib.parse import parse_qs, urlsplit
 from concurrent.futures import Future, ThreadPoolExecutor
 
 import core.log
-from mooc.api import AIMoocApi
 from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, TaskUnavailableError
 from mooc.export_questions import paper_display_name, paper_exam_id
-from mooc.main import AIMoocHandler, course_units as mooc_units
 from ai.client import AIClient, AIError, AIServiceError
 from ai.runner import AnswerRunner
 from core.api_client import RequestRateLimited
@@ -37,29 +34,24 @@ from mooc.oauth_login import oauth_login
 from core.settings import SettingsStore
 from core.task_capabilities import task_availability, task_type_label
 from core.task_metrics import completion_with_score, score_text
-from zhs.answer import ZHSAnswerRunner, catalog, exam_entry_check
-from zhs.api import CaptchaRequired, StudyTimeLimit, ZHSApi, ZHSError, course_offers
-from zhs.main import ZHSHandler, course_units as zhs_units
+from zhs.answer import ZHSAnswerRunner, catalog
+from zhs.api import CaptchaRequired, StudyTimeLimit, ZHSError
 from zhs.memory import ZhsAnswerMemory
 from web.errors import HttpError, NeedsRetry
+from web.exam_entry import ExamEntry
+from web.login import PASSPORT_LAPSED, Login
+from web.platforms import CACHE_TTL, PLATFORMS, WAITING_TTL, Platform, _course_id, course_features
 from web.preferences import Preferences
 from web.qa import Qa, answer_options, ask_texts
 from ai.memory import MoocAnswerMemory
 
 STATIC = Path(__file__).resolve().parent / "static"
 REVIEW_MINUTES = 30
-QR_REFRESHES = 5
-QR_WATCH = 15 * 60  # how long the server keeps checking a code nobody is polling
-QR_TABS = 3  # QR codes kept open per platform: one per tab or device showing the login page
 HISTORY = 20
 # Jobs one person runs at once (an administrator can change it in hosted mode); more wait in line.
 MAX_JOBS = 4
 # ponytail: running plus waiting jobs per person, so one browser cannot pile up threads.
 MAX_PENDING = 20
-# The platform's unit and paper lists take seconds to tens of seconds; reuse them for a while.
-CACHE_TTL = 600
-# A list with a paper the student must open on the platform first (智慧树's exams) can change any moment.
-WAITING_TTL = 30
 LABEL = {"study": "自动学习", "review": "每日复习", "answer": "AI 答题", "qa": "问答区答题", "ask": "问答区提问"}
 # Jobs that play course content conflict with each other; answering is separate.
 # Answering the board and asking on it are separate lines, so drafting questions never waits out an answering run.
@@ -71,9 +63,6 @@ KEEPALIVE = 50 * 60
 # was gone by 8.5–8.8, touched or not (the sign-in centre's defaults: two hours idle, eight at most). Studying
 # carries on; the Q&A board needs a fresh scan after this.
 PASSPORT_TTL = 8 * 3600
-# Set while the sign-in centre says this person's ticket is gone: only a fresh scan brings the Q&A board back, and
-# nothing else tells them (studying carries on), so the page asks for one.
-PASSPORT_LAPSED = "zhs_passport_lapsed"
 # Running job id -> its Studia app. A job thread is named "studia-job-<id>" and passes that
 # name on to the helper threads it starts, so a log line can be traced back to its job.
 JOBS = {}
@@ -104,47 +93,6 @@ def _job_context():
 core.log.line_context = _job_context
 # Into the daily log file like the platform modules, so the admin's log export shows sign-ins and expiries.
 logger = core.log.Logger(__name__).get_log()
-
-# Order is the sidebar order. "answer"/"review" mark what the web UI can run today.
-PLATFORMS = {
-    "mooc": {"name": "MOOC", "short": "MOOC", "login": "browser", "api": AIMoocApi,
-             "handler": AIMoocHandler, "units": mooc_units, "answer": True, "review": False, "needs_ai": True},
-    "zhs": {"name": "智慧树", "short": "智慧树", "login": "qr", "api": ZHSApi,
-            "handler": ZHSHandler, "units": zhs_units, "answer": True, "review": True, "qa": True, "needs_ai": False},
-}
-
-
-class Platform:
-    """One platform account: its client, cached courses and an in-flight login."""
-
-    def __init__(self, pid):
-        self.id = pid
-        self.spec = PLATFORMS[pid]
-        self.client = None
-        self.rows = []
-        self.entries = {}
-        # (kind, course id) -> (time, value) for the slow unit and paper lists.
-        self.cache = {}
-        self.score_reads = {}
-        self.cache_lock = threading.Lock()
-        # Bumped whenever a job drops cached lists: a read begun before then may have seen the platform from
-        # before the job's change, so it is answered but not kept.
-        self.epoch = 0
-        self.login = None
-        # QR login id -> {"client", "qr", "refreshes"}. Each page showing a code polls its own: with one
-        # shared code, a second tab starting over swapped the code out under the first, whose scans then
-        # never registered and people scanned again and again.
-        self.qr = {}
-        self.qr_done = None  # the code that signed in, for its page coming back after the server finished it
-        self.lapsed = False  # the saved login was deleted as expired, so the page says why it asks to sign in again
-        self.captcha = {}  # exam task id -> the key of the entry picture code last shown for it
-        self.entry_checked = {}  # exam task id -> when it last passed exam_entry_check, so a new picture skips it
-
-    def public(self, logged_in, rescan=False, rescan_at=None):
-        spec = self.spec
-        return {"id": self.id, "name": spec["name"], "short": spec["short"], "login": spec["login"],
-                "logged_in": logged_in, "lapsed": self.lapsed, "rescan": rescan, "rescan_at": rescan_at,
-                "features": {"answer": spec["answer"], "review": spec["review"], "qa": bool(spec.get("qa"))}}
 
 
 class Studia:
@@ -196,6 +144,8 @@ class Studia:
         self.subscribers = set()
         self.qa = Qa(self)
         self.preferences = Preferences(self)
+        self.login = Login(self)
+        self.exam_entry = ExamEntry(self)
 
     # ------------------------------------------------------------ events
 
@@ -383,162 +333,6 @@ class Studia:
 
     # ------------------------------------------------------------ login
 
-    def login_start(self, pid, here=False):
-        platform = self.platform(pid)
-        with self.lock:
-            if platform.spec["login"] == "qr":
-                client = platform.spec["api"]()
-                qr_token, image = client.login_qr()
-                qid = secrets.token_hex(6)
-                platform.qr[qid] = {"client": client, "qr": qr_token, "refreshes": 0}
-                threading.Thread(target=self._qr_watch, args=(platform, qid), daemon=True).start()
-                for old in list(platform.qr)[:-QR_TABS]:
-                    platform.qr.pop(old)["client"].close()
-                logger.info("%s%s 出了登录二维码（%d 个页面在等扫码）", self.who(), platform.spec["name"], len(platform.qr))
-                return {"qr": _data_url(image), "id": qid}
-            if self.oauth_url is not None:
-                platform.login = {"status": "waiting", "message": "请在职教云页面完成登录，完成后会自动回到这里"}
-                return {"status": "waiting", "message": platform.login["message"], "open": self.oauth_url(pid, here)}
-            if platform.login and platform.login.get("status") == "waiting":
-                return {"status": "waiting", "message": "已在浏览器打开登录页"}
-            platform.login = {"status": "waiting", "message": "已在浏览器打开职教云登录页，登录完成后会自动回到这里"}
-            threading.Thread(target=self._browser_login, args=(platform,), daemon=True).start()
-            return {"status": "waiting", "message": platform.login["message"]}
-
-    def _browser_login(self, platform):
-        token = self.oauth(timeout=300)
-        if not token:
-            platform.login.update(status="failed", message="登录失败或超时，请重试")
-            return
-        self.finish_browser_login(platform.id, token)
-
-    def finish_browser_login(self, pid, token):
-        platform = self.platform(pid)
-        if platform.login is None:
-            platform.login = {"status": "waiting", "message": ""}
-        state = platform.login
-        try:
-            client = platform.spec["api"](token=token)
-            if not client.access_token:
-                raise PlatformUnavailable("未获取有效的平台登录状态，请重试")
-            client.my_course_list(page_size=9999, strict=True)
-            self.drop(platform)
-            platform.client = client
-            self.store.save_session(platform.id, client)
-            state.update(status="done", message="登录成功")
-            logger.info("%s%s 登录成功", self.who(), platform.spec["name"])
-            self.publish({"type": "account"})
-        except Exception as exc:
-            logger.exception("%s%s 浏览器登录失败", self.who(), platform.spec["name"])
-            state.update(status="failed", message=str(exc) or "登录失败")
-
-    def login_status(self, pid, qid=""):
-        platform = self.platform(pid)
-        with self.lock:
-            if platform.spec["login"] == "browser":
-                login = platform.login
-                if login is not None and login["status"] == "done" and not self.logged_in(platform):
-                    login = platform.login = None  # an earlier login's result, signed out since (logout, expiry)
-                if login is None:
-                    raise HttpError(409, "请先开始登录")
-                if login["status"] != "waiting":
-                    platform.login = None
-                return {"status": login["status"], "message": login["message"]}
-            return self._qr_check(platform, qid)
-
-    def _qr_watch(self, platform, qid):
-        # One phone: save the code, go scan it in the 知到 App, come back. The page is frozen (or reloaded) the
-        # whole time, so the server takes the confirmation itself before its one-time password lapses.
-        deadline = time.time() + QR_WATCH
-        while time.time() < deadline:
-            time.sleep(2)
-            with self.lock:
-                if qid not in platform.qr:  # finished, or a newer page took its place
-                    return
-                if self._qr_check(platform, qid, watching=True)["status"] in ("done", "failed"):
-                    return
-
-    def _qr_check(self, platform, qid, watching=False):
-        """Called under self.lock, by the page's poll and by _qr_watch."""
-        pid, name = platform.id, platform.spec["name"]
-        login = platform.qr.get(qid)
-        if login is None:  # a newer page took its place, or it already finished
-            if qid and qid == platform.qr_done and platform.client is not None:
-                return {"status": "done", "message": "登录成功"}
-            return {"status": "failed", "message": "这个二维码已失效，请点击刷新"}
-        try:
-            result = login["client"].login_qr_status(login["qr"])
-        except PlatformUnavailable as exc:
-            return {"status": "waiting", "message": str(exc)}
-        status = result.get("status")
-        if watching and status != 1:  # expiry, refresh and cancel are the page's to show
-            return {"status": "waiting", "message": ""}
-        if status == -1:
-            return {"status": "waiting", "message": "等待扫码"}
-        if status == 0:
-            return {"status": "scanned", "message": "已扫码，请在手机上确认登录"}
-        if status == 1:
-            client = platform.qr.pop(qid)["client"]
-            started = time.monotonic()
-            try:
-                client.finish_qr_login(result.get("oncePassword", ""))
-            except Exception as exc:  # 手机上已确认，但换登录状态失败：说出来，别让页面一直转
-                logger.exception("%s%s 扫码已确认，但登录没完成", self.who(), name)
-                client.close()
-                return {"status": "failed", "message": "扫码已确认，但登录没完成（%s），请刷新二维码重试" % (str(exc) or "平台没响应")}
-            for other in platform.qr.values():  # the other pages' codes are moot now
-                other["client"].close()
-            platform.qr.clear()
-            platform.qr_done = qid
-            self.drop(platform)
-            platform.client = client
-            self.store.save_session(platform.id, client)
-            logger.info("%s%s 扫码登录成功（换登录状态 %.1f 秒）", self.who(), name, time.monotonic() - started)
-            if pid == "zhs":  # a scan hands out a new ticket; its eight hours count from here
-                self.store.set("zhs_signed_in_at", time.time())
-                self.store.set(PASSPORT_LAPSED, None)
-            self.publish({"type": "account"})  # other tabs and devices pick up the login
-            # The exam session is set up while the fresh ticket still works, but after the page is told: its
-            # redirects took a second or more that people sat watching the code.
-            threading.Thread(target=self._exam_sso, args=(platform, client), name="exam-sso", daemon=True).start()
-            return {"status": "done", "message": "登录成功"}
-        if status == 2:
-            login["refreshes"] += 1
-            if login["refreshes"] > QR_REFRESHES:
-                platform.qr.pop(qid)["client"].close()
-                return {"status": "failed", "message": "二维码多次过期，请点击刷新"}
-            login["qr"], image = login["client"].login_qr()
-            return {"status": "refreshed", "message": "二维码已过期，已自动刷新", "qr": _data_url(image)}
-        if status == 3:
-            platform.qr.pop(qid)["client"].close()
-            logger.info("%s%s 在手机上取消了扫码登录", self.who(), name)
-            return {"status": "failed", "message": "已在手机上取消登录"}
-        return {"status": "waiting", "message": ""}
-
-    def _exam_sso(self, platform, client):
-        try:
-            client.shared_exam_sso()
-        except (AuthenticationExpired, PlatformUnavailable, ZHSError):
-            logger.warning("考试会话初始化失败，进入共享课试卷时将重新尝试")
-            return
-        except Exception:  # signed out (client closed) or replaced meanwhile
-            logger.warning("考试会话初始化失败，进入共享课试卷时将重新尝试", exc_info=True)
-            return
-        if platform.client is client:  # keep its cookies, so a restart still finds the exam session
-            self.save_sessions(platform)
-
-    def logout(self, pid):
-        platform = self.platform(pid)
-        with self.lock:  # under the lock so save_sessions() cannot write the old cookies back in between
-            self.drop(platform)
-            self.store.clear_session(pid)
-            if pid == "zhs":
-                self.store.set(PASSPORT_LAPSED, None)
-                self.store.set("zhs_signed_in_at", None)
-        logger.info("%s%s 退出登录", self.who(), platform.spec["name"])
-        self.publish({"type": "account"})
-        return {}
-
     # ------------------------------------------------------------ courses
 
     def courses(self, pid):
@@ -719,124 +513,6 @@ class Studia:
         logger.info("读取试卷列表 · %s · 课程「%s」（%s）· 共 %d 项（可做 %d / 已完成 %d / 不可做 %d）",
                     pname, course_name, course_id, len(result), avail_count, done_count, len(result) - avail_count)
         return listed, result
-
-    def _exam_entry(self, platform, course_id, task_id):
-        entry = (platform.entries.get(course_id) or {}).get(task_id)
-        if platform.id != "zhs" or not entry or not entry[1].get("_captcha"):
-            raise HttpError(404, "没有找到这场考试，请刷新列表")
-        return entry[1]
-
-    def _course_name(self, platform, course_id):
-        entry = (platform.entries.get(course_id) or {})
-        for row, _, _ in entry.values():
-            if row and row.get("courseName"):
-                return row["courseName"]
-        for row in getattr(platform, "rows", ()) or ():
-            if _course_id(platform.id, row) == course_id and row.get("courseName"):
-                return row["courseName"]
-        return course_id or "未知课程"
-
-    def exam_captcha(self, pid, course_id, task_id):
-        """A fresh entry picture code for one 智慧树 exam, read with this account's own login. The first one
-        follows the platform's own checks (exception, progress, location, face…): when the exam asks for a phone
-        location scan first, it returns the location QR code so the student can scan it right here; an exam that
-        still needs the platform's page (e.g. face check) gets the reason instead."""
-        platform = self.platform(pid)
-        item = self._exam_entry(platform, course_id, task_id)
-        client = self.client(platform)
-        warning = ""
-        entry = item.get("_entry") or {}
-        course_name = self._course_name(platform, course_id)
-        exam_name = item.get("name") or task_id
-        try:
-            with self.lock:
-                checked = time.time() - platform.entry_checked.get(task_id, 0) < CACHE_TTL
-            if not checked:
-                check = exam_entry_check(client, item)
-                if check.blocked:
-                    logger.warning("考试入口受阻 · %s · 课程「%s」（%s）· 考试「%s」· 原因：%s · 入口字段：%s",
-                                   platform.spec["name"], course_name, course_id, exam_name, check.blocked,
-                                   core.log.summarize_fields(entry))
-                    raise HttpError(409, check.blocked)
-                if check.location:
-                    logger.info("考试需要定位扫码 · %s · 课程「%s」（%s）· 考试「%s」",
-                                platform.spec["name"], course_name, course_id, exam_name)
-                    z = item["zhs"]
-                    qr = client.shared_location_qr(z["courseId"], z["examId"])
-                    return {"step": "location", "qr": _data_url(qr), "warning": check.warning,
-                            "start": bool(item.get("_start")), "remain": entry.get("remain")}
-                warning = check.warning
-                if warning:
-                    logger.warning("考试入口提示 · %s · 课程「%s」（%s）· 考试「%s」· %s",
-                                   platform.spec["name"], course_name, course_id, exam_name, warning)
-                with self.lock:
-                    platform.entry_checked[task_id] = time.time()
-            client.shared_exam_sso()
-            image, key = client.shared_exam_captcha()
-        except AuthenticationExpired:
-            raise self.expire(platform)
-        except (PlatformUnavailable, ZHSError) as exc:
-            logger.warning("取考试验证码失败 · %s · 课程「%s」（%s）· 考试「%s」· %s",
-                           platform.spec["name"], course_name, course_id, exam_name, exc)
-            raise HttpError(502, "取验证码失败：%s" % exc)
-        with self.lock:
-            platform.captcha[task_id] = key
-        return {"step": "captcha", "image": _data_url(image), "warning": warning, "start": bool(item.get("_start")),
-                "remain": entry.get("remain")}
-
-    def exam_location_status(self, pid, course_id, task_id):
-        """Whether the student's phone scan in 知到 App enabled location for this exam."""
-        platform = self.platform(pid)
-        z = self._exam_entry(platform, course_id, task_id)["zhs"]
-        client = self.client(platform)
-        try:
-            client.shared_exam_sso()
-            passed = client.shared_location_passed(z["courseId"], z["examId"])
-        except AuthenticationExpired:
-            raise self.expire(platform)
-        except (PlatformUnavailable, ZHSError) as exc:
-            raise HttpError(502, "查询定位状态失败：%s" % exc)
-        return {"passed": bool(passed)}
-
-    def exam_location_qr(self, pid, body):
-        """A fresh location QR code for an exam whose phone scan is still waiting."""
-        platform = self.platform(pid)
-        course_id, task_id = str(body.get("course") or ""), str(body.get("task") or "")
-        z = self._exam_entry(platform, course_id, task_id)["zhs"]
-        client = self.client(platform)
-        try:
-            client.shared_exam_sso()
-            qr = client.shared_location_qr(z["courseId"], z["examId"])
-        except AuthenticationExpired:
-            raise self.expire(platform)
-        except (PlatformUnavailable, ZHSError) as exc:
-            raise HttpError(502, "取定位二维码失败：%s" % exc)
-        return {"qr": _data_url(qr)}
-
-    def exam_captcha_check(self, pid, body):
-        """Hand the typed code to the platform, as its exam page does before opening the paper. A wrong code
-        comes back with a new picture to try."""
-        platform = self.platform(pid)
-        course_id, task_id = str(body.get("course") or ""), str(body.get("task") or "")
-        code = str(body.get("code") or "").strip()
-        z = self._exam_entry(platform, course_id, task_id)["zhs"]
-        if not code:
-            raise HttpError(400, "请输入验证码")
-        with self.lock:
-            key = platform.captcha.pop(task_id, None)
-        if not key:
-            raise HttpError(409, "验证码过期了，请换一张")
-        client = self.client(platform)
-        try:
-            if client.shared_exam_captcha_check(code, key, z["stuExamId"]):
-                with self.lock:
-                    platform.entry_checked.pop(task_id, None)  # the next entry walks the checks again
-                return {"ok": True}
-        except AuthenticationExpired:
-            raise self.expire(platform)
-        except (PlatformUnavailable, ZHSError) as exc:
-            raise HttpError(502, "验证失败：%s" % exc)
-        return dict(self.exam_captcha(pid, course_id, task_id), ok=False, message="验证码不对，换了一张，请再输一次")
 
     def units(self, pid, course_id, fresh=False):
         """Every learning unit of one course by chapter, for the course grid."""
@@ -1584,31 +1260,6 @@ def _order(job):
     return job.get("order", job["started"])
 
 
-def _data_url(image):
-    mime = "image/png" if image[:4] == b"\x89PNG" else "image/gif" if image[:4] == b"GIF8" else "image/jpeg"
-    return "data:%s;base64,%s" % (mime, base64.b64encode(image).decode("ascii"))
-
-
-def _course_id(pid, row):
-    if pid == "zhs":
-        z = row.get("zhs") or {}
-        return "%s-%s" % (z.get("kind"), z.get("courseId") or z.get("secret"))
-    for key in ("courseId", "id", "courseInfoId", "openId"):
-        if row.get(key) not in (None, ""):
-            return re.sub(r"[^\w-]", "_", str(row[key]))
-    return re.sub(r"[^\w-]", "_", str(row.get("courseName") or "course"))
-
-
-def course_features(pid, row, shares=None):
-    """What one course can run: the platform's features, narrowed by the course's assessment rule
-    (zhs.api.course_offers, shared with the terminal menu)."""
-    spec = PLATFORMS[pid]
-    offers = course_offers(row, shares) if pid == "zhs" else {"review": False, "qa": False}
-    return {"answer": bool(spec["answer"]),
-            "review": bool(spec["review"]) and offers["review"],
-            "qa": bool(spec.get("qa")) and offers["qa"]}
-
-
 def _course(pid, row, shares=None):
     z = row.get("zhs") or {}
     progress = row.get("studySpeed", z.get("progress"))
@@ -1623,19 +1274,19 @@ def _course(pid, row, shares=None):
 
 ROUTES = [
     ("GET", r"/api/state", lambda app, m, q, b: app.state()),
-    ("POST", r"/api/platforms/(\w+)/login", lambda app, m, q, b: app.login_start(m[1], b.get("here") is True)),
-    ("GET", r"/api/platforms/(\w+)/login", lambda app, m, q, b: app.login_status(m[1], (q.get("id") or [""])[0])),
-    ("POST", r"/api/platforms/(\w+)/logout", lambda app, m, q, b: app.logout(m[1])),
+    ("POST", r"/api/platforms/(\w+)/login", lambda app, m, q, b: app.login.start(m[1], b.get("here") is True)),
+    ("GET", r"/api/platforms/(\w+)/login", lambda app, m, q, b: app.login.status(m[1], (q.get("id") or [""])[0])),
+    ("POST", r"/api/platforms/(\w+)/logout", lambda app, m, q, b: app.login.logout(m[1])),
     ("GET", r"/api/platforms/(\w+)/courses", lambda app, m, q, b: app.courses(m[1])),
     ("GET", r"/api/platforms/(\w+)/units", lambda app, m, q, b: app.units(m[1], (q.get("course") or [""])[0], (q.get("fresh") or [""])[0] == "1")),
     ("GET", r"/api/platforms/(\w+)/qa", lambda app, m, q, b: app.qa.posts(m[1], (q.get("course") or [""])[0])),
     ("POST", r"/api/platforms/(\w+)/qa/peers", lambda app, m, q, b: app.qa.set_peers(m[1], b)),
     ("POST", r"/api/platforms/(\w+)/qa/draft", lambda app, m, q, b: app.qa.draft(m[1], b)),
     ("GET", r"/api/platforms/(\w+)/score", lambda app, m, q, b: app.score(m[1], (q.get("course") or [""])[0], (q.get("fresh") or [""])[0] == "1")),
-    ("GET", r"/api/platforms/(\w+)/exam-captcha", lambda app, m, q, b: app.exam_captcha(m[1], (q.get("course") or [""])[0], (q.get("task") or [""])[0])),
-    ("POST", r"/api/platforms/(\w+)/exam-captcha", lambda app, m, q, b: app.exam_captcha_check(m[1], b)),
-    ("GET", r"/api/platforms/(\w+)/exam-location", lambda app, m, q, b: app.exam_location_status(m[1], (q.get("course") or [""])[0], (q.get("task") or [""])[0])),
-    ("POST", r"/api/platforms/(\w+)/exam-location", lambda app, m, q, b: app.exam_location_qr(m[1], b)),
+    ("GET", r"/api/platforms/(\w+)/exam-captcha", lambda app, m, q, b: app.exam_entry.captcha(m[1], (q.get("course") or [""])[0], (q.get("task") or [""])[0])),
+    ("POST", r"/api/platforms/(\w+)/exam-captcha", lambda app, m, q, b: app.exam_entry.captcha_check(m[1], b)),
+    ("GET", r"/api/platforms/(\w+)/exam-location", lambda app, m, q, b: app.exam_entry.location_status(m[1], (q.get("course") or [""])[0], (q.get("task") or [""])[0])),
+    ("POST", r"/api/platforms/(\w+)/exam-location", lambda app, m, q, b: app.exam_entry.location_qr(m[1], b)),
     ("GET", r"/api/platforms/(\w+)/tasks", lambda app, m, q, b: app.tasks(m[1], (q.get("course") or [""])[0], (q.get("fresh") or [""])[0] == "1")),
     ("GET", r"/api/jobs", lambda app, m, q, b: app.jobs_state()),
     ("POST", r"/api/jobs", lambda app, m, q, b: app.start_job(b)),

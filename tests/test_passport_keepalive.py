@@ -90,14 +90,14 @@ class RescanTest(KeepPassportTest):
     def test_a_scan_or_signing_out_clears_it(self):
         self.signed_in({"return_value": False})
         self.app.keep_passport()
-        self.app.logout("zhs")
+        self.app.login.logout("zhs")
         self.assertFalse(self.rescan())
         self.assertIsNone(self.store.get("zhs_passport_lapsed"))
         self.signed_in({"return_value": False})
         self.app.keep_passport()
         scanner = Mock(access_token="new", login_qr_status=Mock(return_value={"status": 1, "oncePassword": "x"}))
         self.platform.qr["q"] = {"client": scanner, "qr": "t", "refreshes": 0}
-        self.assertEqual(self.app.login_status("zhs", "q")["status"], "done")
+        self.assertEqual(self.app.login.status("zhs", "q")["status"], "done")
         self.assertFalse(self.rescan())
 
     def test_a_refused_board_says_whether_a_scan_will_help(self):

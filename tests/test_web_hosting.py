@@ -18,6 +18,7 @@ import web.hosting
 from web.accounts import AccountError, Accounts, Sessions, Throttle
 from core.settings import SettingsError
 from web.hosting import COOKIE, EncryptedSettingsStore, HostedAccess, Hub, _key_file, export_logs, load_key, main
+from web.login import Login
 from web.server import JOBS, Studia, StudiaServer, _EventLogHandler, make_handler
 
 
@@ -769,7 +770,7 @@ class HostedServerTest(unittest.TestCase):
         url = self.hub.oauth_url(self.admin_id, "mooc", here=True)
         self.assertIn("redirect=http%3A%2F%2F127.0.0.1", url)
         nonce = url.rsplit("%2F", 1)[1]
-        with patch.object(Studia, "finish_browser_login") as finish:
+        with patch.object(Login, "finish_browser") as finish:
             status, page, _, _ = self.request("GET", "/oauth/callback/%s?token=abc" % nonce)
             self.assertEqual(status, 200)
             self.assertNotIn("abc", page)
@@ -789,7 +790,7 @@ class HostedServerTest(unittest.TestCase):
 
     def test_oauth_callback_in_a_tab_of_its_own_leaves_studia_to_the_tab_that_opened_it(self):
         nonce = self.hub.oauth_url(self.admin_id, "mooc").rsplit("%2F", 1)[1]
-        with patch.object(Studia, "finish_browser_login"):
+        with patch.object(Login, "finish_browser"):
             status, page, _, _ = self.request("GET", "/oauth/callback/%s?token=abc" % nonce)
         self.assertEqual(status, 200)
         self.assertNotIn("http-equiv=refresh", page)  # it would turn the SSO tab into a second Studia
