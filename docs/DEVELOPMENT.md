@@ -7,7 +7,7 @@
 | 路径 | 内容 |
 | --- | --- |
 | `StartWork.py` | 入口：默认本机网页版，`--serve` 服务器模式 |
-| `web/` | 网页版：`server.py` 接口、任务队列和事件推送（`Studia`）；`platforms.py` 平台登记表和每个平台账号的状态（`PLATFORMS`、`Platform`）；`courses.py` 课程、试卷、学习单元和得分的读取与缓存（`app.courses`）；`login.py` 登录和退出（`app.login`）；`exam_entry.py` 智慧树考试入场：验证码、定位扫码（`app.exam_entry`）；`qa.py` 智慧树问答区（`app.qa`）；`preferences.py` 设置页：模型、并发、答题节奏（`app.preferences`）；`errors.py` 两边共用的错误类型；`hosting.py` 服务器模式（多用户、加密存储、管理接口）；`accounts.py` 账号和邀请码（SQLite）；`static/` 前端，原生 JS/CSS，没有构建步骤 |
+| `web/` | 网页版：`server.py` 接口、任务队列和事件推送（`Studia`）；`platforms.py` 平台登记表和每个平台账号的状态（`PLATFORMS`、`Platform`）；`courses.py` 课程、试卷、学习单元和得分的读取与缓存（`app.courses`）；`login.py` 登录和退出（`app.login`）；`exam_entry.py` 智慧树考试入场：验证码、定位扫码（`app.exam_entry`）；`qa.py` 智慧树问答区（`app.qa`）；`preferences.py` 设置页：模型、并发、答题节奏（`app.preferences`）；`errors.py` 两边共用的错误类型；`hosting.py` 服务器模式（多用户、加密存储、管理接口）；`accounts.py` 账号和邀请码（SQLite）；`static/` 前端，原生 JS/CSS，没有构建步骤：`studia.js` 是入口，页面的各部分是 `static/app/` 里的 ES module（`api.js` 请求和状态、`motion.js` 换页和动效、`views.js` 各页面、`admin.js` 管理后台……） |
 | `mooc/` | 智慧职教 MOOC / AI 优课：接口、学习、交卷协议、试卷解析（`paper.py`）、浏览器登录（`oauth_login.py`）、AI 答题流程（`answer.py`）、题目整理（`questions.py`）、并发答题（`parallel.py`）、答案记忆的题目识别（`memory.py`） |
 | `zhs/` | 智慧树：扫码登录、接口加密、学习、答题、答案记忆的题目识别（`memory.py`）、滑块验证、问答区（`qa.py`） |
 | `ai/` | 调模型的客户端（`client.py`），两个平台的 AI 答题都用它 |
@@ -35,6 +35,7 @@ CI 在 Python 3.9 和 3.12 上跑测试，再构建 Docker 镜像做一次首次
 - **平台写入不自动重发**：交卷、学习记录、发帖的结果不确定时，停下来让人去平台核对，不重试。
 - **401/403 不等于掉线**：删登录前先用 `signed_in()` 问一次平台。
 - **业务代码不直接 print / input**：用 logging 写日志，用 `on_progress(ProgressEvent)` 报进度，界面自己订阅。
+- **前端模块**：模块加载时（函数外面）只读 `app/base.js` 里的东西，别的模块那时可能还没执行；要在加载时用别的模块的函数，那个函数写成 `function` 声明。整页的点击监听在 `studia.js` 里按顺序注册（`data-confirm` 的两次确认要排在最前面）。服务器给 `?v=<build>` 的脚本里的 import 加上同一个 build，所以模块之间只用 `./x.js` 这样的相对路径。
 - **网页只转发自己认识的日志**：`web/server.py` 的 `_EventLogHandler.PREFIXES` 按日志器名过滤（`zhs.`、`mooc.`、`core.log`、`core.answer_memory`、`ai.`），新加的平台目录要加进去，任务日志才会出现在网页上。
 - 版本号写在 `pyproject.toml`，改了要同步 `uv.lock`。
 

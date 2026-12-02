@@ -6,6 +6,7 @@ import time
 import unittest
 import unittest.mock
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from core.auth import PlatformUnavailable
@@ -13,7 +14,7 @@ from core.reporting import ProgressEvent
 from core.settings import SettingsStore
 from web.platforms import PLATFORMS
 from web.courses import _course
-from web.server import HttpError, LocalAccess, Studia, StudiaServer, make_handler
+from web.server import STATIC, HttpError, LocalAccess, Studia, StudiaServer, make_handler, static_build
 
 
 class WebServerTest(unittest.TestCase):
@@ -100,7 +101,6 @@ class WebServerTest(unittest.TestCase):
 
     def test_static_files_are_gzipped_for_browsers_that_ask(self):
         import gzip
-        from web.server import STATIC
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         self.addCleanup(conn.close)
         conn.request("GET", "/studia.js", headers={"Accept-Encoding": "gzip, deflate, br"})
@@ -140,6 +140,42 @@ class WebServerTest(unittest.TestCase):
         response = conn.getresponse()
         response.read()
         self.assertEqual(response.getheader("Cache-Control"), "no-cache")  # the page itself always revalidates
+
+    def test_modules_load_from_one_build_and_are_cached_for_good(self):
+        build = json.loads(self.request("GET", "/api/state")[1])["build"]
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+
+        def get(path):
+            conn.request("GET", path)
+            response = conn.getresponse()
+            return response, response.read().decode()
+
+        _, entry = get("/studia.js?v=%s" % build)
+        self.assertIn('import "./app/base.js?v=%s";' % build, entry)  # the entry hands its build to every module
+        response, module = get("/app/api.js?v=%s" % build)
+        self.assertEqual(response.getheader("Cache-Control"), "public, max-age=31536000, immutable")
+        self.assertIn('from "./base.js?v=%s";' % build, module)
+        self.assertNotIn('from "./base.js";', module)
+        # Asked for without a build, a module is the file as it is, revalidated each time.
+        response, plain = get("/app/api.js")
+        self.assertEqual((response.getheader("Cache-Control"), plain),
+                         ("no-cache", (STATIC / "app" / "api.js").read_text(encoding="utf-8")))
+        tags = {get("/app/api.js?v=%s" % v)[0].getheader("ETag") for v in (build, "000000000000")}
+        self.assertEqual(len(tags), 2)  # each build's copy is its own representation
+        # The build is written into the script, so only a plain name is; anything else leaves the imports alone.
+        _, odd = get("/studia.js?v=%22%3Balert(1)%2F%2F")
+        self.assertEqual(odd, (STATIC / "studia.js").read_text(encoding="utf-8"))
+
+    def test_the_build_follows_the_modules_too(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "app").mkdir()
+            module = Path(directory) / "app" / "x.js"
+            module.write_text("export const x = 1;\n", encoding="utf-8")
+            with patch("web.server.STATIC", Path(directory)):
+                before = static_build()
+                module.write_text("export const x = 22;\n", encoding="utf-8")
+                self.assertNotEqual(static_build(), before)
 
     def test_server_header_does_not_name_the_python_version(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)

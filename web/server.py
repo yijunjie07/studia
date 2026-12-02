@@ -1098,8 +1098,8 @@ class LocalAccess:
 
 def static_build():
     """Changes whenever a file the page loads changes; an open page that no longer matches reloads itself."""
-    files = sorted(f for f in STATIC.iterdir() if f.is_file())
-    stamp = "".join("%s:%x:%x;" % (f.name, f.stat().st_mtime_ns, f.stat().st_size) for f in files)
+    files = sorted(f for f in STATIC.rglob("*") if f.is_file())  # app/ holds the script's modules
+    stamp = "".join("%s:%x:%x;" % (f.relative_to(STATIC).as_posix(), f.stat().st_mtime_ns, f.stat().st_size) for f in files)
     return hashlib.sha1(stamp.encode()).hexdigest()[:12]
 
 
@@ -1111,6 +1111,11 @@ STREAM_PING = 15  # seconds between pings, and between checks that the session b
 
 # Files the page names with "?v=<build>": that URL never changes content, so browsers may keep it for good.
 VERSIONED = ("studia.js", "studia.css", "theme.js")
+MODULES = STATIC / "app"  # the modules studia.js imports; they are cached the same way
+# A script served as "?v=<build>" gets the same "?v=<build>" on its imports of sibling modules, so one page load reads
+# one build throughout (a module loaded under two URLs would run twice, each with its own state).
+MODULE_IMPORT = re.compile(rb'(\b(?:import|from)\s*)"(\.{1,2}/[\w./-]+\.js)"')
+BUILD_NAME = re.compile(r"[\w-]{1,64}")  # what may be written into a script as a build: no quotes, no backslashes
 _gzipped = {}  # (path, etag) -> compressed body; the bundle is a handful of files, so this stays small
 
 
@@ -1206,6 +1211,12 @@ def make_handler(access):
             build = static_build() if target.name == "index.html" else None
             if build:
                 etag = '"%s"' % build
+            versioned = (target.parent == STATIC and target.name in VERSIONED) or target.parent == MODULES
+            version = (query or {}).get("v", [""])[0]
+            version = version if versioned and BUILD_NAME.fullmatch(version) else ""
+            stamped = version and target.suffix == ".js"  # its imports carry the build it was asked for
+            if stamped:
+                etag = etag[:-1] + "-" + version + '"'
             content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
             text = content_type.startswith("text/") or target.suffix in (".js", ".json", ".svg")
             packed = text and stat.st_size > 1024 and "gzip" in (self.headers.get("Accept-Encoding") or "")
@@ -1214,7 +1225,7 @@ def make_handler(access):
             # "?v=<build>" names this exact version (the page put it there), so it can be cached without asking again;
             # a stale or missing version is revalidated as before.
             cache = "no-cache"
-            if target.name in VERSIONED and (query or {}).get("v", [""])[0] == static_build():
+            if version and version == static_build():
                 cache = "public, max-age=31536000, immutable"
             if self.headers.get("If-None-Match") == etag:
                 self.send_response(304)
@@ -1228,6 +1239,8 @@ def make_handler(access):
             if build:  # the script reads its build from its own URL; the new URL also skips any stale cache
                 for name in (n.encode() for n in VERSIONED):
                     body = body.replace(b'"%s"' % name, b'"%s?v=%s"' % (name, build.encode()))
+            if stamped:
+                body = MODULE_IMPORT.sub(lambda m: b'%s"%s?v=%s"' % (m[1], m[2], version.encode()), body)
             if content_type.startswith("text/") or target.suffix == ".js":
                 content_type = ("text/javascript" if target.suffix == ".js" else content_type) + "; charset=utf-8"
             headers = {

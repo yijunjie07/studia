@@ -999,8 +999,9 @@ class StudiaJobCheckAndHostedFlowTest(unittest.TestCase):
             self.assertEqual([it["code"] for it in job["issue_check"]["items"]], ["job_error"])
 
 def _studia_js_functions(*names):
-    """Top-level function declarations from studia.js, each ending at its column-0 closing brace."""
-    src = (Path(__file__).resolve().parent.parent / "web" / "static" / "studia.js").read_text(encoding="utf-8")
+    """Top-level function declarations from the page's modules (web/static/app), each ending at its column-0 brace."""
+    app = Path(__file__).resolve().parent.parent / "web" / "static" / "app"
+    src = "\n".join(f.read_text(encoding="utf-8") for f in sorted(app.glob("*.js")))
     parts = [re.search(r"^const %s = .*;$" % name, src, re.M).group(0) for name in ("SHARE_LABEL", "FIXTURE_HEADING")]
     for name in names:
         start = src.index("\nfunction %s(" % name) + 1

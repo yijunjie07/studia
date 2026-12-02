@@ -1,0 +1,78 @@
+// A course's unit grid and the tips over its cells.
+import { $, esc } from "./base.js";
+import { api, key, runOf, state } from "./api.js";
+import { repaint } from "./jobs.js";
+
+/* ---------------------------------------------------------------- units (course grid) */
+
+const UNIT_WORD = { done: "已完成", queued: "待学", running: "正在学习", failed: "失败", skipped: "跳过", waiting: "等你操作" };
+const KIND_WORD = { video: "视频", doc: "文档", ppt: "课件", audio: "音频", img: "图片", pdf: "文档", word: "文档", excel: "表格" };
+function tally(chapters) {
+  const t = { all: 0, done: 0, running: 0, queued: 0, failed: 0, skipped: 0, waiting: 0 };
+  for (const ch of chapters) for (const u of ch.units) { t.all += 1; t[u.state] = (t[u.state] || 0) + 1; }
+  return t;
+}
+const unitsOf = (k) => state.units[k]?.chapters || null;
+function findUnit(k, id) {
+  for (const ch of unitsOf(k) || []) for (const u of ch.units) if (u.id === id) return u;
+  return null;
+}
+
+function gridHtml(k) {
+  const data = state.units[k];
+  if (!data) return `<div class="grid loading">正在读取学习单元…</div>`;
+  if (data.error) return `<div class="grid loading">${esc(data.error)} · <button class="link" data-units-retry="${esc(k)}">重试</button></div>`;
+  if (!data.chapters.length) return `<div class="grid loading">这门课没有可学习的单元</div>`;
+  const t = tally(data.chapters);
+  const legend = [["done", "完成"], ["running", "进行中"], ["queued", "待学"], ["waiting", "等你操作"], ["failed", "失败"], ["skipped", "跳过"]]
+    .filter(([s]) => t[s] || s === "done" || s === "queued");
+  const fresh = state.stamped && Date.now() - state.stamped.at < 900 ? state.stamped.id : null;
+  // The chapter being studied; between two units nothing runs, so fall back to the next unfinished one.
+  let current = data.chapters.findIndex((ch) => ch.units.some((u) => u.state === "running"));
+  if (current < 0) current = data.chapters.findIndex((ch) => ch.units.some((u) => u.state === "queued" || u.state === "waiting"));
+  return `<div class="grid" data-k="${esc(k)}"><div class="chapters">${data.chapters.map((ch, ci) => `<div class="chapter ${ci === current ? "current" : ""}"><span class="name" title="${esc(ch.name)}">${esc(ch.name)}</span>
+      <span class="cells">${ch.units.map((u, ui) => `<i class="cell ${u.state}${u.id === fresh ? " stamp" : ""}" data-u="${ci}:${ui}"></i>`).join("")}</span>
+      <span class="tally">${ch.units.filter((u) => u.state === "done").length}/${ch.units.length}</span></div>`).join("")}</div>
+    <div class="legend">${legend.map(([s, label]) => `<span><i class="cell ${s}"></i>${label}</span>`).join("")}</div></div>`;
+}
+
+// The platform only knows done and not done; the unit a live job is on comes from the job itself
+// (its last "running" event, which the server keeps for pages opened mid-run).
+function markLive(k) {
+  for (const job of state.jobs) {
+    if (key(job.platform, job.course) !== k) continue;
+    const u = findUnit(k, runOf(job.id).unit?.key);
+    if (u && u.state !== "done") u.state = "running";
+  }
+}
+
+const loadingUnits = new Set();
+async function loadUnits(pid, cid, force = false) {
+  const k = key(pid, cid);
+  if (loadingUnits.has(k) || (state.units[k] && !force)) return;
+  loadingUnits.add(k);
+  try { state.units[k] = { chapters: (await api(`/api/platforms/${pid}/units?course=${encodeURIComponent(cid)}${force ? "&fresh=1" : ""}`)).chapters }; markLive(k); }
+  catch (error) { if (!state.units[k]?.chapters) state.units[k] = { error: error.message }; }
+  finally { loadingUnits.delete(k); }
+  repaint();
+}
+
+const TOUCH = matchMedia("(hover: none)").matches;
+const tip = $(".tip");
+// Touch screens fire mouseover on tap but never mouseout; hide the tip once the page moves.
+document.addEventListener("scroll", () => tip.classList.remove("show"), true);
+document.addEventListener("mouseover", (event) => {
+  const cell = event.target.closest(".cell[data-u]");
+  const grid = cell?.closest("[data-k]");
+  const [ci, ui] = (cell?.dataset.u || "").split(":").map(Number);
+  const u = grid && unitsOf(grid.dataset.k)?.[ci]?.units[ui];
+  if (!u) { tip.classList.remove("show"); return; }
+  const kind = KIND_WORD[u.kind] || u.kind;
+  tip.innerHTML = `<b>${esc(u.name)}</b><br><span class="mono">${esc([kind, u.minutes ? `${u.minutes} 分钟` : "", UNIT_WORD[u.state]].filter(Boolean).join(" · "))}</span>`;
+  const r = cell.getBoundingClientRect();
+  tip.style.left = `${Math.max(8, Math.min(innerWidth - 270, r.left - 8))}px`;
+  tip.style.top = `${r.bottom + 8}px`;
+  tip.classList.add("show");
+});
+
+export { TOUCH, findUnit, gridHtml, loadUnits, markLive, tally, unitsOf };
