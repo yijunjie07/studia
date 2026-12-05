@@ -790,6 +790,11 @@ class Accounts:
         ))
         return items
 
+    def open_issue_report_count(self):
+        """Reports nobody has looked at yet (待处理): the number on the console's 适配上报 tab."""
+        with self.lock:
+            return self.db.execute("SELECT COUNT(*) FROM issue_reports WHERE status = 'open'").fetchone()[0]
+
     def set_issue_report_status(self, report_id, status, note=""):
         """Move a report along; 不支持 needs a note for members (sending it again with a new note edits it)."""
         if status not in ISSUE_REPORT_STATUSES:

@@ -426,6 +426,40 @@ class HostedServerTest(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/state", cookie=token)[1]["site_jobs"], 0)
         self.assertIn(b'"type": "site_jobs", "count": 0', sock.recv(4096))
 
+    def test_admin_state_and_events_report_open_report_count(self):
+        import socket
+        from core.issue_check import build_issue_check, make_finding
+
+        alice_id = self.hub.accounts.create_user("alice", "alice-password")
+        admin_tok, admin_csrf = self.login("admin", "admin-password")
+        alice_tok, alice_csrf = self.login("alice", "alice-password")
+        self.assertEqual(self.request("GET", "/api/state", cookie=admin_tok)[1]["open_reports"], 0)
+        self.assertNotIn("open_reports", self.request("GET", "/api/state", cookie=alice_tok)[1])
+
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        self.addCleanup(sock.close)
+        sock.sendall(("GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nCookie: %s=%s\r\n\r\n" % (self.port, COOKIE, admin_tok)).encode())
+        self.assertIn(b"200", sock.recv(4096))
+
+        job = {"id": "jobcount1", "kind": "study", "title": "自动学习", "course": "c1", "course_name": "大学英语",
+               "platform": "mooc", "state": "done", "summary": "", "started": 1.0, "ended": 2.0, "lines": [], "progress": {}}
+        job["issue_check"] = build_issue_check(job, findings=[make_finding("unknown_type", name="互动环节", kind="h5_lab")],
+                                               course_meta={"type": "AI优课", "kind": "mooc", "progress": 50})
+        self.hub.app(alice_id).history.insert(0, job)
+        rid = self.request("POST", "/api/reports", {"job_id": "jobcount1"}, cookie=alice_tok, csrf=alice_csrf)[1]["id"]
+        self.assertIn(b'"type": "open_reports", "count": 1', sock.recv(4096))
+        self.assertEqual(self.request("GET", "/api/state", cookie=admin_tok)[1]["open_reports"], 1)
+
+        # 处理中 is no longer waiting for a first look.
+        self.request("POST", f"/api/admin/reports/{rid}/status", {"status": "fixing"}, cookie=admin_tok, csrf=admin_csrf)
+        self.assertIn(b'"type": "open_reports", "count": 0', sock.recv(4096))
+        self.assertEqual(self.request("GET", "/api/state", cookie=admin_tok)[1]["open_reports"], 0)
+
+        self.request("POST", f"/api/admin/reports/{rid}/status", {"status": "open"}, cookie=admin_tok, csrf=admin_csrf)
+        self.assertIn(b'"type": "open_reports", "count": 1', sock.recv(4096))
+        self.request("POST", f"/api/admin/reports/{rid}/delete", {}, cookie=admin_tok, csrf=admin_csrf)
+        self.assertIn(b'"type": "open_reports", "count": 0', sock.recv(4096))
+
     def test_admin_default_model_is_live_private_and_survives_restart(self):
         from core.ai_config import AIConfig, DEFAULT_PROFILE_ID, default_config
         token, csrf = self.login("admin", "admin-password")

@@ -78,6 +78,19 @@ function pagerHtml(kind, total, unit) {
       <span class="mono">${list.page} / ${pages}</span>
       <button class="btn small" data-list-page="${list.page + 1}" ${list.page >= pages ? "disabled" : ""}>下一页</button></span></div>`;
 }
+// 适配上报 carries how many reports wait for a first look (待处理), the way 任务 · 全站 carries its jobs.
+const tabLabel = (k, label) => (k === "reports" && state.openReports ? `${label}<span class="n">${state.openReports}</span>` : label);
+const adminHead = (active) => pageHead("管理后台", "", "#/admin", ADMIN_TABS.map(([k, label]) => [k, tabLabel(k, label)]), active);
+// The open_reports event: a new report on the 适配上报 tab reads the list again (not while a note is being typed);
+// otherwise only the number changes.
+function reportCount(count) {
+  const more = count > state.openReports;
+  state.openReports = count;
+  if (state.view !== "#/admin") return;
+  if (more && state.adminTab === "reports" && adminData?.tab === "reports" && !state.reportNote) { VIEWS.admin(true, "reports"); return; }
+  const tab = page.querySelector(':scope > .tabs [data-go="#/admin/reports"]');
+  if (tab) tab.innerHTML = tabLabel("reports", "适配上报");
+}
 function pageHead(title, sub, base, tabs, active) {
   return `<h1 class="title">${title}</h1>${sub ? `<p class="sub">${sub}</p>` : ""}
     <div class="tabs" role="tablist">${tabs.map(([k, label]) => `<button class="tab" role="tab" aria-selected="${k === active}" data-go="${base}/${k}">${label}</button>`).join("")}</div>`;
@@ -87,7 +100,7 @@ let stepTimer = 0;  // the site speed is saved once the taps stop
 async function adminView(refresh = false, tab = state.adminTab) {
   tab = ADMIN_TABS.some(([k]) => k === tab) ? tab : "people";
   state.adminTab = tab;
-  const head = pageHead("管理后台", "", "#/admin", ADMIN_TABS, tab);
+  const head = adminHead(tab);
   // Show the tab at once: its lists as last read if it was open before (read again below), or a placeholder they fill.
   // Switching tabs inside the console swaps the content in place; arriving from elsewhere animates.
   const inConsole = state.view === "#/admin" && Boolean(page.querySelector('[data-go^="#/admin/"]'));
@@ -109,6 +122,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
     try { data = Object.fromEntries(await Promise.all(need.map(async (x) => [x, await api(`/api/admin/${x}`)]))); }
     catch (error) { if (!refresh) setPage(`${head}<div class="empty">${esc(error.message)}</div>`); return; }
     adminCache[tab] = data;
+    if (data.reports) state.openReports = (data.reports.reports || []).filter((r) => r.status === "open").length;
   }
   adminData = { tab, data };
   if (state.view !== "#/admin" || state.adminTab !== tab) return;
@@ -383,7 +397,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
         <span class="row_btns"><button class="btn small primary" data-export-logs>导出</button></span></div></div>`;
   }
   setQuiet(!(cached && !inConsole));  // cached lists on arrival get the page's entrance
-  setPage(head + body);
+  setPage(adminHead(tab) + body);
   setQuiet(false);
   if (cached) VIEWS.admin(true, tab);  // then read them anew; what changed patches in
   const act = async (path, payload, message) => {
@@ -624,4 +638,4 @@ async function adminView(refresh = false, tab = state.adminTab) {
   });
 }
 
-export { adminCache, adminView, closeFacet, pageHead };
+export { adminCache, adminView, closeFacet, pageHead, reportCount };

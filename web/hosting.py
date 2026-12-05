@@ -701,6 +701,7 @@ class Hub:
         user = self.accounts.user(uid) or {}
         username = user.get("username") or uid
         self.accounts.submit_issue_report(check, uid=uid, username=username, source="auto")
+        self.notify_open_reports()
 
     def smtp(self):
         return self.site_store.get("smtp")
@@ -951,6 +952,15 @@ class Hub:
                       if u["role"] == "admin" and u["id"] in self.apps]
         for app in admins:
             app.publish({"type": "site_jobs", "count": count})
+
+    def notify_open_reports(self):
+        """Tell signed-in admins how many reports wait (待处理) after one is filed, moved or deleted."""
+        count = self.accounts.open_issue_report_count()
+        with self.lock:
+            admins = [self.apps[u["id"]] for u in self.accounts.users()
+                      if u["role"] == "admin" and u["id"] in self.apps]
+        for app in admins:
+            app.publish({"type": "open_reports", "count": count})
 
     def disable(self, uid):
         self.accounts.set_disabled(uid, True)
@@ -1260,13 +1270,14 @@ class HostedAccess:
                 result = hub.accounts.submit_issue_report(check, uid=user["id"], username=user["username"], note=note)
             except AccountError as exc:
                 raise HttpError(400, str(exc))
+            hub.notify_open_reports()
             if not result.get("already_reported"):
                 hub.report_throttle.fail(key)
             ctx["app"].mark_reported(job_id)
             hub.audit("issue_report", actor=user["username"], target=check.get("course_name", ""), ip=self._ip(request))
             return dict(result, ok=True)
         if method == "GET" and path == "/api/state" and user["role"] == "admin":
-            return dict(ctx["app"].state(), site_jobs=hub.site_job_count())
+            return dict(ctx["app"].state(), site_jobs=hub.site_job_count(), open_reports=hub.accounts.open_issue_report_count())
         if not path.startswith("/api/admin/"):
             return NOT_HANDLED
         if user["role"] != "admin":
@@ -1314,10 +1325,12 @@ class HostedAccess:
                 hub.accounts.set_issue_report_status(match[1], str(body.get("status") or ""), str(body.get("note") or ""))
             except AccountError as exc:
                 raise HttpError(400, str(exc))
+            hub.notify_open_reports()
             return {"ok": True}
         match = re.fullmatch(r"/api/admin/reports/([\w-]+)/delete", path)
         if method == "POST" and match:
             hub.accounts.delete_issue_report(match[1])
+            hub.notify_open_reports()
             return {"ok": True}
         if method == "GET" and path == "/api/admin/settings":
             return hub.site_settings()

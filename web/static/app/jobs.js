@@ -12,6 +12,7 @@ import { courseTab, renderCourse, rereadPapers, stalePapers } from "./course.js"
 import { isAnswer, renderPlayer } from "./player.js";
 import { loadCourses, refreshState } from "./login.js";
 import { parseHash } from "./router.js";
+import { reportCount } from "./admin.js";
 
 /* ---------------------------------------------------------------- jobs */
 
@@ -271,6 +272,8 @@ function handleEvent(event) {
   } else if (event.type === "site_jobs") {
     state.siteJobs = Number(event.count) || 0;
     if (location.hash === "#/jobs/all") loadSiteJobs();
+  } else if (event.type === "open_reports") {
+    reportCount(Number(event.count) || 0);
   } else if (event.type === "account") {
     refreshState().then(repaint);
   } else if (event.type === "progress" || event.type === "log") {

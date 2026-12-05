@@ -177,6 +177,7 @@ async function refreshState(catchUp = false) {
     }
     state.jobs = live;
     state.siteJobs = typeof data.site_jobs === "number" ? data.site_jobs : 0;
+    state.openReports = typeof data.open_reports === "number" ? data.open_reports : 0;
     if (adaptVisible() && state.myReports === null && !state.myReportsLoading) {
       state.myReportsLoading = true;
       loadMyReports().then(() => { state.myReportsLoading = false; renderSidebar(); setTimeout(noticeFixed, 1500); });
