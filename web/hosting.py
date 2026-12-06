@@ -1370,7 +1370,7 @@ class HostedAccess:
             if "ui_speed" in body:
                 hub.accounts.set_setting("ui_speed", round(float(speed), 1))
             return hub.site_settings()
-        match = re.fullmatch(r"/api/admin/users/(\w+)/jobs/(\w+)/(stop|pause|continue|move)", path)
+        match = re.fullmatch(r"/api/admin/users/(\w+)/jobs/(\w+)/(stop|pause|continue|move|timer)", path)
         if method == "POST" and match:
             app = hub.apps.get(match[1])
             if app is None or match[2] not in app.jobs:

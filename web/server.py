@@ -68,6 +68,7 @@ JOBS = {}
 RESUME_WINDOW = 3600
 RESUME_LIMIT = 3
 STEADY = 600  # seconds a resumed job must run before its resume count starts over
+TIMER_MAX = 24 * 3600  # 定时暂停: how far ahead a learning job may be set to pause
 INTERRUPTED = "更新时中断"
 JOB_THREAD = re.compile(r"studia-job-([0-9a-f]+)")
 _REQUEST_OWNER = threading.local()
@@ -129,6 +130,7 @@ class Studia:
         self.owner = None
         self.public_endpoints_only = False  # hosted mode: members' model URLs may not point inside the server's network
         self.jobs = {}
+        self.timers = {}  # job id -> the Event that calls off its 定时暂停 (see _arm)
         saved = self._saved()
         self.history = saved.get("history", [])[:HISTORY]
         # When each course last ran ("platform:course" -> time). The history keeps only the last HISTORY jobs
@@ -335,7 +337,7 @@ class Studia:
 
     # ------------------------------------------------------------ jobs
 
-    def start_job(self, body, *, minutes=None, resumes=0, paused=False):
+    def start_job(self, body, *, minutes=None, resumes=0, paused=False, pause_at=None):
         platform = self.platform(str(body.get("platform", "")))
         kind = body.get("type")
         course_id = str(body.get("course", ""))
@@ -384,6 +386,8 @@ class Studia:
             JOBS[job["id"]] = self
             if paused:  # an administrator's pause, carried over a restart
                 job["state"] = "paused"
+            elif pause_at:  # a 定时暂停 set before a restart
+                self._arm(job, pause_at)
             self._take_turn(job)
             self._save()
         public = _job_public(job)
@@ -419,18 +423,21 @@ class Studia:
     # ------------------------------------------------------------ this person's line of jobs
 
     def act_job(self, action, job_id, body=None, who=""):
-        """pause, continue or move one job, by the person or (who="管理员") an administrator. Stop has its own route."""
+        """pause, continue, move or time one job, by the person or (who="管理员") an administrator. Stop has its own route."""
         if action == "move":
             return self.move_job(job_id, to=(body or {}).get("to"), swap=(body or {}).get("swap"), who=who)
+        if action == "timer":
+            return self.time_job(job_id, (body or {}).get("at"), who)
         return (self.pause_job if action == "pause" else self.continue_job)(job_id, who)
 
-    def pause_job(self, job_id, who=""):
+    def pause_job(self, job_id, who="", note=None):
         """Set a job aside: it stays in the list but takes no run slot. A learning job that is running
         stops at once and later carries on from the progress the platform recorded."""
         with self.lock:
             job = self._job(job_id)
             if job["state"] == "paused" or job.get("hold") == "pause":
                 return {}
+            self._disarm(job)  # paused by hand before its time: continuing later starts no new countdown
             if job["state"] == "queued":
                 job["state"] = "paused"
                 self._save()
@@ -439,8 +446,64 @@ class Studia:
             else:
                 job["hold"] = "pause"
                 job["cancel"].set()
-        self._announce(job, "%s暂停了这个任务" % who)
+        self._announce(job, note or "%s暂停了这个任务" % who)
         return {}
+
+    def time_job(self, job_id, at, who=""):
+        """定时暂停: pause a learning job once, when the clock reaches at (epoch seconds); at=None calls it off.
+        Only learning jobs, since answering cannot be paused while it runs."""
+        with self.lock:
+            job = self._job(job_id)
+            if at is None:
+                if not self._disarm(job):
+                    return {}
+                text = "%s取消了定时暂停" % who
+            else:
+                now = time.time()
+                if GROUP[job["kind"]] != "learn":
+                    raise HttpError(400, "只有学习任务能定时暂停")
+                if job["state"] == "paused" or job.get("hold") == "pause":
+                    raise HttpError(400, "任务已经暂停了")
+                if isinstance(at, bool) or not isinstance(at, (int, float)) or not now < at <= now + TIMER_MAX:
+                    raise HttpError(400, "请选 24 小时之内的时间")
+                self._arm(job, at)
+                text = "%s定时 %s 暂停" % (who, _hhmm(at))
+            self._save()
+        self._announce(job, text)
+        return {}
+
+    def _arm(self, job, at):
+        """Count down to job's 定时暂停, replacing any earlier one. Call with self.lock held."""
+        self._disarm(job)
+        job["pause_at"] = at
+        cancel = self.timers[job["id"]] = threading.Event()
+        threading.Thread(target=self._countdown, args=(job["id"], at, cancel), daemon=True,
+                         name="studia-timer-%s" % job["id"]).start()
+
+    def _disarm(self, job):
+        """Call off job's 定时暂停. Call with self.lock held. Returns whether it had one."""
+        if job.pop("pause_at", None) is None:  # a countdown runs exactly while pause_at is set
+            return False
+        cancel = self.timers.pop(job["id"], None)
+        if cancel is not None:
+            cancel.set()
+        return True
+
+    def _countdown(self, job_id, at, cancel):
+        # Looks at the wall clock every half minute rather than waiting once: a sleeping computer's
+        # monotonic clock stands still, and a single long wait would go off late by however long it slept.
+        while time.time() < at:
+            if cancel.wait(min(30, at - time.time())):
+                return
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if job is None or self.timers.get(job_id) is not cancel:
+                return
+            self._disarm(job)
+        try:
+            self.pause_job(job_id, note="定时暂停（%s）" % _hhmm(at))
+        except HttpError:  # it ended in the meantime
+            pass
 
     def continue_job(self, job_id, who=""):
         """A paused job joins the back of the queue (the arrows move it up from there)."""
@@ -648,6 +711,7 @@ class Studia:
                 if self.closing and state == "stopped":
                     summary = INTERRUPTED
                 job.update(state=state, summary=summary, ended=time.time())
+                self._disarm(job)
                 if issue_check is not None:
                     job["issue_check"] = issue_check
                 self._remember(job)
@@ -688,7 +752,7 @@ class Studia:
                    "resumes": 0 if now - (j.get("running_since") or now) > STEADY else j.get("resumes", 0),
                    # Review time still owed: its length minus what it has already played.
                    "minutes": max(0, j.get("minutes", 0) - (now - j["running_since"]) / 60 if j.get("running_since") else j.get("minutes", 0)),
-                   "paused": j["state"] == "paused" or j.get("hold") == "pause"}
+                   "paused": j["state"] == "paused" or j.get("hold") == "pause", "pause_at": j.get("pause_at")}
                   # In queue order, so a restart starts them again in the order an administrator left them.
                   for j in sorted(self.jobs.values(), key=lambda j: (j["state"] != "running", _order(j)))]
         data = {"stopped_at": stopped_at, "saved_at": now, "active": active,
@@ -733,13 +797,17 @@ class Studia:
         active = [entry for entry in data.get("active") or [] if isinstance(entry, dict) and entry.get("type") in LABEL]
         if not active:
             return
-        fresh = time.time() - (data.get("stopped_at") or data.get("saved_at") or 0) < RESUME_WINDOW
+        now = time.time()
+        fresh = now - (data.get("stopped_at") or data.get("saved_at") or 0) < RESUME_WINDOW
         for entry in active:
             kind = entry["type"]
             if kind == "review" and entry.get("minutes", 0) < 1:
                 continue
-            # A paused job does not run by itself, so it comes back however long the service was down.
-            paused = entry.get("paused") is True and kind in ("study", "review")
+            pause_at = entry.get("pause_at")
+            pause_at = pause_at if isinstance(pause_at, (int, float)) and not isinstance(pause_at, bool) else None
+            # A paused job does not run by itself, so it comes back however long the service was down;
+            # so does one whose 定时暂停 came while the service was down.
+            paused = (entry.get("paused") is True or (pause_at is not None and pause_at <= now)) and kind in ("study", "review")
             if kind in ("answer", "qa", "ask") or (not paused and (not fresh or entry.get("resumes", 0) >= RESUME_LIMIT)):
                 self._record(entry, "stopped", INTERRUPTED)
                 continue
@@ -747,7 +815,8 @@ class Studia:
             for attempt in range(3):
                 try:
                     self.start_job(body, minutes=max(1, round(entry.get("minutes", 0))),
-                                   resumes=0 if paused else entry.get("resumes", 0) + 1, paused=paused)
+                                   resumes=0 if paused else entry.get("resumes", 0) + 1, paused=paused,
+                                   pause_at=None if paused else pause_at)
                     break
                 except HttpError as exc:
                     if exc.status == 401:
@@ -1013,10 +1082,15 @@ def _job_public(job):
     if job is None:
         return None
     data = {key: job.get(key) for key in ("id", "kind", "title", "course", "course_name", "platform", "state",
-                                      "summary", "started", "ended", "running_since", "lines", "progress", "hold")} | {"order": _order(job)}
+                                      "summary", "started", "ended", "running_since", "lines", "progress", "hold",
+                                      "pause_at")} | {"order": _order(job)}
     if job.get("issue_check") is not None:
         data["issue_check"] = job["issue_check"]
     return data
+
+
+def _hhmm(at):
+    return time.strftime("%H:%M", time.localtime(at))
 
 
 def _order(job):
@@ -1043,7 +1117,7 @@ ROUTES = [
     ("GET", r"/api/jobs", lambda app, m, q, b: app.jobs_state()),
     ("POST", r"/api/jobs", lambda app, m, q, b: app.start_job(b)),
     ("POST", r"/api/jobs/stop", lambda app, m, q, b: app.stop_job((b or {}).get("id"))),
-    ("POST", r"/api/jobs/(pause|continue|move)", lambda app, m, q, b: app.act_job(m[1], str((b or {}).get("id", "")), b)),
+    ("POST", r"/api/jobs/(pause|continue|move|timer)", lambda app, m, q, b: app.act_job(m[1], str((b or {}).get("id", "")), b)),
     ("GET", r"/api/settings", lambda app, m, q, b: app.preferences.public()),
     ("POST", r"/api/settings/models", lambda app, m, q, b: app.preferences.add_model(b)),
     ("POST", r"/api/settings/models/activate", lambda app, m, q, b: app.preferences.activate_model(b)),

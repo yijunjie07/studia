@@ -54,7 +54,8 @@ class ResumeJobsTest(unittest.TestCase):
         app = self.app()
         app.start_job = Mock()
         app.resume()
-        app.start_job.assert_called_once_with({"platform": "zhs", "type": "review", "course": "ai-c1"}, minutes=12, resumes=1, paused=False)
+        app.start_job.assert_called_once_with({"platform": "zhs", "type": "review", "course": "ai-c1"}, minutes=12, resumes=1, paused=False,
+                                              pause_at=None)
         self.assertEqual((app.history[0]["title"], app.history[0]["state"], app.history[0]["summary"]),
                          ("AI 答题", "stopped", INTERRUPTED))
 

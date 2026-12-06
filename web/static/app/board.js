@@ -20,18 +20,20 @@ function boardParts(jobs, limit) {
   return { slots: [...running, ...incoming].sort(byOrder), queue: rest.filter((j) => !incoming.includes(j)),
            incoming: incoming.length, paused: jobs.filter(isPaused).sort(byOrder) };
 }
+const hhmm = (sec) => new Date(sec * 1000).toTimeString().slice(0, 5);
+const TIMER = (j) => j.pause_at ? `<span class="pill blue">${hhmm(j.pause_at)} 暂停</span>` : "";
 const DOTS = (j) => `<button class="dots" data-job-menu="${esc(j.id)}" aria-label="更多操作">${ICON.dots}</button>`;
 function slotCard(j, owner) {
   const run = owner ? j.progress || {} : runOf(j.id), starting = j.state !== "running", { pct, label } = progressOf(run);
   return `<div class="slot" data-key="${esc(j.id)}" data-slot="${esc(j.id)}" ${starting || !learns(j) ? "data-locked" : ""} style="--c:${inkOf({ id: j.course })}">
-    <span class="slot_head"><b>${esc(j.course_name)}</b>${DOTS(j)}</span>
+    <span class="slot_head"><b>${esc(j.course_name)}</b>${TIMER(j)}${DOTS(j)}</span>
     <small>${esc(j.title)} · ${esc(starting ? "准备中…" : nowText(j, run))}</small>
     <span class="slot_foot"><span class="bar"><i style="width:${pct ?? 0}%"></i></span><span class="mono">${esc(label || duration(Date.now() / 1000 - (j.running_since || j.started)))}</span></span>
   </div>`;
 }
 const queueRow = (j, i) => `<div class="qrow" data-key="${esc(j.id)}" data-drag="${esc(j.id)}">
     ${j.hold ? '<span class="grip off"></span>' : `<span class="grip" data-grip aria-hidden="true">${ICON.grip}</span>`}<span class="place mono">${i + 1}</span>
-    <span class="t1">${esc(j.course_name)}<small>${esc(j.title)}${j.hold ? " · 正在让位" : ""}</small></span>${DOTS(j)}</div>`;
+    <span class="t1">${esc(j.course_name)}<small>${esc(j.title)}${j.hold ? " · 正在让位" : ""}</small></span>${TIMER(j)}${DOTS(j)}</div>`;
 const pausedRow = (j) => `<div class="qrow" data-key="${esc(j.id)}"><span class="grip off"></span><span class="place"></span>
     <span class="t1">${esc(j.course_name)}<small>${esc(j.title)}${j.hold ? " · 正在暂停" : ""}</small></span>
     ${j.hold ? "" : `<button class="btn small" data-job-act="continue" data-id="${esc(j.id)}">继续</button>`}${DOTS(j)}</div>`;
@@ -51,7 +53,12 @@ const jobsOf = (owner) => owner ? state.sitePeople?.find((u) => u.id === owner)?
 function jobAct(owner, id, action, body = {}) {
   const url = owner ? `/api/admin/users/${owner}/jobs/${id}/${action}` : action === "stop" ? "/api/jobs/stop" : `/api/jobs/${action}`;
   return api(url, { method: "POST", body: owner ? body : { id, ...body } })
-    .then((r) => { const text = r?.message || { stop: "正在停止…", pause: "已暂停", continue: "已排到最后" }[action]; if (text) toast(text); if (owner) loadSiteJobs(); },
+    .then((r) => {
+      const text = r?.message || (action === "timer" ? (body.at ? `定时 ${hhmm(body.at)} 暂停` : "已取消定时暂停")
+        : { stop: "正在停止…", pause: "已暂停", continue: "已排到最后" }[action]);
+      if (text) toast(text);
+      if (owner) loadSiteJobs();
+    },
           (e) => toast(e.message));
 }
 
@@ -61,6 +68,12 @@ jobMenu.className = "menu job_menu";
 jobMenu.setAttribute("role", "menu");
 jobMenu.hidden = true;
 document.body.appendChild(jobMenu);
+let menuAt = null, pick = null;
+function placeJobMenu() {
+  const h = jobMenu.offsetHeight, w = jobMenu.offsetWidth;
+  jobMenu.style.left = `${Math.max(8, Math.min(menuAt.right - w, innerWidth - w - 8))}px`;
+  jobMenu.style.top = `${menuAt.bottom + 4 + h > innerHeight - 8 ? menuAt.top - h - 4 : menuAt.bottom + 4}px`;
+}
 function openJobMenu(button) {
   const owner = button.closest("[data-board]").dataset.owner, id = button.dataset.jobMenu;
   const j = jobsOf(owner).find((x) => x.id === id);
@@ -70,21 +83,47 @@ function openJobMenu(button) {
     owner ? "" : `<button class="menu_row" role="menuitem" data-open="${esc(id)}"><span class="grow">查看</span></button>`,
     j.state === "queued" && !j.hold ? row("move", "移到最前", 'data-to="0"') : "",
     !j.hold && (j.state === "queued" || (inSlot(j) && learns(j))) ? row("pause", "暂停") : "",
+    j.pause_at ? row("timer", "取消定时暂停", 'data-at=""')
+      : learns(j) && !j.hold && !isPaused(j) ? `<button class="menu_row" role="menuitem" data-timer-pick="${esc(id)}" data-owner="${esc(owner)}" data-menu-keep><span class="grow">定时暂停</span></button>` : "",
     j.state === "paused" ? row("continue", "继续") : "",
     row("stop", "停止", 'data-confirm="确认停止"'),
   ].join("");
   jobMenu.getAnimations().filter((a) => a.id === "out").forEach((a) => a.cancel());  // reopened while fading out
+  jobMenu.classList.remove("picking");
   jobMenu.hidden = false;
-  const at = button.getBoundingClientRect(), h = jobMenu.offsetHeight, w = jobMenu.offsetWidth;
-  jobMenu.style.left = `${Math.max(8, Math.min(at.right - w, innerWidth - w - 8))}px`;
-  jobMenu.style.top = `${at.bottom + 4 + h > innerHeight - 8 ? at.top - h - 4 : at.bottom + 4}px`;
+  menuAt = button.getBoundingClientRect();
+  placeJobMenu();
 }
+/* 定时暂停: the menu turns into a picker of half-hour marks, from five minutes out to a day ahead (the server's limit).
+   Steps keep the menu open (data-menu-keep); 确定 is a plain job action. */
+const HALF = 1800, MARKS = 47;
+function paintPick() {
+  const { owner, id, first, i } = pick, at = first + i * HALF;
+  jobMenu.innerHTML = `<div class="timer_pick" data-menu-keep><span>暂停于</span>
+      <span class="stepper"><button class="btn small" data-timer-step="-1" aria-label="提前" ${i <= 0 ? "disabled" : ""}>−</button>
+        <output>${hhmm(at)}</output><button class="btn small" data-timer-step="1" aria-label="推后" ${i >= MARKS - 1 ? "disabled" : ""}>＋</button></span></div>
+    <div class="timer_ok"><button class="btn small primary" data-job-act="timer" data-id="${esc(id)}" data-owner="${esc(owner)}" data-at="${at}">确定</button></div>`;
+}
+jobMenu.addEventListener("click", (event) => {
+  const start = event.target.closest("[data-timer-pick]"), step = event.target.closest("[data-timer-step]");
+  if (start) {
+    const soon = new Date(Date.now() + 5 * 60e3);
+    soon.setMinutes(soon.getMinutes() < 30 ? 30 : 60, 0, 0);
+    pick = { owner: start.dataset.owner, id: start.dataset.timerPick, first: soon / 1000, i: 2 };
+    jobMenu.classList.add("picking");
+    paintPick();
+    placeJobMenu();
+  } else if (step && pick) {
+    pick.i = Math.max(0, Math.min(MARKS - 1, pick.i + Number(step.dataset.timerStep)));
+    paintPick();
+  }
+});
 function closeJobMenu() {
   if (jobMenu.hidden || jobMenu.getAnimations().some((a) => a.id === "out")) return;
   const out = moves(jobMenu, [{ clipPath: "inset(-30px)" }, { clipPath: "inset(-30px -30px calc(100% + 30px) -30px)", transform: "translateY(-4px)" }],
     { duration: 240, easing: EASE_IO, id: "out" });
-  if (out) out.onfinish = () => { jobMenu.hidden = true; out.cancel(); };
-  else jobMenu.hidden = true;
+  if (out) out.onfinish = () => { jobMenu.hidden = true; jobMenu.classList.remove("picking"); out.cancel(); };
+  else { jobMenu.hidden = true; jobMenu.classList.remove("picking"); }
 }
 
 // Dragging a queued job by its grip (mouse or finger): a ghost follows the pointer; the slot under it, or the gap

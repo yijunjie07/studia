@@ -48,7 +48,7 @@ overlay.addEventListener("click", (event) => { if (event.target === overlay) clo
 
 function pageClick(event) {
   const t = event.target;
-  if (!t.closest("[data-job-menu]")) closeJobMenu();  // its items still act below: the hidden menu keeps them
+  if (!t.closest("[data-job-menu], [data-menu-keep]")) closeJobMenu();  // its items still act below: the hidden menu keeps them
   if (state.meOpen && !t.closest("[data-me]")) closeMe();
   if (t.closest("[data-me]")) { if (state.meOpen) closeMe(); else { state.meOpen = true; renderSidebar(); } return; }
   if (t.closest("[data-signout]")) { signOut(); return; }
@@ -64,8 +64,8 @@ function pageClick(event) {
   if (menuButton) { if (jobMenu.hidden || jobMenu.dataset.for !== menuButton.dataset.jobMenu) { openJobMenu(menuButton); jobMenu.dataset.for = menuButton.dataset.jobMenu; } else closeJobMenu(); }
   const act = t.closest("[data-job-act]");
   if (act) {
-    const { id, jobAct: action, to } = act.dataset, owner = act.dataset.owner ?? act.closest("[data-board]")?.dataset.owner ?? "";
-    jobAct(owner, id, action, to != null ? { to: Number(to) } : {});
+    const { id, jobAct: action, to, at } = act.dataset, owner = act.dataset.owner ?? act.closest("[data-board]")?.dataset.owner ?? "";
+    jobAct(owner, id, action, to != null ? { to: Number(to) } : at != null ? { at: at ? Number(at) : null } : {});
   }
   const fold = t.closest("[data-paused-fold]");
   if (fold) { const k = fold.dataset.pausedFold; state.pausedOpen.has(k) ? state.pausedOpen.delete(k) : state.pausedOpen.add(k); repaint(); }
