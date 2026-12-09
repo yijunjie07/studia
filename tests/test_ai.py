@@ -59,6 +59,24 @@ class ClientTests(unittest.TestCase):
                 with self.assertRaises(AIError):
                     client.answer({"title": "题干"})
 
+    def test_an_unusable_reply_says_why_and_logs_how_it_began(self):
+        cases = [("oops 不是 JSON", "stop", "模型回的不是 JSON", "oops 不是 JSON"),
+                 ('{"answer":"A","explanation":""}', "length", "回答太长被截断", ""),
+                 ("", "content_filter", "被 AI 服务的内容审核拦下", ""),
+                 ('{"answer":"A"}', "stop", "JSON 缺少 answer 或 explanation", '{"answer":"A"}'),
+                 ("x", "weird<script>", "没有正常结束（finish_reason=weirdscript）", "")]
+        for content, finish, reason, opening in cases:
+            with self.subTest(finish=finish, content=content):
+                client, _ = self.client(content, finish)
+                with self.assertLogs("ai.client", level="WARNING") as logs, self.assertRaises(AIResponseError) as caught:
+                    client.answer({"title": "题干"})
+                self.assertIn("（%s）" % reason, str(caught.exception))
+                self.assertIn(reason, logs.output[-1])
+                if opening:
+                    self.assertIn("开头：" + opening, logs.output[-1])
+                else:
+                    self.assertNotIn("开头：", logs.output[-1])
+
     def test_valid_answer_ignores_any_legacy_confidence_field(self):
         for field in ('"confidence":0.1,', '"confidence":null,', '"confidence":"high",',
                       '"confidence":true,', '"confidence":NaN,', '"confidence":-1,',

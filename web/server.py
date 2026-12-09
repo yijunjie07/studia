@@ -913,6 +913,7 @@ class Studia:
                 # No manual-answer or confirm callbacks: unanswerable papers stay unsubmitted.
                 runner = AnswerRunner(ExamAPI(self.client(platform)), ai, output_dir=self.reports_dir,
                                       auto_submit=auto_submit, on_progress=on_progress, max_workers=workers,
+                                      cancel_event=cancel,
                                       memory=self.mooc_memory or MoocAnswerMemory(Path(self.store.path).parent / "mooc-answers.json"))
             names = [(item.get("name") if platform.id == "zhs" else paper_display_name(item)) or "试卷" for _, item, _ in selected]
             # The papers up front, so the page can draw the whole answer sheet before the first one is done.
@@ -983,7 +984,9 @@ class Studia:
                     self.publish({"type": "log", "text": f"{name}：{result['message']}", "job": job["id"],
                                   "level": "error" if status in ("error", "ai_error") else ""})
                 done += status in ("submitted", "saved", "preview")
-                if result.get("stop_queue") or status in ("ai_error", "submission_unknown", "submitting", "paused"):
+                # A paper skipped over an old unconfirmed submission sent nothing new: the rest still run.
+                if result.get("stop_queue") or (status in ("ai_error", "submission_unknown", "submitting", "paused")
+                                                and not result.get("reused")):
                     break
             return f"处理完成 {done}/{len(selected)} 份试卷"
         finally:

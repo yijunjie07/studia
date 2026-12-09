@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from mooc.activities import CourseActivities, discussion_open
 from mooc.main import AIMoocHandler
-from ai.client import AIError, AIServiceError
+from ai.client import AIError, AIResponseError, AIServiceError
 from core.auth import AuthenticationExpired
 from core.api_client import RequestRateLimited
 
@@ -146,6 +146,17 @@ class ActivityTests(unittest.TestCase):
                 result = self.run_course(client, FakeAI([answer]))
                 self.assertEqual(client.writes, [])
                 self.assertEqual(result['evaluation'], 'failed')
+
+    def test_a_malformed_ai_reply_is_asked_again_before_giving_up(self):
+        bad = AIResponseError("AI 响应不是完整的答案 JSON（模型回的不是 JSON）；本题未作答")
+        client, ai = ActivityClient(), FakeAI([bad, "坚持实证，敢于质疑。"])
+        result = self.run_course(client, ai)
+        self.assertEqual(result['discussion_posted'], 1)
+        self.assertEqual(client.writes, [("reply", "ci", "c", "d", "坚持实证，敢于质疑。")])
+        client, ai = ActivityClient(), FakeAI([bad, bad, bad, "不会再问到这里。"])
+        result = self.run_course(client, ai)
+        self.assertEqual((result['discussion_failed'], len(ai.questions)), (1, 3))
+        self.assertEqual(client.writes, [])
 
     def test_incomplete_or_failed_directory_blocks_all_discussion_writes(self):
         for response in (None, {"code": 500, "rows": [], "total": 0},
