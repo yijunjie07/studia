@@ -2,13 +2,14 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock
 
 from core.issue_check import build_issue_check, make_finding
 from web.accounts import Accounts
 from web.hosting import HostedAccess, Hub
-from web.server import HttpError
+from web.server import JOBS, HttpError
 
 
 def make_check(job_id="j1", course="c1", kind="study", code="unknown_type", name="互动实验"):
@@ -76,6 +77,39 @@ class IssueReportPerCourseTest(unittest.TestCase):
         self.assertEqual(row["headline"], "有 3 项未能自动完成的课程内容")
         self.assertEqual(row["job_kind"], "answer")
 
+    def test_same_job_kind_headline_uses_all_merged_items(self):
+        self.accounts.submit_issue_report(make_check("j1", name="甲"), uid="u1", username="alice")
+        self.accounts.submit_issue_report(
+            make_check("j2", code="unverified_unit", name="乙"), uid="u1", username="alice"
+        )
+        row = self.accounts.issue_reports()[0]
+        self.assertEqual(row["payload"]["counts"]["total"], 2)
+        self.assertEqual(row["headline"], "发现 2 项未适配或提交后仍未完成的内容")
+
+    def test_member_notes_stay_private_and_do_not_replace_the_ignored_explanation(self):
+        self.accounts.submit_issue_report(make_check("j1"), uid="u1", username="alice")
+        self.accounts.submit_issue_report(make_check("j2"), uid="u2", username="bob")
+        row_id = self.accounts.issue_reports()[0]["id"]
+        self.accounts.set_issue_report_status(row_id, "ignored", "请到平台手动完成")
+        self.accounts.add_issue_note(make_check("j1"), uid="u1", username="alice", note="alice 的补充")
+        row = self.accounts.issue_reports()[0]
+        reporter = next(entry for entry in row["reporters"] if entry["username"] == "alice")
+        self.assertEqual(reporter["note"], "alice 的补充")
+        self.assertNotIn("alice 的补充", json.dumps(row["timeline"], ensure_ascii=False))
+        for uid in ("u1", "u2"):
+            member = self.accounts.member_issue_reports(uid)[0]
+            self.assertEqual(member["note"], "请到平台手动完成")
+            self.assertNotIn("alice 的补充", json.dumps(member, ensure_ascii=False))
+        raw = raw_row(self.accounts, row_id)
+        legacy = json.loads(raw["timeline_json"])
+        legacy.append({"status": "ignored", "at": 9999999999.0, "event": "note", "note": "旧版成员说明"})
+        self.accounts.db.execute("UPDATE issue_reports SET timeline_json = ? WHERE id = ?",
+                                 (json.dumps(legacy, ensure_ascii=False), row_id))
+        for uid in ("u1", "u2"):
+            member = self.accounts.member_issue_reports(uid)[0]
+            self.assertEqual(member["note"], "请到平台手动完成")
+            self.assertNotIn("旧版成员说明", json.dumps(member, ensure_ascii=False))
+
     def test_resolved_reopens_and_ignored_only_reopens_for_new_items(self):
         rid = self.accounts.submit_issue_report(make_check("j1"), uid="u1", username="alice")["id"]
         self.accounts.set_issue_report_status(rid, "resolved")
@@ -130,7 +164,8 @@ class IssueReportNoteApiTest(unittest.TestCase):
         self.assertEqual(row["report_count"], 1)
         self.assertEqual(row["source"], "auto")
         self.assertEqual(row["reporters"][0]["note"], "这里需要补充")
-        self.assertEqual(row["timeline"][-1]["event"], "note")
+        self.assertNotIn("note", row["timeline"][-1])
+        self.assertNotIn("这里需要补充", json.dumps(row["timeline"], ensure_ascii=False))
         self.post({"job_id": "j1", "note": "最新说明"})
         row = self.hub.accounts.issue_reports()[0]
         self.assertEqual(row["report_count"], 1)
@@ -149,6 +184,27 @@ class IssueReportNoteApiTest(unittest.TestCase):
             self.post({"job_id": "j1", "note": "  "})
         self.assertEqual(blank.exception.status, 400)
         self.assertEqual(self.hub.accounts.issue_reports()[0]["report_count"], 1)
+    def test_only_an_existing_reporter_can_add_a_note(self):
+        self.add_job()
+        other_uid = self.hub.accounts.create_user("bob", "bob-password")
+        other_ctx = {"app": self.hub.app(other_uid), "user": self.hub.accounts.user(other_uid),
+                     "session": {"csrf": "c"}, "token": "t"}
+        check = make_check("bob-job")
+        other_ctx["app"].history.insert(0, {"id": "bob-job", "issue_check": check})
+        with self.assertRaises(HttpError) as missing:
+            self.access.private(self.request, "POST", "/api/reports", {},
+                                {"job_id": "bob-job", "note": "我也遇到了"}, other_ctx)
+        self.assertEqual(missing.exception.status, 404)
+        row = self.hub.accounts.issue_reports()[0]
+        self.assertEqual(row["report_count"], 1)
+        self.assertEqual(row["reporter_count"], 1)
+        self.assertEqual(self.hub.accounts.member_issue_reports(other_uid), [])
+
+    def test_long_course_id_uses_the_same_key_as_archiving(self):
+        check = make_check("long", course="c" * 200)
+        self.app.history.insert(0, {"id": "long", "issue_check": check})
+        self.hub.record_issue_check(self.uid, check)
+        self.assertTrue(self.post({"job_id": "long", "note": "补充"})["ok"])
 
 
 class IssueReportMigrationTest(unittest.TestCase):
@@ -238,6 +294,36 @@ class IssueReportMigrationTest(unittest.TestCase):
             rows = Accounts(directory).issue_reports()
             self.assertEqual([(row["id"], row["status"]) for row in rows], [("r2", "open")])
 
+    def test_status_uses_open_then_fixing_then_the_latest_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            accounts = Accounts(directory)
+            self.insert(accounts, status="resolved", updated=150.0)
+            self.insert(accounts, id="r2", fingerprint="old-2", status="ignored", updated=200.0,
+                        timeline=[{"status": "ignored", "at": 200.0, "note": "请到平台手动完成"}])
+            accounts.db.execute("DELETE FROM settings WHERE key = 'issue_reports_per_course_v1'")
+            accounts.db.close()
+            accounts = Accounts(directory)
+            merged = accounts.issue_reports()[0]
+            self.assertEqual(merged["status"], "ignored")
+            self.assertEqual(accounts.member_issue_reports("u1")[0]["note"], "请到平台手动完成")
+
+    def test_a_truncated_timeline_keeps_the_latest_ignored_explanation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            accounts = Accounts(directory)
+            ignored = [{"status": "fixing", "at": 100.0 + i} for i in range(29)] + [
+                {"status": "ignored", "at": 200.0, "note": "请到平台手动完成"}]
+            resolved = [{"status": "fixing", "at": 300.0 + i} for i in range(30)]
+            self.insert(accounts, status="ignored", timeline=ignored, updated=200.0)
+            self.insert(accounts, id="r2", fingerprint="old-2", status="ignored",
+                        timeline=resolved, updated=400.0)
+            accounts.db.execute("DELETE FROM settings WHERE key = 'issue_reports_per_course_v1'")
+            accounts.db.close()
+            accounts = Accounts(directory)
+            merged = accounts.issue_reports()[0]
+            self.assertLessEqual(len(json.loads(raw_row(accounts, merged["id"])["timeline_json"])), 30)
+            self.assertIn({"status": "ignored", "at": 200.0, "note": "请到平台手动完成"}, merged["timeline"])
+            self.assertEqual(accounts.member_issue_reports("u1")[0]["note"], "请到平台手动完成")
+
     def test_a_failing_merge_does_not_stop_start_up_and_is_retried(self):
         with tempfile.TemporaryDirectory() as directory:
             self.seed(directory)
@@ -249,6 +335,49 @@ class IssueReportMigrationTest(unittest.TestCase):
             self.assertFalse(accounts.setting("issue_reports_per_course_v1", False))
             accounts.db.close()
             self.assertEqual(len(Accounts(directory).issue_reports()), 2)  # the next start merges
+
+
+class HostedFiledEventTest(unittest.TestCase):
+    def _run_stub_job(self, app, target):
+        events = []
+        original = app.publish
+        app.publish = lambda event: (events.append(event), original(event))
+        job = {
+            "id": "filed1", "kind": "study", "title": "自动学习", "course": "c1", "course_name": "课程 c1",
+            "platform": "mooc", "cancel": threading.Event(), "state": "running", "summary": "", "started": 100.0,
+            "ended": None, "lines": [], "progress": {}, "findings": [make_finding("unknown_type", name="互动实验")],
+        }
+        app.jobs[job["id"]] = job
+        JOBS[job["id"]] = app
+        app._run_job(job, target, None)
+        return job, events
+
+    def test_hosted_end_event_and_saved_job_only_get_filed_after_archiving(self):
+        with tempfile.TemporaryDirectory() as directory:
+            hub = Hub(directory, "http://127.0.0.1:8080", key=os.urandom(32))
+            uid = hub.accounts.create_user("alice", "alice-password")
+            app = hub.app(uid)
+            job, events = self._run_stub_job(app, lambda: "学习完成")
+            final = [e for e in events if e.get("type") == "job"][-1]
+            self.assertTrue(job["issue_check"]["filed"])
+            self.assertTrue(final["issue_check"]["filed"])
+            saved = app._saved()["history"][0]
+            self.assertTrue(saved["issue_check"]["filed"])
+            self.assertTrue(hub.record_issue_check(uid, job["issue_check"]))
+
+    def test_a_failing_archiver_leaves_filed_off(self):
+        with tempfile.TemporaryDirectory() as directory:
+            hub = Hub(directory, "http://127.0.0.1:8080", key=os.urandom(32))
+            uid = hub.accounts.create_user("alice", "alice-password")
+            app = hub.app(uid)
+            original = hub.record_issue_check
+            with unittest.mock.patch.object(hub, "record_issue_check", side_effect=RuntimeError("坏库")):
+                job, events = self._run_stub_job(app, lambda: "学习完成")
+            self.assertNotIn("filed", job["issue_check"])
+            final = [e for e in events if e.get("type") == "job"][-1]
+            self.assertNotIn("filed", final["issue_check"])
+            hub.accounts.set_setting("issue_report", False)
+            self.assertFalse(original(uid, job["issue_check"]))
 
 
 if __name__ == "__main__":

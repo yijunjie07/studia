@@ -283,7 +283,7 @@ state.myReports = scenario.reports || [];
 state.history = [];
 const job = {
   title: "自动学习", state: "done", platform: "mooc", course: "c1", summary: "",
-  issue_check: { fingerprint: "fp", items: [{ code: "unknown_type", label: "未适配资源类型", name: "单元1" }] },
+  issue_check: { fingerprint: "fp", platform: "mooc", course_id: "c1", items: [{ code: "unknown_type", label: "未适配资源类型", name: "单元1" }] },
 };
 process.stdout.write(fixButtons(job, 0));
 """
@@ -315,12 +315,23 @@ class AdaptIssueButtonTest(unittest.TestCase):
         return out.stdout
 
     def test_hosted_button_says_it_is_already_reported(self):
-        html = self._run(mode="hosted")
-        self.assertIn("已上报", html)
+        html = self._run(mode="hosted", reports=[
+            {"fingerprint": "different-course-key", "platform": "mooc", "course_id": "c1", "status": "resolved"}
+        ])
+        self.assertIn("已修好", html)
         self.assertNotIn("上报问题", html)
 
     def test_local_button_is_unchanged(self):
         self.assertIn("上报问题", self._run(mode="local"))
+
+
+class IssueQueueSourceTest(unittest.TestCase):
+    def test_hosted_completion_popups_require_server_filed(self):
+        for name, marker in (("jobs.js", "event.issue_check.filed"), ("login.js", "ended.issue_check.filed")):
+            with self.subTest(name=name):
+                source = (APP / name).read_text(encoding="utf-8")
+                self.assertIn(marker, source)
+                self.assertIn('session.mode === "hosted"', source)
 
 
 class AdminReportsSourceTest(unittest.TestCase):

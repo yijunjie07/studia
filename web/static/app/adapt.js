@@ -19,7 +19,8 @@ const shortTime = (t) => {
   return `${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
 };
 const lastAt = (r, status) => [...(r.timeline || [])].reverse().find((e) => !status || e.status === status)?.at || 0;
-const reportOf = (fingerprint) => (fingerprint && (state.myReports || []).find((r) => r.fingerprint === fingerprint)) || null;
+const reportOf = (check) => check && (state.myReports || []).find((r) => check.course_id
+  ? r.platform === check.platform && r.course_id === check.course_id : r.fingerprint === check.fingerprint) || null;
 const unseenFixed = () => (state.myReports || []).filter((r) => r.status === "resolved" && lastAt(r, "resolved") > state.myReportsSeen);
 // Administrators already see every report, with its evidence, in the admin panel.
 const adaptVisible = () => session.mode === "hosted" && Boolean(session.user) && session.user.role !== "admin" && state.issueReport;
@@ -96,11 +97,11 @@ function fixButtons(j, i) {
   const type = TYPE_OF[j.title];
   // On a site the server already reported the problem: say where it is. A settled one links to 适配进度; an open one
   // opens the notice, where a note can still be added. Locally (nothing recorded) it is the plain report button.
-  const known = reportOf(j.issue_check?.fingerprint);
+  const known = reportOf(j.issue_check);
   const word = known && ADAPT_STATUS[known.status]?.[1];
   const issueBtn = !(state.issueReport && j.issue_check?.items?.length) ? ""
     : word && (known.status === "resolved" || known.status === "ignored") ? `<button class="btn small" data-go="#/adapt">${word}</button>`
-    : `<button class="btn small" data-history-issue="${i}">${word || (session.mode === "hosted" || j.issue_check.reported ? "已上报" : "上报问题")}</button>`;
+    : `<button class="btn small" data-history-issue="${i}">${word || (session.mode === "hosted" ? "已上报" : "上报问题")}</button>`;
   // An update stopped it and it was not restarted on its own (answering, or interrupted too long ago).
   if (j.state === "stopped" && j.summary === "更新时中断" && i === state.history.findIndex((x) => x.course === j.course && x.title === j.title)) {
     return type === "answer" ? `<button class="btn small" data-go="#/course/${j.platform}/${j.course}/answer">重新作答</button>`

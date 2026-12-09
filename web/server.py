@@ -722,9 +722,15 @@ class Studia:
                 self._save()
             if issue_check is not None and callable(self.on_issue_check):
                 try:
-                    self.on_issue_check(dict(issue_check))
+                    filed = bool(self.on_issue_check(dict(issue_check)))
                 except Exception:
                     logger.debug("自动记录适配检查结果失败", exc_info=True)
+                else:
+                    if filed:
+                        with self.lock:
+                            if job.get("issue_check") is not None:
+                                job["issue_check"]["filed"] = True
+                            self._save()
             log_end = logger.error if state == "error" else logger.warning if state == "waiting" else logger.info
             log_end("任务结束 · %s · 课程「%s」（%s）· %s · 状态：%s · %s",
                     pname, course_name, course_id, title, state, summary or "无")

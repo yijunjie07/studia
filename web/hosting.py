@@ -697,11 +697,12 @@ class Hub:
     def record_issue_check(self, uid, check):
         """Silently aggregate post-task adaptation findings into the site-wide radar when enabled."""
         if not self.issue_report() or not isinstance(check, dict):
-            return
+            return False
         user = self.accounts.user(uid) or {}
         username = user.get("username") or uid
         self.accounts.submit_issue_report(check, uid=uid, username=username, source="auto")
         self.notify_open_reports()
+        return True
 
     def smtp(self):
         return self.site_store.get("smtp")

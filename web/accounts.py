@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from core.log import redact
+from core.observability.findings import _headline
 
 ITERATIONS = 600_000  # PBKDF2-SHA256, OWASP 2023; scrypt is missing from LibreSSL builds
 USERNAME = re.compile(r"^[\w.\-]{2,32}$")
@@ -515,7 +516,8 @@ class Accounts:
     def _timeline(cls, row):
         """Status changes after the report was found: [{"status", "at"[, "event"]}], oldest first."""
         raw = cls._parse_json(row["timeline_json"] if "timeline_json" in row.keys() else "[]", [])
-        return [entry for entry in raw if isinstance(entry, dict) and entry.get("status") in ISSUE_REPORT_STATUSES
+        return [entry for entry in raw if isinstance(entry, dict) and entry.get("event") != "note"
+                and entry.get("status") in ISSUE_REPORT_STATUSES
                 and isinstance(entry.get("at"), (int, float))][-MAX_REPORT_TIMELINE:]
 
     @classmethod
@@ -655,9 +657,13 @@ class Accounts:
         }
 
     @staticmethod
-    def _course_fingerprint(platform, course_id, fallback):
+    def _course_key(platform, course_id):
+        return str(platform or "")[:32], str(course_id or "")[:128]
+
+    @classmethod
+    def _course_fingerprint(cls, platform, course_id, fallback):
         """One archive row per course; checks without a course id retain their own grouping."""
-        platform, course_id = str(platform or ""), str(course_id or "")
+        platform, course_id = cls._course_key(platform, course_id)
         if not course_id:
             return str(fallback or "")[:64]
         return hashlib.sha256(("course|%s|%s" % (platform, course_id)).encode("utf-8")).hexdigest()[:16]
@@ -683,7 +689,7 @@ class Accounts:
         return merged
 
     @classmethod
-    def _merged_payload(cls, newer, older, mixed_jobs=False):
+    def _merged_payload(cls, newer, older, mixed_jobs=False, job_kind=""):
         payload = dict(newer) if isinstance(newer, dict) else {}
         old_payload = older if isinstance(older, dict) else {}
         items = cls._merged_items(payload.get("items"), old_payload.get("items"))
@@ -696,6 +702,8 @@ class Accounts:
         payload["counts"] = counts
         if mixed_jobs:
             payload["headline"] = "有 %d 项未能自动完成的课程内容" % len(items)
+        else:
+            payload["headline"] = _headline(job_kind, counts, items)
         return payload
 
     def _migrate_issue_report_courses(self):
@@ -711,21 +719,33 @@ class Accounts:
                 group.sort(key=lambda row: (float(row["updated"] or 0), row["id"]), reverse=True)
                 keeper = group[0]
                 payloads = [self._parse_json(row["payload_json"], {}) for row in group]
-                mixed_jobs = len({row["job_kind"] for row in group}) > 1
+                mixed_jobs = len({row["job_kind"] for row in group}) > 1 or any(
+                    "未能自动完成的课程内容" in str(row["headline"] or "") for row in group
+                )
                 payload = payloads[0]
                 for older in payloads[1:]:
-                    payload = self._merged_payload(payload, older, mixed_jobs)
+                    payload = self._merged_payload(payload, older, mixed_jobs, keeper["job_kind"])
                 if len(group) == 1:
-                    payload = self._merged_payload(payload, {}, mixed_jobs)
+                    payload = self._merged_payload(payload, {}, mixed_jobs, keeper["job_kind"])
                 reporters = self._merge_reporters([
                     entry for row in group for entry in self._parse_json(row["reporters_json"], [])
                 ])
                 timeline = sorted(
                     [entry for row in group for entry in self._timeline(row)],
                     key=lambda entry: float(entry["at"]),
-                )[-MAX_REPORT_TIMELINE:]
+                )
+                ignored_notes = [entry for entry in timeline
+                                 if entry.get("status") == "ignored" and entry.get("note")]
+                timeline = timeline[-MAX_REPORT_TIMELINE:]
+                if ignored_notes and ignored_notes[-1] not in timeline:
+                    timeline = sorted(
+                        [ignored_notes[-1]] + [entry for entry in timeline if entry is not ignored_notes[-1]][1 - MAX_REPORT_TIMELINE:],
+                        key=lambda entry: float(entry["at"]),
+                    )
                 statuses = {row["status"] for row in group}
-                status = next((state for state in ISSUE_REPORT_STATUSES if state in statuses), "open")
+                status = "open" if "open" in statuses else "fixing" if "fixing" in statuses else (
+                    keeper["status"] if keeper["status"] in ISSUE_REPORT_STATUSES else "open"
+                )
                 fingerprint = self._course_fingerprint(keeper["platform"], keeper["course_id"], keeper["fingerprint"])
                 for old in group[1:]:
                     self.db.execute("DELETE FROM issue_reports WHERE id = ?", (old["id"],))
@@ -750,8 +770,7 @@ class Accounts:
         if not isinstance(check, dict) or not check.get("fingerprint"):
             raise AccountError("上报内容无效")
         source = source if source in ISSUE_REPORT_SOURCES else "manual"
-        platform = str(check.get("platform") or "")[:32]
-        course_id = str(check.get("course_id") or "")[:128]
+        platform, course_id = self._course_key(check.get("platform"), check.get("course_id"))
         fingerprint = self._course_fingerprint(platform, course_id, check["fingerprint"])
         course_name = str(check.get("course_name") or "未知课程")[:160]
         course_type = str(check.get("course_type") or "")[:80]
@@ -798,7 +817,7 @@ class Accounts:
                 "未能自动完成的课程内容" in str(existing["headline"] or "")
                 or bool(job_kind and existing["job_kind"] and job_kind != existing["job_kind"])
             )
-            payload = self._merged_payload(check, old_payload, mixed_jobs)
+            payload = self._merged_payload(check, old_payload, mixed_jobs, job_kind or existing["job_kind"])
             headline = str(payload.get("headline") or check.get("headline") or existing["headline"])[:200]
             status = existing["status"]
             if not same_job and (status == "resolved" or status == "ignored" and has_new_problem):
@@ -843,7 +862,8 @@ class Accounts:
         clean_note = self._clean_note(note)[:MAX_MEMBER_NOTE]
         if not clean_note:
             raise AccountError("请填写补充说明")
-        fingerprint = self._course_fingerprint(check.get("platform"), check.get("course_id"), check["fingerprint"])
+        platform, course_id = self._course_key(check.get("platform"), check.get("course_id"))
+        fingerprint = self._course_fingerprint(platform, course_id, check["fingerprint"])
         with self.transaction():
             row = self.db.execute("SELECT * FROM issue_reports WHERE fingerprint = ?", (fingerprint,)).fetchone()
             if row is None:
@@ -853,16 +873,11 @@ class Accounts:
             key = str(uid or "")
             reporter = next((entry for entry in reporters if entry.get("uid") == key), None)
             if reporter is None:
-                reporter = {"uid": key, "username": str(username or "成员")[:64], "job_id": "",
-                            "job_ids": [], "count": 0, "at": now, "note": "", "source": "manual"}
-                reporters.insert(0, reporter)
+                return None
             reporter.update(note=clean_note, at=now, source="manual")
             self.db.execute(
-                "UPDATE issue_reports SET reporters_json = ?, timeline_json = ?, updated = ? WHERE id = ?",
-                (
-                    json.dumps(reporters, ensure_ascii=False),
-                    self._timeline_with(row, row["status"], now, "note", clean_note), now, row["id"],
-                ),
+                "UPDATE issue_reports SET reporters_json = ?, updated = ? WHERE id = ?",
+                (json.dumps(reporters, ensure_ascii=False), now, row["id"]),
             )
             return {"id": row["id"], "fingerprint": fingerprint, "already_reported": True,
                     "report_count": int(row["report_count"] or 1), "reporter_count": max(1, len(reporters)),
