@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import core.log
 from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, TaskUnavailableError
+from zyk.exam_api import ZykExamAPI
 from mooc.paper import paper_display_name
 from ai.client import AIClient, AIError, AIServiceError
 from mooc.answer import AnswerRunner
@@ -911,7 +912,8 @@ class Studia:
                     memory=self.memory or ZhsAnswerMemory(Path(self.store.path).parent / "zhs-answers.json"))
             else:
                 # No manual-answer or confirm callbacks: unanswerable papers stay unsubmitted.
-                runner = AnswerRunner(ExamAPI(self.client(platform)), ai, output_dir=self.reports_dir,
+                exam_api = ZykExamAPI(self.client(platform)) if platform.id == "zyk" else ExamAPI(self.client(platform))
+                runner = AnswerRunner(exam_api, ai, output_dir=self.reports_dir,
                                       auto_submit=auto_submit, on_progress=on_progress, max_workers=workers,
                                       cancel_event=cancel,
                                       memory=self.mooc_memory or MoocAnswerMemory(Path(self.store.path).parent / "mooc-answers.json"))
@@ -926,6 +928,9 @@ class Studia:
             for (course, item, category), name in zip(selected, names):
                 if cancel.is_set():
                     break
+                if platform.id == "zyk":
+                    # The shared runner takes course["id"] as courseInfoId; a 资源库 row's id may be the enrollment.
+                    course = dict(course, id=course.get("courseInfoId") or course.get("id"))
                 try:
                     result = runner.run_paper(course, item, category)
                 except (CaptchaRequired, StudyTimeLimit) as exc:
@@ -957,7 +962,7 @@ class Studia:
                         field_keys = (
                             ("id", "examId", "categoryId", "typeId", "questionSettingMethod", "status", "answerCount",
                              "minSubmitDuration")
-                            if platform.id == "mooc"
+                            if platform.id in ("mooc", "zyk")
                             else ("id", "answerCount", "frequency", "zhs")
                         )
                         fields = core.log.summarize_fields(item, keys=field_keys)
@@ -1018,7 +1023,7 @@ class Studia:
 class _EventLogHandler(logging.Handler):
     """Forward course and answer log lines (already redacted at the source) to the page."""
 
-    PREFIXES = ("zhs.", "mooc.", "core.log", "core.answer_memory", "ai.")
+    PREFIXES = ("zhs.", "mooc.", "zyk.", "core.log", "core.answer_memory", "ai.")
 
     def __init__(self, app=None):
         super().__init__(logging.INFO)

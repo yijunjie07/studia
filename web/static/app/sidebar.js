@@ -7,7 +7,54 @@ import { adaptVisible, unseenFixed } from "./adapt.js";
 
 /* ---------------------------------------------------------------- sidebar */
 
-const INITIAL = { mooc: "M", zhs: "智" };
+const INITIAL = { mooc: "M", zhs: "智", zyk: "资" };
+
+// MOOC and 资源库 share one 职教云 SSO login; group them into a single account row while keeping
+// their course tabs separate in the sidebar.
+function accountGroups(platforms = state.platforms) {
+  const groups = [];
+  let zjy = null;
+  for (const p of platforms) {
+    if (p.login === "browser") {
+      if (!zjy) {
+        zjy = { id: p.id, icon: p.id, initial: "职", name: "职教云", login: "browser", members: [] };
+        groups.push(zjy);
+      }
+      zjy.members.push(p);
+    } else {
+      groups.push({ id: p.id, icon: p.id, initial: INITIAL[p.id] || p.name.slice(0, 1), name: p.name, login: p.login, members: [p] });
+    }
+  }
+  return groups.map((g) => {
+    const logged_in = g.members.some((m) => m.logged_in);
+    // Members without a usable login: the row says which, and keeps a sign-in entry for them.
+    const missing = g.members.filter((m) => !m.logged_in);
+    const lapsed = !logged_in && missing.some((m) => m.lapsed);
+    const primary = g.members[0];
+    let status;
+    if (g.members.length === 1) {
+      status = platformStatus(primary);
+    } else if (!logged_in) {
+      status = lapsed ? "登录已过期 · MOOC / 资源库" : "未登录 · MOOC / 资源库";
+    } else {
+      status = g.members.map((m) => (m.logged_in
+        ? (state.courses[m.id] ? `${m.short} ${state.courses[m.id].length} 门` : `${m.short} 已登录`)
+        : `${m.short} ${m.lapsed ? "已过期" : "未登录"}`)).join(" · ");
+    }
+    return {
+      ...g,
+      logged_in,
+      lapsed,
+      needs_login: missing.length > 0,
+      // Where the row's sign-in entry goes: the member that still has to sign in.
+      loginId: (missing[0] || primary).id,
+      rescan: primary.rescan,
+      rescan_at: primary.rescan_at,
+      status,
+      loginLabel: g.login === "browser" ? "职教云登录" : "登录",
+    };
+  });
+}
 // The sign-in centre's ticket lapsed: studying carries on, the Q&A board waits for a fresh scan.
 const rescanLink = (p) => `#/login/${p.id}/again`;
 // It lasts eight hours from the scan (rescan_at); the last stretch is the time to finish today's Q&A or scan early.
@@ -115,7 +162,12 @@ function renderSidebar() {
   patch($(".switcher_wrap"), platforms);
 
   const courses = [];
-  if (!p.logged_in) courses.push(item(`#/login/${p.id}`, ICON.login, `${p.lapsed ? "重新" : ""}登录${/^[A-Za-z]/.test(p.short) ? " " : ""}${p.short}`));
+  if (!p.logged_in) {
+    const loginText = p.login === "browser"
+      ? (p.lapsed ? "重新登录职教云" : "职教云登录")
+      : `${p.lapsed ? "重新" : ""}登录${/^[A-Za-z]/.test(p.short) ? " " : ""}${p.short}`;
+    courses.push(item(`#/login/${p.id}`, ICON.login, loginText));
+  }
   else if (!state.courses[p.id]) courses.push(`<div class="nav_item quiet loading"><span class="label">正在读取课程…</span></div>`);
   else courses.push(...state.courses[p.id].map((c) => {
     const busy = state.jobs.some((j) => j.platform === p.id && j.course === c.id);
@@ -186,6 +238,6 @@ function placeInk() {
 }
 
 export {
-  INITIAL, PHONE, QA_RING_C, QA_SOON, closeMe, currentPlatform, homeOf, hoursLeft, learnt, platformStatus, qaClock,
+  INITIAL, PHONE, QA_RING_C, QA_SOON, accountGroups, closeMe, currentPlatform, homeOf, hoursLeft, learnt, platformStatus, qaClock,
   qaClockParts, qaLeft, qaSoon, renderSidebar, rescanLink, rescannable, switchPlatform,
 };

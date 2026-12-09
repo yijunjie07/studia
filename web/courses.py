@@ -11,12 +11,13 @@ from core.task_capabilities import task_availability, task_type_label
 from core.task_metrics import completion_with_score, score_text
 from mooc.exam_api import ExamAPI, ExamError
 from mooc.paper import paper_display_name, paper_exam_id
+from zyk.exam_api import ZykExamAPI
 from zhs.answer import catalog
 from zhs.api import CaptchaRequired
 from web.errors import HttpError
 from web.platforms import CACHE_TTL, WAITING_TTL, _course_id, course_features
 
-STATUS_LABEL = {"submitted": "已提交", "draft": "未提交", "not_started": "未作答", "unknown": "状态未知"}
+STATUS_LABEL = {"submitted": "已提交", "draft": "未提交", "not_started": "未作答", "unknown": "状态未知", "read_failed": "读取失败"}
 
 # Into the daily log file like the platform modules, so the admin's log export shows papers Studia cannot do yet.
 logger = core.log.Logger(__name__).get_log()
@@ -28,15 +29,15 @@ def _task_id(pid, item, category):
     return "%s-%s" % (category, re.sub(r"[^\w-]", "_", paper_exam_id(item)))
 
 
-def _mooc_catalog(client, row):
-    """MOOC homework, exams and quizzes with their completion state, read in parallel."""
-    api = ExamAPI(client)
+def _mooc_catalog(client, row, api_cls=ExamAPI):
+    """MOOC/ZYK homework, exams and quizzes with their completion state, read in parallel."""
+    api = api_cls(client)
 
     def status(exam_id):
         try:
             return api.completion_status(exam_id)
         except ExamError:
-            return "unknown"
+            return "read_failed"
 
     with ThreadPoolExecutor(INTERACTIVE_WORKERS) as pool:
         categories = (1, 2, 3)
@@ -180,7 +181,11 @@ class Courses:
         pid = platform.id
         client = self.app.client(platform)
         try:
-            entries = catalog(client, row) if pid == "zhs" else _mooc_catalog(client, row)
+            entries = (
+                catalog(client, row) if pid == "zhs"
+                else _mooc_catalog(client, row, api_cls=ZykExamAPI) if pid == "zyk"
+                else _mooc_catalog(client, row)
+            )
         except AuthenticationExpired:
             raise self.app.expire(platform)
         except CaptchaRequired as exc:
@@ -210,11 +215,11 @@ class Courses:
             kind_label = "作业" if pid == "zhs" and category == 1 else "考试" if pid == "zhs" else task_type_label(item, category)
             status_label = ("已提交" if done else availability.label or ("未开考" if item.get("_start") else None)
                             or STATUS_LABEL.get(item.get("_completion_status"), "未作答"))
-            unknown_mooc_type = pid == "mooc" and item.get("typeId") not in (None, "", 1, "1", 3, "3", 4, "4")
+            unknown_mooc_type = pid in ("mooc", "zyk") and item.get("typeId") not in (None, "", 1, "1", 3, "3", 4, "4")
             if (not availability.available and availability.label in diagnostic_labels) or unknown_mooc_type:
                 field_keys = ("id", "examId", "categoryId", "typeId", "questionSettingMethod",
                               "status", "answerCount", "minSubmitDuration", "startTime", "endTime", "tjzt",
-                              "score") if pid == "mooc" else (
+                              "score") if pid in ("mooc", "zyk") else (
                               "id", "startTime", "endTime", "score", "answerCount", "frequency", "zhs", "_entry")
                 logger.warning(
                     "发现未适配或受限试卷 · %s · 课程「%s」（%s）· 试卷「%s」（%s）· 状态：%s · 原因：%s · 原始字段：%s",

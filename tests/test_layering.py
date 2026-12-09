@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-LAYER = {"core": 0, "ai": 1, "mooc": 2, "zhs": 2, "web": 3, "tools": 4}
+LAYER = {"core": 0, "ai": 1, "mooc": 2, "zhs": 2, "zyk": 2, "web": 3, "tools": 4}
 
 
 def imported_packages(path):

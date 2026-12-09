@@ -80,10 +80,17 @@ async function afterLogin(pid) {
   const back = state.returnTo;  // read first: a repaint may route away while this waits
   state.returnTo = "";
   toast("登录成功");
-  forgetPlatform(pid);
+  const current = platformOf(pid);
+  const linked = current?.login === "browser"
+    ? state.platforms.filter((x) => x.login === "browser").map((x) => x.id)
+    : [pid];
+  linked.forEach(forgetPlatform);
   await refreshState();
   // Go in now: the platform takes a second or more for the course list, and the page fills in when it lands.
   const courses = state.courses[pid] ? null : loadCourses(pid);
+  for (const id of linked) {
+    if (id !== pid && platformOf(id)?.logged_in && !state.courses[id]) loadCourses(id);
+  }
   if (back) { go(back); return; }
   switchPlatform(pid);
   // The desktop opens the first course once the list is in (as boot does), unless the user went elsewhere.

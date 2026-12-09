@@ -252,6 +252,53 @@ class ActivityTests(unittest.TestCase):
             with self.subTest(row=row):
                 self.assertEqual(discussion_open(row, now=now), expected)
 
+    def test_prefers_guess_mode_and_handles_image_only_discussion_body(self):
+        class GuessCapableAI:
+            def __init__(self):
+                self.answer_calls = []
+                self.guess_calls = []
+
+            def answer(self, question):
+                self.answer_calls.append(question)
+                return {"answer": None, "explanation": "缺少图片"}
+
+            def guess(self, question):
+                self.guess_calls.append(question)
+                return {"answer": "导数反映函数局部变化率。", "explanation": "基于主题作答"}
+
+        client = ActivityClient()
+        client.details['d']['content'] = '<p><img src="https://example.test/formula.png"></p>'
+        ai = GuessCapableAI()
+        result = self.run_course(client, ai)
+        self.assertEqual(result['discussion_posted'], 1)
+        self.assertEqual(ai.answer_calls, [])
+        self.assertEqual(len(ai.guess_calls), 1)
+        self.assertIn('正文为空或仅含图片/附件', ai.guess_calls[0]['context'])
+        self.assertEqual(client.writes[0][4], '导数反映函数局部变化率。')
+
+    def test_retries_once_on_malformed_ai_response_and_logs_explanation_on_null(self):
+        client = ActivityClient()
+        ai = FakeAI([AIResponseError('AI 响应不是完整的答案 JSON'), '导函数描述导数变化规律。'])
+        result = self.run_course(client, ai)
+        self.assertEqual(result['discussion_posted'], 1)
+        self.assertEqual(len(ai.questions), 2)
+
+        class NullWithReasonAI:
+            def answer(self, question):
+                return {"answer": None, "explanation": "缺少题目附图"}
+
+        messages = []
+        class CaptureLog:
+            def error(self, fmt, *args):
+                messages.append(fmt % args)
+            def info(self, fmt, *args):
+                pass
+
+        client2 = ActivityClient()
+        result2 = CourseActivities(client2, NullWithReasonAI(), log=CaptureLog()).run_course(COURSE)
+        self.assertEqual(result2['discussion_failed'], 1)
+        self.assertTrue(any('缺少题目附图' in m for m in messages))
+
 
 if __name__ == '__main__':
     unittest.main()

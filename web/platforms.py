@@ -7,6 +7,8 @@ from mooc.api import AIMoocApi
 from mooc.main import AIMoocHandler, course_units as mooc_units
 from zhs.api import ZHSApi, course_offers
 from zhs.main import ZHSHandler, course_units as zhs_units
+from zyk.api import ZykApi
+from zyk.main import ZykHandler, course_units as zyk_units
 
 # The platform's unit and paper lists take seconds to tens of seconds; reuse them for a while.
 CACHE_TTL = 600
@@ -19,6 +21,8 @@ PLATFORMS = {
              "handler": AIMoocHandler, "units": mooc_units, "answer": True, "review": False, "needs_ai": True},
     "zhs": {"name": "智慧树", "short": "智慧树", "login": "qr", "api": ZHSApi,
             "handler": ZHSHandler, "units": zhs_units, "answer": True, "review": True, "qa": True, "needs_ai": False},
+    "zyk": {"name": "资源库", "short": "资源库", "login": "browser", "api": ZykApi,
+            "handler": ZykHandler, "units": zyk_units, "answer": True, "review": False, "needs_ai": False},
 }
 
 

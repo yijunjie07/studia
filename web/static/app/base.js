@@ -24,7 +24,7 @@ const store = {
 /* ---------------------------------------------------------------- icons */
 
 const GITHUB_URL = "https://github.com/yijunjie07/studia";
-const COLOR = { mooc: "var(--mooc)", zhs: "var(--zhs)" };
+const COLOR = { mooc: "var(--mooc)", zhs: "var(--zhs)", zyk: "var(--zyk)" };
 function ring(percent, color = "var(--indigo)", size = 16) {
   const p = Math.max(0, Math.min(100, Number(percent) || 0));
   const r = size / 2 - 1.5, c = 2 * Math.PI * r, mid = size / 2;

@@ -1,7 +1,7 @@
 // 设置: concurrency, answer pace and the AI models.
 import { $, esc } from "./base.js";
 import { api, session, state, toast } from "./api.js";
-import { INITIAL, PHONE, platformStatus, qaSoon, rescanLink } from "./sidebar.js";
+import { PHONE, accountGroups, qaSoon, rescanLink } from "./sidebar.js";
 import { page, setPage, setQuiet } from "./motion.js";
 import { TOUCH } from "./units.js";
 import { pageHead } from "./admin.js";
@@ -27,9 +27,9 @@ function paintSettings(tab, head, data, again) {
       <span class="stepper"><button class="btn small" data-step="${k}" data-d="-1" aria-label="减少" ${data.concurrency[k] <= 1 ? "disabled" : ""}>−</button>
         <output>${data.concurrency[k]}</output><button class="btn small" data-step="${k}" data-d="1" aria-label="增加" ${data.concurrency[k] >= 8 ? "disabled" : ""}>＋</button></span></div>`;
     const localPlatforms = session.mode === "local" ? `<div class="section"><h2>学习平台</h2></div>
-      <div class="models">${state.platforms.map((p) => `<div class="model"><span class="plat ${p.id}">${INITIAL[p.id]}</span>
-        <span class="m1"><b>${esc(p.name)}</b><small class="sans">${esc(p.logged_in ? platformStatus(p) : `${platformStatus(p)} · ${p.login === "qr" ? "App 扫码" : "浏览器授权"}`)}</small></span><span></span>
-        <span class="row_btns">${p.rescan || qaSoon(p) ? `<button class="btn small primary" data-go="${rescanLink(p)}">重新扫码</button>` : ""}${p.logged_in ? `<button class="btn small danger" data-logout="${p.id}" data-confirm="确认退出">退出</button>` : `<button class="btn small primary" data-go="#/login/${p.id}">登录</button>`}</span></div>`).join("")}</div>` : "";
+      <div class="models">${accountGroups().map((g) => `<div class="model"><span class="plat ${g.icon}">${g.initial}</span>
+        <span class="m1"><b>${esc(g.name)}</b><small class="sans">${esc(g.logged_in ? g.status : `${g.status} · ${g.login === "qr" ? "App 扫码" : "浏览器授权"}`)}</small></span><span></span>
+        <span class="row_btns">${g.rescan || qaSoon(g) ? `<button class="btn small primary" data-go="${rescanLink(g)}">重新扫码</button>` : ""}${g.logged_in ? `<button class="btn small danger" data-logout="${g.id}" data-confirm="确认退出">退出</button>` : ""}${g.needs_login ? `<button class="btn small primary" data-go="#/login/${g.loginId}">${g.loginLabel}</button>` : ""}</span></div>`).join("")}</div>` : "";
     const localIssue = data.issue_report_locked ? "" : `<div class="section"><h2>适配检查</h2></div>
       <div class="models"><div class="model plain stepper_row"><span class="m1"><b>完成后检查弹窗</b>${data.issue_report !== false ? '<small class="sans">遇到未适配项时弹窗，方便复制诊断</small>' : ""}</span>
         <span class="row_btns"><button class="btn small" data-local-issue-toggle="0" aria-pressed="${data.issue_report === false}">关闭</button><button class="btn small" data-local-issue-toggle="1" aria-pressed="${data.issue_report !== false}">开启</button></span></div></div>`;

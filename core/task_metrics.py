@@ -32,7 +32,7 @@ def completion_with_score(item, status):
     The record check only knows code 2 (submitted) and 0 (draft); a graded paper whose record
     carries another code came back "unknown" and was offered for answering again.
     """
-    if status in ("unknown", "not_started") and score_text(item) not in ("?", "--"):
+    if status in ("unknown", "not_started", "read_failed") and score_text(item) not in ("?", "--"):
         return "submitted"
     return status
 

@@ -21,6 +21,7 @@ function coverHtml(p, c) {
 function studyActions(p, c) {
   const f = c.features || {};
   const study = p.id === "zhs" ? (c.kind === "shared" ? "1.5 倍速看完剩下的视频，弹题自动答" : "完成文档、课件和视频")
+    : p.id === "zyk" ? "完成文档、课件、音频和视频"
     : "学完课件和视频，自动讨论和评价";
   return [["study", ICON.play, "自动学习", study],
     ...(f.review ? [["review", ICON.repeat, "每日复习", "每天重看 30 分钟"]] : [])];
@@ -330,7 +331,7 @@ async function loadPapers(p, c, again = false, fresh = false) {
     delete state.paperErrors[k];
     const selected = selectedOf(k);
     // Starting an exam cannot be undone (its clock runs, an attempt is used): that one is only ever ticked by hand.
-    if (!again && !selected.size) papers.filter((x) => x.available && !x.done && !x.start && x.status !== "状态未知").forEach((x) => selected.add(x.id));
+    if (!again && !selected.size) papers.filter((x) => x.available && !x.done && !x.start && x.status !== "状态未知" && x.status !== "读取失败").forEach((x) => selected.add(x.id));
     // An exam just opened on the platform is ticked, as it would have been had it been open from the start.
     else if (before) papers.filter((x) => x.available && !x.done && !x.start && before.some((y) => y.id === x.id && !y.available)).forEach((x) => selected.add(x.id));
   } catch (error) {

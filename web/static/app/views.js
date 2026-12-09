@@ -2,7 +2,7 @@
 import { $, ICON, esc, inkOf } from "./base.js";
 import { WAIT_WORD, ago, api, courseOf, duration, go, key, platformOf, session, state, toast } from "./api.js";
 import {
-  INITIAL, currentPlatform, homeOf, learnt, platformStatus, qaSoon, rescanLink, rescannable,
+  accountGroups, currentPlatform, homeOf, learnt, qaSoon, rescanLink, rescannable,
 } from "./sidebar.js";
 import { EASE_IO, STATE_WORD, TYPE_OF, moves, page, scanned, setPage } from "./motion.js";
 import { TOUCH } from "./units.js";
@@ -73,7 +73,7 @@ const VIEWS = {
     const card = (c) => {
       const job = state.jobs.find((j) => j.platform === p.id && j.course === c.id);
       const last = state.history.find((j) => j.platform === p.id && j.course === c.id);
-      const open = (state.papers[key(p.id, c.id)] || []).filter((x) => x.available && !x.done && !x.redo).length;
+      const open = (state.papers[key(p.id, c.id)] || []).filter((x) => x.available && !x.done && !x.redo && x.status !== "读取失败").length;
       // What is running and what is left to answer are separate facts: show both, never one hiding the other.
       const status = job ? `<span class="live">${WAIT_WORD[job.state] || LIVE_WORD[job.title] || "进行中"}</span>`
         : last?.state === "waiting" ? '<span class="live waiting">等你操作</span>' : "";
@@ -100,9 +100,9 @@ const VIEWS = {
     const platTarget = me ? "#/profile" : "#/settings/study";
     setPage(`${card}
       <div class="section"><h2>平台账号</h2></div>
-      <div class="lrows">${state.platforms.map((p) => row(`data-go="${p.rescan || qaSoon(p) ? rescanLink(p) : p.logged_in ? platTarget : `#/login/${p.id}`}"`,
-        `<span class="plat ${p.id}">${INITIAL[p.id]}</span>`, p.name, platformStatus(p),
-        p.rescan || qaSoon(p) ? '<span class="lrow_go">扫码</span>' : p.logged_in ? ICON.chev : '<span class="lrow_go">登录</span>')).join("")}</div>
+      <div class="lrows">${accountGroups().map((g) => row(`data-go="${g.rescan || qaSoon(g) ? rescanLink(g) : g.needs_login ? `#/login/${g.loginId}` : platTarget}"`,
+        `<span class="plat ${g.icon}">${g.initial}</span>`, g.name, g.status,
+        g.rescan || qaSoon(g) ? '<span class="lrow_go">扫码</span>' : g.needs_login ? `<span class="lrow_go">${g.loginLabel}</span>` : ICON.chev)).join("")}</div>
       ${adaptVisible() ? `<div class="lrows" style="margin-top:14px">${row('data-go="#/adapt"', ICON.cells, "适配进度",
         unseenFixed().length ? `${unseenFixed().length} 项已修好` : "")}</div>` : ""}
       <div class="section"><h2>设置</h2></div>
@@ -124,7 +124,9 @@ const VIEWS = {
     if (!p) return setPage(`<div class="empty">不支持这个平台</div>`);
     again = again && rescannable(p);
     if (p.logged_in && !again) return go(homeOf(p));
-    const head = `<div class="crumb"><span class="dot ${pid}"></span>${esc(p.name)}</div><h1 class="title">${again ? "重新扫码" : `登录${/^[A-Za-z]/.test(p.short) ? " " : ""}${esc(p.short)}`}</h1>`;
+    const head = p.login === "browser"
+      ? `<div class="crumb"><span class="dot ${pid}"></span>MOOC / 资源库</div><h1 class="title">职教云登录</h1>`
+      : `<div class="crumb"><span class="dot ${pid}"></span>${esc(p.name)}</div><h1 class="title">${again ? "重新扫码" : `登录${/^[A-Za-z]/.test(p.short) ? " " : ""}${esc(p.short)}`}</h1>`;
     if (p.login === "qr") {
       setPage(`${head}<p class="sub">${again ? `${p.rescan ? "问答区要重新扫码" : "扫完问答区再用 8 小时"}` : p.lapsed ? "登录已过期，用智慧树 App 重新扫码" : "用智慧树 App 扫码"}</p>
         <div class="login_card"><div class="qr"><div class="qr_empty">正在获取二维码…</div></div>
@@ -133,9 +135,9 @@ const VIEWS = {
       $("[data-start-login]", page).onclick = () => qrLogin(pid);
       qrLogin(pid);
     } else {
-      setPage(`${head}<p class="sub">${p.lapsed ? "登录已过期，请用职教云账号重新登录" : "用职教云账号登录"}</p>
+      setPage(`${head}<p class="sub">${p.lapsed ? "登录已过期，请重新登录" : "登录一次，两个平台同时接入"}</p>
         <div class="login_card"><div class="login_status"><div data-status><b>在浏览器中登录</b><p>登录完成后自动回到这里</p></div>
-          <button class="btn primary" data-start-login>打开登录页</button></div></div>`);
+          <button class="btn primary" data-start-login>登录</button></div></div>`);
       $("[data-start-login]", page).onclick = () => browserLogin(pid);
       browserLogin(pid, true);  // came back from the SSO page (callback or a swipe back): pick up its result
     }
@@ -214,17 +216,11 @@ const VIEWS = {
 
     const platformCard = `<section class="profile_card">
       <div class="pcard_head"><span class="pcard_ico celadon">${ICON.key}</span><h2>学习平台</h2></div>
-      <div class="pcard_body">${state.platforms.map((p) => {
-        const list = state.courses[p.id];
-        const status = !p.logged_in ? (p.lapsed ? "登录已过期" : "未登录")
-          : list ? `${list.length} 门课程` : "正在读取课程";
-        const warn = p.rescan ? "需重新扫码" : qaSoon(p) ? "扫码即将过期" : "";
-        return `<div class="pcard_row plat_row">
-        <span class="plat ${p.id}">${INITIAL[p.id]}</span>
-        <span class="m1"><b>${esc(p.name)}</b>${warn ? `<span class="pill wait">${warn}</span>` : ""}
-          <small class="sans">${esc(status)}</small></span>
-        <span class="row_btns">${p.rescan || qaSoon(p) ? `<button class="btn small primary" data-go="${rescanLink(p)}">重新扫码</button>` : ""}${p.logged_in ? `<button class="btn small danger" data-logout="${p.id}" data-confirm="确认退出">退出</button>` : `<button class="btn small primary" data-go="#/login/${p.id}">登录</button>`}</span></div>`;
-      }).join("")}</div>
+      <div class="pcard_body">${accountGroups().map((g) => `<div class="pcard_row plat_row">
+        <span class="plat ${g.icon}">${g.initial}</span>
+        <span class="m1"><b>${esc(g.name)}</b>
+          <small class="sans">${esc(g.status)}</small></span>
+        <span class="row_btns">${g.rescan || qaSoon(g) ? `<button class="btn small primary" data-go="${rescanLink(g)}">重新扫码</button>` : ""}${g.logged_in ? `<button class="btn small danger" data-logout="${g.id}" data-confirm="确认退出">退出</button>` : ""}${g.needs_login ? `<button class="btn small primary" data-go="#/login/${g.loginId}">${g.loginLabel}</button>` : ""}</span></div>`).join("")}</div>
     </section>`;
 
     setPage(`${hero}<div class="profile_grid">${platformCard}${securityCard}</div>`);

@@ -183,7 +183,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
     const enabled = data.reports?.enabled !== false;
     const STATUS_META = Object.fromEntries(Object.entries(ADAPT_STATUS).map(([k, [, word]]) => [k, [{ open: "wait", fixing: "blue" }[k] || "", word]]));
     const TIMELINE_WORD = { open: "发现", fixing: "处理中", resolved: "已修好", ignored: "不支持" };
-    const PLAT_NAME = { mooc: "MOOC", zhs: "智慧树" };
+    const PLAT_NAME = { mooc: "MOOC", zhs: "智慧树", zyk: "资源库" };
     const gapTagOf = (platform, item) => `${platform}|${item?.kind || item?.code || "job_error"}`;
     const gapOptions = [];
     const seenGap = new Set();
@@ -207,7 +207,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
       ["status", "状态", Object.keys(ADAPT_STATUS).map((k) => [k, ADAPT_STATUS[k][1]]).map(([k, name]) => [k, name, (r) => r.status === k])],
       ["source", "来源", [["manual", "成员上报", (r) => (r.source || "manual") === "manual"], ["auto", "自动检测", (r) => r.source === "auto"]]],
       ...(gapOptions.length ? [["gap", "缺口", gapOptions]] : []),
-      ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"]].map(([k, name]) => [k, name, (r) => r.platform === k])],
+      ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"], ["zyk", "资源库"]].map(([k, name]) => [k, name, (r) => r.platform === k])],
       ["job", "任务", [["study", "自动学习", (r) => r.job_kind === "study"], ["answer", "AI 答题", (r) => r.job_kind === "answer"],
         ["other", "其他", (r) => r.job_kind !== "study" && r.job_kind !== "answer"]]],
     ];
