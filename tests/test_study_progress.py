@@ -1,7 +1,7 @@
 """Resource completion observations use real handlers and offline platform responses."""
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from mooc.main import AIMoocHandler
 from core.auth import AuthenticationExpired
@@ -129,12 +129,35 @@ class StudyProgressTests(unittest.TestCase):
             self.assertIn('失败 0', progress[-1].name)
             self.assertCountEqual(transport.closed, transport.clones)
 
+    def test_rate_limited_verification_does_not_skip_activities(self):
+        transport = StudyTransport(count=1)
+        activities = Mock()
+        activities.run_course.return_value = {
+            'discussion_posted': 0, 'discussion_skipped': 0, 'discussion_failed': 0,
+            'evaluation': 'skipped',
+        }
+        reads = []
+        original = StudyAPI.study_record_list
+        def records(api, *args):
+            reads.append(1)
+            if len(reads) == 2:
+                from core.api_client import RequestRateLimited
+                raise RequestRateLimited('rate limited')
+            return original(api, *args)
+        with patch.object(StudyAPI, 'study_record_list', records), \
+                patch('mooc.main.CourseActivities', return_value=activities):
+            _, events = self.run_study(AIMoocHandler, transport, activity_ai=Mock())
+        self.assertEqual([e.status for e in events if e.kind == 'result'], ['success'])
+        activities.run_course.assert_called_once()
+
     def test_fatal_failure_keeps_partial_progress_and_closes_clients(self):
         for cls in (AIMoocHandler,):
             cancel = threading.Event()
             transport = StudyTransport(2, count=8, failure=AuthenticationExpired('expired'),
                                        cancel_event=cancel)
-            _, events = self.run_study(cls, transport, 2, cancel_event=cancel)
+            events = []
+            with self.assertRaises(AuthenticationExpired):
+                self.run_study(cls, transport, 2, cancel_event=cancel, events=events)
             self.assertTrue(transport.cancel_observed)
             progress = [e for e in events if e.kind == 'resources' and e.total is not None]
             self.assertTrue(progress)

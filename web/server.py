@@ -684,7 +684,9 @@ class Studia:
             # Only the user can clear these: solve the captcha on the platform, or come back tomorrow.
             state, summary = "waiting", str(exc) or "平台要求验证"
         except AuthenticationExpired:
-            state, summary = "waiting", str(self.expire(platform))
+            error = self.expire(platform)
+            non_adaptation_error = error.status in (400, 401, 403, 429, 503)
+            state, summary = ("waiting" if error.status == 401 else "error"), str(error)
         except HttpError as exc:  # e.g. a queued job rebuilt the client and found the login expired
             non_adaptation_error = exc.status in (400, 401, 403, 429)
             state, summary = "waiting" if exc.status == 401 else "error", str(exc)
@@ -885,15 +887,21 @@ class Studia:
                 captcha_ai = kwargs["captcha_ai"] = AIClient(config)
         if minutes:
             kwargs["review_minutes"] = minutes
+        handler_type = spec["handler"]
+        # Keep the partially initialized handler: constructors run the study and may raise.
+        handler = handler_type.__new__(handler_type) if isinstance(handler_type, type) else None
         try:
-            handler = spec["handler"](**kwargs)
-            findings = getattr(handler, "findings", None)
-            if isinstance(findings, (list, tuple)) and findings:
-                job.setdefault("findings", []).extend(findings)
+            if handler is None:
+                handler = handler_type(**kwargs)
+            else:
+                handler.__init__(**kwargs)
             blocked = getattr(handler, "blocked", None)
             if blocked is not None:
                 raise blocked
         finally:
+            findings = getattr(handler, "findings", None)
+            if isinstance(findings, (list, tuple)) and findings:
+                job.setdefault("findings", []).extend(findings)
             if ai is not None:
                 ai.session.close()
             if captcha_ai is not None:

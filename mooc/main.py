@@ -130,6 +130,9 @@ class AIMoocHandler:
                 status = "error" if self._course_failed else "success" if self._course_processed else "skipped"
                 self.progress.result(course_name, status)
 
+        except (AuthenticationExpired, RequestRateLimited):
+            # The server must expire the login or report the rate limit.
+            raise
         except Exception as e:
             self.logging.error("MOOC · 课程「%s」获取或处理失败: %s", self._current_course_name, e)
             self.progress.result("读取或处理课程", "error")

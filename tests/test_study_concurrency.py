@@ -100,22 +100,24 @@ class StudyAPI:
 
 
 class StudyConcurrencyTests(unittest.TestCase):
-    def run_study(self, cls, transport, workers=None, courses=('one',), **kwargs):
-        events = []
+    def run_study(self, cls, transport, workers=None, courses=('one',), events=None, **kwargs):
+        events = [] if events is None else events
         main_thread = threading.get_ident()
         callback_threads = []
         def progress(event):
             callback_threads.append(threading.get_ident())
             events.append(event)
-        with ExitStack() as stack:
-            stack.enter_context(patch('mooc.main.time.sleep'))
-            if workers is not None:
-                kwargs['max_workers'] = workers
-            handler = cls(client=StudyAPI(transport, cls is AIMoocHandler),
-                          course_rows=[{'id': c, 'courseInfoId': c, 'courseId': 'c',
-                                        'courseName': c} for c in courses],
-                          on_progress=progress, **kwargs)
-        self.assertEqual(set(callback_threads) - {main_thread}, set())
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(patch('mooc.main.time.sleep'))
+                if workers is not None:
+                    kwargs['max_workers'] = workers
+                handler = cls(client=StudyAPI(transport, cls is AIMoocHandler),
+                              course_rows=[{'id': c, 'courseInfoId': c, 'courseId': 'c',
+                                            'courseName': c} for c in courses],
+                              on_progress=progress, **kwargs)
+        finally:
+            self.assertEqual(set(callback_threads) - {main_thread}, set())
         return handler, events
 
     def test_same_course_overlaps_and_respects_two_and_eight_worker_caps(self):
@@ -224,8 +226,10 @@ class StudyConcurrencyTests(unittest.TestCase):
             cancel = threading.Event()
             transport = StudyTransport(2, failure=AuthenticationExpired('expired'),
                                        cancel_event=cancel)
-            _, events = self.run_study(cls, transport, 2, courses=('one', 'two'),
-                                       cancel_event=cancel)
+            events = []
+            with self.assertRaises(AuthenticationExpired):
+                self.run_study(cls, transport, 2, courses=('one', 'two'),
+                               cancel_event=cancel, events=events)
             self.assertTrue(transport.cancel_observed)
             self.assertLessEqual(len(transport.writes), 2)
             self.assertEqual(transport.discovered, [('one', 0)])
@@ -247,8 +251,10 @@ class StudyConcurrencyTests(unittest.TestCase):
             cancel = threading.Event()
             transport = StudyTransport(2, failure=RequestRateLimited('rate limited'),
                                        cancel_event=cancel)
-            _, events = self.run_study(cls, transport, 2, courses=('one', 'two'),
-                                       cancel_event=cancel)
+            events = []
+            with self.assertRaises(RequestRateLimited):
+                self.run_study(cls, transport, 2, courses=('one', 'two'),
+                               cancel_event=cancel, events=events)
             self.assertTrue(transport.cancel_observed)
             self.assertLessEqual(len(transport.writes), 2)
             self.assertEqual(transport.discovered, [('one', 0)])
