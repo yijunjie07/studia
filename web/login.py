@@ -69,6 +69,11 @@ class Login:
         self.app.store.save_session(platform.id, client)
         return client
 
+    def _needs_login(self, platform):
+        """Whether a linked sign-in is due: only a platform with no usable login gets one. Connecting over a
+        login that still works would drop its client, cached lists and token under running jobs."""
+        return platform.lapsed or not self.app.logged_in(platform)
+
     def finish_browser(self, pid, token):
         platform = self.app.platform(pid)
         if platform.login is None:
@@ -81,8 +86,12 @@ class Login:
             logger.exception("%s%s 浏览器登录失败", self.app.who(), platform.spec["name"])
             state.update(status="failed", message=str(exc) or "登录失败")
             return
+        # Done before linking the other platforms: their reads can take up to 30 seconds, and the page should
+        # not sit watching a finished login that long.
+        state.update(status="done", message="登录成功")
+        self.app.publish({"type": "account"})
         for other in self._browser_platforms():
-            if other.id == platform.id:
+            if other.id == platform.id or not self._needs_login(other):
                 continue
             try:
                 self._connect_browser(other, token)
@@ -91,7 +100,6 @@ class Login:
                 logger.info("%s%s 登录成功（联动职教云）", self.app.who(), other.spec["name"])
             except Exception as exc:
                 logger.warning("%s%s 联动登录失败：%s", self.app.who(), other.spec["name"], exc)
-        state.update(status="done", message="登录成功")
         self.app.publish({"type": "account"})
 
     def status(self, pid, qid=""):

@@ -27,7 +27,9 @@ function accountGroups(platforms = state.platforms) {
   }
   return groups.map((g) => {
     const logged_in = g.members.some((m) => m.logged_in);
-    const lapsed = !logged_in && g.members.some((m) => m.lapsed);
+    // Members without a usable login: the row says which, and keeps a sign-in entry for them.
+    const missing = g.members.filter((m) => !m.logged_in);
+    const lapsed = !logged_in && missing.some((m) => m.lapsed);
     const primary = g.members[0];
     let status;
     if (g.members.length === 1) {
@@ -35,15 +37,17 @@ function accountGroups(platforms = state.platforms) {
     } else if (!logged_in) {
       status = lapsed ? "登录已过期 · MOOC / 资源库" : "未登录 · MOOC / 资源库";
     } else {
-      const parts = g.members
-        .filter((m) => m.logged_in)
-        .map((m) => (state.courses[m.id] ? `${m.short} ${state.courses[m.id].length} 门` : `${m.short} 已登录`));
-      status = parts.join(" · ");
+      status = g.members.map((m) => (m.logged_in
+        ? (state.courses[m.id] ? `${m.short} ${state.courses[m.id].length} 门` : `${m.short} 已登录`)
+        : `${m.short} ${m.lapsed ? "已过期" : "未登录"}`)).join(" · ");
     }
     return {
       ...g,
       logged_in,
       lapsed,
+      needs_login: missing.length > 0,
+      // Where the row's sign-in entry goes: the member that still has to sign in.
+      loginId: (missing[0] || primary).id,
       rescan: primary.rescan,
       rescan_at: primary.rescan_at,
       status,
