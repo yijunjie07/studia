@@ -5,6 +5,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -142,7 +143,11 @@ class Accounts:
                 self.db.execute("ALTER TABLE issue_reports ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
             if "timeline_json" not in report_cols:
                 self.db.execute("ALTER TABLE issue_reports ADD COLUMN timeline_json TEXT NOT NULL DEFAULT '[]'")
-            self._migrate_issue_report_courses()
+            try:
+                self._migrate_issue_report_courses()
+            except Exception:
+                # It runs at start-up: a bad legacy row must not keep the site down. Rolled back, retried next start.
+                logging.getLogger(__name__).exception("适配上报按课程合并失败，已回滚，下次启动重试")
         self._import_json()
 
     def _import_json(self):
@@ -720,7 +725,7 @@ class Accounts:
                     key=lambda entry: float(entry["at"]),
                 )[-MAX_REPORT_TIMELINE:]
                 statuses = {row["status"] for row in group}
-                status = next(state for state in ISSUE_REPORT_STATUSES if state in statuses)
+                status = next((state for state in ISSUE_REPORT_STATUSES if state in statuses), "open")
                 fingerprint = self._course_fingerprint(keeper["platform"], keeper["course_id"], keeper["fingerprint"])
                 for old in group[1:]:
                     self.db.execute("DELETE FROM issue_reports WHERE id = ?", (old["id"],))

@@ -176,7 +176,7 @@ async function refreshState(catchUp = false) {
       const ended = state.history.find((h) => h.id === gone.id);
       if (ended) {
         finishUnits(ended);
-        if (state.issueReport && ended.issue_check?.items?.length && !ended.issue_check.reported) {
+        if (state.issueReport && ended.issue_check?.items?.length) {
           queueIssueModal(ended.issue_check);
         }
       }

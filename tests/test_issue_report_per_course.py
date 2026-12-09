@@ -218,7 +218,7 @@ class IssueReportMigrationTest(unittest.TestCase):
             reporters = {entry["username"]: entry for entry in merged["reporters"]}
             self.assertEqual(reporters["alice"]["count"], 3)
             self.assertEqual(reporters["alice"]["note"], "最新说明")
-            self.assertEqual(set(reporters["bob"]["note"]), set("旧说明"))
+            self.assertEqual(reporters["bob"]["note"], "旧说明")
             self.assertEqual([entry["at"] for entry in merged["timeline"] if entry.get("at")], [100.0, 100.0, 200.0, 300.0])
             raw = raw_row(accounts, "r3")
             self.assertIn("请到平台完成", raw["timeline_json"])
@@ -227,6 +227,28 @@ class IssueReportMigrationTest(unittest.TestCase):
             accounts._migrate_issue_report_courses()
             after = [tuple(row) for row in accounts.db.execute("SELECT * FROM issue_reports ORDER BY id")]
             self.assertEqual(after, before)
+
+    def test_an_unknown_status_merges_as_open(self):
+        with tempfile.TemporaryDirectory() as directory:
+            accounts = Accounts(directory)
+            self.insert(accounts, status="weird")
+            self.insert(accounts, id="r2", fingerprint="old-2", status="weird", updated=500.0)
+            accounts.db.execute("DELETE FROM settings WHERE key = 'issue_reports_per_course_v1'")
+            accounts.db.close()
+            rows = Accounts(directory).issue_reports()
+            self.assertEqual([(row["id"], row["status"]) for row in rows], [("r2", "open")])
+
+    def test_a_failing_merge_does_not_stop_start_up_and_is_retried(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.seed(directory)
+            from unittest.mock import patch
+            with patch.object(Accounts, "_merged_payload", side_effect=RuntimeError("坏数据")), \
+                    self.assertLogs("web.accounts", level="ERROR"):
+                accounts = Accounts(directory)
+            self.assertEqual(len(accounts.issue_reports()), 4)  # rolled back, nothing half-merged
+            self.assertFalse(accounts.setting("issue_reports_per_course_v1", False))
+            accounts.db.close()
+            self.assertEqual(len(Accounts(directory).issue_reports()), 2)  # the next start merges
 
 
 if __name__ == "__main__":
