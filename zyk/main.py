@@ -164,6 +164,9 @@ class ZykHandler:
                 self.process_course(course)
                 status = "error" if self._course_failed else "success" if self._course_processed else "skipped"
                 self.progress.result(course_name, status)
+        except (AuthenticationExpired, RequestRateLimited):
+            # The page signs the account out on these; swallowing them ended the task as "learned".
+            raise
         except Exception as exc:
             self.logging.error("资源库 · 课程「%s」获取或处理失败: %s", self._current_course_name, exc)
             self.progress.result("读取或处理课程", "error")

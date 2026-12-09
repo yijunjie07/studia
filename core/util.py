@@ -71,8 +71,11 @@ def get_mp3_duration(mp3_url: str) -> float:
     """
     获取在线 MP3 文件的时长（支持 CBR 和 VBR）
 
+    只接受 MPEG Layer III 帧头：AAC（ADTS 0xFFF1）、MPEG Layer I/II 的帧头字节与 MP3 相似，
+    误当成 Layer III 会算错比特率（AAC 时长约为实际 3 倍）。
+
     :param mp3_url: MP3 文件的 URL
-    :return: MP3 时长（秒）
+    :return: MP3 时长（秒），找不到 Layer III 帧时返回 0.0
     """
     response = requests.get(mp3_url, stream=True, timeout=(10, 30))
     try:
@@ -117,6 +120,11 @@ def get_mp3_duration(mp3_url: str) -> float:
     while i < len(data) - 4:
         # 查找 MP3 帧同步字节（0xFF Ex）
         if data[i] == 0xFF and (data[i + 1] & 0xE0) == 0xE0:
+            # Layer bits (3/2/1) must be 0b01: Layer III. AAC ADTS and Layer I/II use other values.
+            if ((data[i + 1] >> 1) & 0x03) != 0b01:
+                i += 1
+                continue
+
             # 解析 MPEG 版本
             mpeg_version_id = (data[i + 1] >> 3) & 0x03
             mpeg_version = mpeg_versions.get(mpeg_version_id)
