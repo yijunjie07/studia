@@ -218,7 +218,8 @@ class Courses:
             unknown_mooc_type = pid in ("mooc", "zyk") and item.get("typeId") not in (None, "", 1, "1", 3, "3", 4, "4")
             if (not availability.available and availability.label in diagnostic_labels) or unknown_mooc_type:
                 field_keys = ("id", "examId", "categoryId", "typeId", "questionSettingMethod",
-                              "status", "answerCount", "startTime", "endTime", "tjzt", "score") if pid in ("mooc", "zyk") else (
+                              "status", "answerCount", "minSubmitDuration", "startTime", "endTime", "tjzt",
+                              "score") if pid in ("mooc", "zyk") else (
                               "id", "startTime", "endTime", "score", "answerCount", "frequency", "zhs", "_entry")
                 logger.warning(
                     "发现未适配或受限试卷 · %s · 课程「%s」（%s）· 试卷「%s」（%s）· 状态：%s · 原因：%s · 原始字段：%s",

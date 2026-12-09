@@ -13,6 +13,7 @@ from core.task_capabilities import task_availability
 DISCUSSION_LIMIT = 20
 EVALUATION_LIMIT = 500
 _PAGE_SIZE = 20
+GENERATE_ATTEMPTS = 3
 
 
 def _confirmed(response):
@@ -95,25 +96,28 @@ class CourseActivities:
         return []
 
     def _generate(self, title, context, limit):
+        # Nothing is posted until the text is usable, so a malformed or empty reply is simply asked again.
+        # guess (GUESS_RULE) keeps the model from answering null for want of material: a post needs text.
         question = {'type': '问答', 'title': title, 'context': context}
         ask = getattr(self.ai, 'guess', None)
         call = ask if callable(ask) else self.ai.answer
-        for attempt in range(2):
+        for attempt in range(GENERATE_ATTEMPTS):
+            last = attempt == GENERATE_ATTEMPTS - 1
             try:
                 result = call(question)
             except AIServiceError:
                 self.cancel_event.set()
                 raise
-            except AIResponseError:
-                if attempt == 1 or self.cancel_event.is_set():
+            except AIError as error:
+                if not error.retryable or last or self.cancel_event.is_set():
                     raise
+                self.log.info('AI 回复不能用，重试 %s/%s：%s', attempt + 1, GENERATE_ATTEMPTS - 1, error)
                 continue
             answer = result.get('answer') if isinstance(result, dict) else None
             explanation = result.get('explanation', '') if isinstance(result, dict) else ''
-            if isinstance(answer, str) and answer.strip():
+            if (isinstance(answer, str) and answer.strip()) or last or self.cancel_event.is_set():
                 return _plain_text(answer, limit, explanation=explanation)
-            if attempt == 1 or self.cancel_event.is_set():
-                return _plain_text(answer, limit, explanation=explanation)
+            self.log.info('AI 没给出回复文本，重试 %s/%s', attempt + 1, GENERATE_ATTEMPTS - 1)
 
     def _run_discussions(self, course_id, course_info_id, course_name):
         summary = {'discussion_posted': 0, 'discussion_skipped': 0, 'discussion_failed': 0}

@@ -12,7 +12,7 @@ from urllib.parse import quote
 import requests
 
 from core.api_client import READ_PAUSES
-from core.exam_errors import ExamError, ExamServiceError, TaskUnavailableError
+from core.exam_errors import ExamError, ExamServiceError, PlatformRefusal, TaskUnavailableError
 from core.log import Logger
 from core.observability.events import record_upstream_failure
 from mooc.paper import unwrap_paper
@@ -180,7 +180,12 @@ class ExamAPI:
                 # A list read is not refused over opening times; code 500 is the platform tripping over itself.
                 error = ExamError("职教云返回 code=%s%s" % (code, "（%s）" % msg if msg else ""))
                 raise _passing(error) if str(code) == "500" else error
-            raise ExamError("平台拒绝请求（code=%s%s）；请在网页检查开放时间、权限及作答条件" % (code, "：" + msg if msg else ""))
+            message = "平台拒绝请求（code=%s%s）；请在网页检查开放时间、权限及作答条件" % (code, "：" + msg if msg else "")
+            # Only a business code is a definite refusal. Code 500 is the platform failing midway, and
+            # any other shape leaves the write's outcome open.
+            if isinstance(payload, dict) and payload.get("code") not in (None, "") and str(code) != "500":
+                raise PlatformRefusal(message, code=code, msg=msg)
+            raise ExamError(message)
         return payload
 
     def catalog(self, course, category):

@@ -74,6 +74,8 @@ MOOC_UNIT_RULES = {
     "演示文稿": _METADATA,
     "office": _METADATA,
     "studytask": _METADATA,
+    # 「下载资料」这类附件节点：按常规资源计数即可完成（2026-12 区块链与信息安全）
+    "其它": _METADATA,
 }
 
 

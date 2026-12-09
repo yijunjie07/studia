@@ -337,6 +337,39 @@ class WebServerTest(unittest.TestCase):
             self.assertEqual(self.app._answer(platform, selected, True, job), "处理完成 2/2 份试卷")
         self.assertEqual(cached, [False, False])
 
+    def test_an_old_unconfirmed_paper_is_passed_over_but_a_fresh_one_stops_the_queue(self):
+        # 石油加工生产技术 2026-12-09: one stuck paper used to end every later job at 0/9.
+        platform = self.app.platforms["mooc"]
+        row = {"courseName": "石油加工生产技术", "courseId": "c1"}
+        platform.rows, platform.client = [row], Mock()
+        self.app._ai, self.app.mooc_memory = Mock(), Mock()
+        selected = [(row, {"id": "e1", "name": "第一次作业"}, 1), (row, {"id": "e2", "name": "第二次作业"}, 1)]
+        job = {"id": "j1", "course": "c1", "cancel": threading.Event()}
+        old = {"status": "submission_unknown", "message": "交卷超时", "failure_class": "transient", "reused": True}
+        with patch("web.server.AnswerRunner") as runner, patch("web.server.ExamAPI"):
+            runner.return_value.run_paper.side_effect = [old, {"status": "submitted"}]
+            self.assertEqual(self.app._answer(platform, selected, True, job), "处理完成 1/2 份试卷")
+            self.assertIs(runner.call_args.kwargs["cancel_event"], job["cancel"])
+        with patch("web.server.AnswerRunner") as runner, patch("web.server.ExamAPI"):
+            runner.return_value.run_paper.side_effect = [dict(old, reused=False), {"status": "submitted"}]
+            self.assertEqual(self.app._answer(platform, selected, True, job), "处理完成 0/2 份试卷")
+            self.assertEqual(runner.return_value.run_paper.call_count, 1)
+
+    def test_a_mooc_paper_report_shows_its_minimum_submit_time(self):
+        # The field list is cut after 24 names: the teacher's 最短交卷时间 must be among the named ones.
+        platform = self.app.platforms["mooc"]
+        row = {"courseName": "石油加工生产技术", "courseId": "c1"}
+        platform.rows, platform.client = [row], Mock()
+        self.app._ai, self.app.mooc_memory = Mock(), Mock()
+        extras = {"k%02d" % n: n for n in range(40)}
+        item = dict(extras, id="e1", name="第一次作业", categoryId=1, minSubmitDuration=5)
+        job = {"id": "j1", "course": "c1", "cancel": threading.Event()}
+        with patch("web.server.AnswerRunner") as runner, patch("web.server.ExamAPI"):
+            runner.return_value.run_paper.return_value = {"status": "error", "message": "平台拒绝交卷",
+                                                          "failure_class": "protocol"}
+            self.app._answer(platform, [(row, item, 1)], True, job)
+        self.assertIn("minSubmitDuration=5", job["findings"][0]["fields"])
+
     def test_answer_propagates_cancel_and_handles_ai_service_error(self):
         from ai.client import AIServiceError
 
