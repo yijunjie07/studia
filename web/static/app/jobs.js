@@ -264,7 +264,8 @@ function handleEvent(event) {
       delete state.qaPosts[key(event.platform, event.course)];
       delete state.qaRoom[key(event.platform, event.course)];
       loadCourses(event.platform);
-      if (state.issueReport && event.issue_check?.items?.length && !event.issue_check.reported) {
+      if (state.issueReport && event.issue_check?.items?.length
+          && (session.mode !== "hosted" || event.issue_check.filed)) {
         queueIssueModal(event.issue_check);
       }
       setTimeout(repaint, 61000);

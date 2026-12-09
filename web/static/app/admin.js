@@ -205,7 +205,6 @@ async function adminView(refresh = false, tab = state.adminTab) {
     }
     const FACETS = [
       ["status", "状态", Object.keys(ADAPT_STATUS).map((k) => [k, ADAPT_STATUS[k][1]]).map(([k, name]) => [k, name, (r) => r.status === k])],
-      ["source", "来源", [["manual", "成员上报", (r) => (r.source || "manual") === "manual"], ["auto", "自动检测", (r) => r.source === "auto"]]],
       ...(gapOptions.length ? [["gap", "缺口", gapOptions]] : []),
       ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"], ["zyk", "资源库"]].map(([k, name]) => [k, name, (r) => r.platform === k])],
       ["job", "任务", [["study", "自动学习", (r) => r.job_kind === "study"], ["answer", "AI 答题", (r) => r.job_kind === "answer"],
@@ -213,7 +212,6 @@ async function adminView(refresh = false, tab = state.adminTab) {
     ];
     const matchText = (r) => [
       r.course_name, r.course_id, r.course_type, r.course_kind, r.headline, r.platform, PLAT_NAME[r.platform],
-      r.source === "auto" ? "自动检测" : "成员上报",
       ...(r.reporters || []).map((x) => `${x.username} ${x.note || ""}`),
       ...((r.payload?.items) || []).map((x) => `${x.label} ${x.name} ${x.kind} ${x.detail} ${x.fields} ${x.reason_key || ""} ${issueEvidenceLine(x.evidence)}`),
     ].join(" ").toLowerCase();
@@ -252,7 +250,6 @@ async function adminView(refresh = false, tab = state.adminTab) {
           ${issueEvidenceHtml(it.evidence, `${r.id}:${i}`)}</div>`).join("") || '<p class="issue_desc">无条目明细</p>'}</div>
         ${(r.reporters || []).length ? `<div class="report_subhead">成员（${r.reporter_count} 人 · ${r.report_count} 次）</div>
           <div class="report_people">${r.reporters.slice(0, 10).map((u) => `<div class="report_person"><b>${esc(u.username)}</b>
-            ${u.source === "auto" ? "" : '<span class="pill blue">上报</span>'}
             ${u.count > 1 ? `<span class="when">${u.count} 次</span>` : ""}
             <span class="when">${u.at ? ago(u.at) : ""}</span>${u.note ? `<span class="report_note">${esc(u.note)}</span>` : ""}</div>`).join("")}</div>` : ""}
         ${logs.length ? `<div class="report_subhead">日志</div>
@@ -270,11 +267,10 @@ async function adminView(refresh = false, tab = state.adminTab) {
     const reportRow = (r) => {
       const open = state.reportOpen === r.id;
       const [pillCls, pillWord] = STATUS_META[r.status] || ["", r.status];
-      const manual = r.source !== "auto";
       return `<div class="report_entry ${open ? "open" : ""}" data-key="${esc(r.id)}">
         <div class="model report_row">
           <span class="plat ${esc(r.platform)}">${INITIAL[r.platform] || "?"}</span>
-          <span class="m1"><b>${esc(r.course_name)}</b><span class="pill ${pillCls}">${pillWord}</span>${manual ? '<span class="pill blue">成员上报</span>' : ""}<span class="pill">${r.reporter_count} 人 · ${r.report_count} 次</span>
+          <span class="m1"><b>${esc(r.course_name)}</b><span class="pill ${pillCls}">${pillWord}</span><span class="pill">${r.reporter_count} 人 · ${r.report_count} 次</span>
             <small class="sans">${esc(r.headline)} · ${esc(LABEL[r.job_kind] || r.job_kind)}${r.course_type ? ` · ${esc(r.course_type)}` : ""} · ${ago(r.updated)}</small></span>
           <span class="row_btns">
             <button class="btn small" data-report-expand="${esc(r.id)}" aria-expanded="${open}">${open ? "收起" : "详情"}</button>

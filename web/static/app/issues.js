@@ -5,7 +5,6 @@ import { api, session, state, toast } from "./api.js";
 import { INITIAL } from "./sidebar.js";
 import { adminCache } from "./admin.js";
 import { ISSUE_PILL, SHARE_LABEL, closeModal } from "./account.js";
-import { repaint } from "./jobs.js";
 
 // Same wording as _format_evidence_summary in core/observability/findings.py.
 function issueEvidenceLine(ev) {
@@ -107,8 +106,11 @@ function queueIssueModal(check) {
   openIssueModal(check);
 }
 
+// Hosted and filed: the server already reported it, so this only says so and takes an optional note.
+// Hosted but not filed: read-only. Local: unchanged.
 function openIssueModal(check) {
   const hosted = session.mode === "hosted";
+  const filed = hosted && check.filed === true;
   const items = check.items || [];
   const shown = items.slice(0, 6);
   const more = Math.max(0, items.length - shown.length);
@@ -119,7 +121,7 @@ function openIssueModal(check) {
   dialog.className = "modal issue_modal";
   dialog.setAttribute("aria-labelledby", "issue-modal-title");
   dialog.innerHTML = `<form data-issue-form>
-      <h3 id="issue-modal-title" tabindex="-1" autofocus>发现适配问题</h3>
+      <h3 id="issue-modal-title" tabindex="-1" autofocus>${filed ? "已自动上报" : "发现适配问题"}</h3>
       <p class="sub">${esc(check.headline || "检测到未能自动完成的课程内容")}</p>
       <div class="issue_body">
         <div class="issue_card">
@@ -134,9 +136,9 @@ function openIssueModal(check) {
             <div class="issue_item_head"><span class="pill ${ISSUE_PILL[it.bucket] || ""}">${esc(it.label || it.code)}</span>
               <b>${esc(it.name || "未命名")}</b>${it.kind ? `<code class="issue_kind">${esc(it.kind)}</code>` : ""}</div>
             ${it.detail ? `<p class="issue_desc">${esc(it.detail)}</p>` : ""}</div>`).join("")}
-            ${more ? `<p class="issue_more">其余 ${more} 项上报时一并附带</p>` : ""}</div>
+            ${more ? `<p class="issue_more">其余 ${more} 项${filed ? "已一并上报" : "见脱敏诊断内容"}</p>` : ""}</div>
         </div>
-        ${hosted ? `<label class="auth_field issue_note_field"><span>补充说明</span>
+        ${filed ? `<label class="auth_field issue_note_field"><span>补充说明</span>
           <input name="note" maxlength="300" autocomplete="off" placeholder="选填，如卡住的章节或现象"></label>` : ""}
         <details class="issue_preview"><summary>脱敏诊断内容</summary>
           <pre class="issue_code">${esc(formatIssueMarkdown(check))}</pre></details>
@@ -145,8 +147,8 @@ function openIssueModal(check) {
       <div class="modal_btns">
         ${hosted
           ? `<button type="button" class="btn" data-issue-copy>复制</button><span class="grow"></span>
-             <button type="button" class="btn" data-issue-close>暂不上报</button>
-             <button class="btn primary" data-issue-submit>${check.reported ? "再次上报" : "上报"}</button>`
+             ${filed ? `<button class="btn primary" data-issue-submit>好的</button>`
+               : `<button type="button" class="btn primary" data-issue-close>好的</button>`}`
           : `<button type="button" class="link" data-issue-local-off>不再提示</button><span class="grow"></span>
              <button type="button" class="btn" data-issue-close>关闭</button>
              <button type="button" class="btn primary" data-issue-copy>复制诊断</button>`}
@@ -157,7 +159,8 @@ function openIssueModal(check) {
   if (preview) preview.ontoggle = () => { if (preview.open) preview.scrollIntoView({ block: "nearest" }); };
   dialog.addEventListener("cancel", (e) => { e.preventDefault(); closeModal(dialog); });
   dialog.addEventListener("close", () => dialog.remove());
-  $("[data-issue-close]", dialog).onclick = () => closeModal(dialog);
+  const closeBtn = $("[data-issue-close]", dialog);
+  if (closeBtn) closeBtn.onclick = () => closeModal(dialog);
   const copyBtn = $("[data-issue-copy]", dialog);
   if (copyBtn) copyBtn.onclick = () => {
     const note = form.elements.note?.value || "";
@@ -177,27 +180,24 @@ function openIssueModal(check) {
       toast("已关闭，可在「偏好」重新开启");
     } catch (e) { msg.textContent = e.message; }
   };
+  // 好的 (and Enter, which submits the same form): nothing to add, just close; a note goes to the report already made.
   form.onsubmit = async (event) => {
     event.preventDefault();
     if (!hosted) return;
+    if (!filed) { closeModal(dialog); return; }
+    const note = form.elements.note?.value.trim() || "";
+    if (!note) { closeModal(dialog); return; }
     msg.textContent = "";
     const submit = $("[data-issue-submit]", dialog);
     submit.disabled = true;
-    submit.textContent = "上报中…";
     try {
-      const note = form.elements.note?.value.trim() || "";
-      const res = await api("/api/reports", { method: "POST", body: { job_id: check.job_id, note } });
-      check.reported = true;
-      const hist = state.history.find((h) => h.id === check.job_id);
-      if (hist?.issue_check) hist.issue_check.reported = true;
+      await api("/api/reports", { method: "POST", body: { job_id: check.job_id, note } });
       delete adminCache.reports;
       closeModal(dialog);
-      toast(res.already_reported ? "已更新说明" : "已上报给管理员");
-      repaint();
+      toast("已补充说明");
     } catch (e) {
       msg.textContent = e.message;
       submit.disabled = false;
-      submit.textContent = check.reported ? "再次上报" : "上报";
     }
   };
   dialog.showModal();

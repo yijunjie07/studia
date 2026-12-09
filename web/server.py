@@ -722,9 +722,15 @@ class Studia:
                 self._save()
             if issue_check is not None and callable(self.on_issue_check):
                 try:
-                    self.on_issue_check(dict(issue_check))
+                    filed = bool(self.on_issue_check(dict(issue_check)))
                 except Exception:
                     logger.debug("自动记录适配检查结果失败", exc_info=True)
+                else:
+                    if filed:
+                        with self.lock:
+                            if job.get("issue_check") is not None:
+                                job["issue_check"]["filed"] = True
+                            self._save()
             log_end = logger.error if state == "error" else logger.warning if state == "waiting" else logger.info
             log_end("任务结束 · %s · 课程「%s」（%s）· %s · 状态：%s · %s",
                     pname, course_name, course_id, title, state, summary or "无")
@@ -1016,16 +1022,6 @@ class Studia:
                 if job.get("id") == job_id and isinstance(job.get("issue_check"), dict):
                     return dict(job["issue_check"])
         return None
-
-    def mark_reported(self, job_id):
-        """Mark a finished job's post-task check as reported so refreshes keep the state."""
-        with self.lock:
-            for job in self.history:
-                if job.get("id") == job_id and isinstance(job.get("issue_check"), dict):
-                    job["issue_check"]["reported"] = True
-                    self._save()
-                    return True
-        return False
 
 
 class _EventLogHandler(logging.Handler):

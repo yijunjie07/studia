@@ -446,7 +446,8 @@ class HostedServerTest(unittest.TestCase):
         job["issue_check"] = build_issue_check(job, findings=[make_finding("unknown_type", name="互动环节", kind="h5_lab")],
                                                course_meta={"type": "AI优课", "kind": "mooc", "progress": 50})
         self.hub.app(alice_id).history.insert(0, job)
-        rid = self.request("POST", "/api/reports", {"job_id": "jobcount1"}, cookie=alice_tok, csrf=alice_csrf)[1]["id"]
+        self.hub.record_issue_check(alice_id, job["issue_check"])
+        rid = self.request("POST", "/api/reports", {"job_id": "jobcount1", "note": "补充说明"}, cookie=alice_tok, csrf=alice_csrf)[1]["id"]
         self.assertIn(b'"type": "open_reports", "count": 1', sock.recv(4096))
         self.assertEqual(self.request("GET", "/api/state", cookie=admin_tok)[1]["open_reports"], 1)
 
@@ -1280,8 +1281,9 @@ class HostedServerTest(unittest.TestCase):
             course_meta={"type": "AI优课", "kind": "mooc", "progress": 50},
         )
         alice_app.history.insert(0, job)
+        self.hub.record_issue_check(alice_id, job["issue_check"])
 
-        # Member submits one-click report
+        # Member adds a note to the automatically archived report.
         status, reply, _, _ = self.request(
             "POST", "/api/reports", {"job_id": "jobhttp1", "note": "这里卡住"},
             cookie=alice_tok, csrf=alice_csrf,

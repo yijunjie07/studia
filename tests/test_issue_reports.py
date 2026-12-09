@@ -585,13 +585,13 @@ class IssueReportStorageAndSettingsTest(unittest.TestCase):
             self.assertEqual(row["manual_count"], 0)
             self.assertEqual(row["reporters"][0]["source"], "auto")
 
-            # Same user manually confirms the exact same job with a note -> upgrades without double-counting
+            # The same job can only add a note now; it never creates or counts a manual report.
             manual1 = accounts.submit_issue_report(check1, uid="u1", username="alice", note="第三章白屏", source="manual")
-            self.assertFalse(manual1["already_reported"])
-            self.assertEqual(manual1["source"], "manual")
+            self.assertTrue(manual1["already_reported"])
+            self.assertEqual(manual1["source"], "auto")
             self.assertEqual(manual1["report_count"], 1)
             row = accounts.issue_reports()[0]
-            self.assertEqual(row["source"], "manual")
+            self.assertEqual(row["source"], "auto")
             self.assertEqual(row["manual_count"], 1)
             self.assertEqual(row["reporters"][0]["note"], "第三章白屏")
             self.assertEqual(row["reporters"][0]["source"], "manual")
@@ -762,7 +762,7 @@ class StudiaJobCheckAndHostedFlowTest(unittest.TestCase):
             res = access.private(req, "POST", "/api/reports", {}, {"job_id": alice_job["id"], "note": "进不去"}, ctx_alice)
             self.assertTrue(res["ok"])
             self.assertEqual(res["reporter_count"], 1)
-            self.assertTrue(alice_app.issue_check_for(alice_job["id"])["reported"])
+            self.assertNotIn("reported", alice_app.issue_check_for(alice_job["id"]))
 
             # Bob hits the same course issue and reports -> merged
             bob_app = hub.app(bob_id)
@@ -847,11 +847,11 @@ class StudiaJobCheckAndHostedFlowTest(unittest.TestCase):
             JOBS[bob_job["id"]] = bob_app
             bob_app._run_job(bob_job, lambda: "学习完成", None)
 
-            # Alice later clicks one-click report with a note -> upgrades course c1 row without double-counting
+            # Alice adds a note to the automatically archived course row.
             submit_res = access.private(req, "POST", "/api/reports", {}, {"job_id": alice_job["id"], "note": "进不去"}, ctx_alice)
-            self.assertFalse(submit_res["already_reported"])
+            self.assertTrue(submit_res["already_reported"])
             self.assertEqual(submit_res["report_count"], 1)
-            self.assertEqual(submit_res["source"], "manual")
+            self.assertEqual(submit_res["source"], "auto")
 
             listed2 = access.private(req, "GET", "/api/admin/reports", {}, {}, ctx_admin)
             self.assertEqual(len(listed2["reports"]), 2)
@@ -860,8 +860,8 @@ class StudiaJobCheckAndHostedFlowTest(unittest.TestCase):
             self.assertEqual(gap["course_count"], 2)
             self.assertEqual(gap["user_count"], 2)
             self.assertEqual(gap["hit_count"], 2)
-            self.assertEqual(gap["manual_count"], 1)
-            self.assertEqual(gap["auto_count"], 1)
+            self.assertEqual(gap["manual_count"], 0)
+            self.assertEqual(gap["auto_count"], 2)
 
             # Admin turns OFF switch -> new jobs do not auto-collect
             access.private(req, "POST", "/api/admin/settings", {}, {"issue_report": False}, ctx_admin)
