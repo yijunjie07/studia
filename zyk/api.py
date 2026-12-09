@@ -191,9 +191,6 @@ class ZykApi(BaseAPIClient):
         }
         return self.read_list("/teacher/courseContent/studyList", params, "章节资源")
 
-    def course_content(self, source_id: str) -> Any:
-        return self.get(f"/teacher/courseContent/{source_id}")
-
     def study_record(
         self,
         course_info_id: str,

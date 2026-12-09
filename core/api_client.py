@@ -156,8 +156,8 @@ class BaseAPIClient:
     def post(self, endpoint, json=None, data=None, base_url=None, origin_response=False):
         return self._request('post', endpoint, base_url, origin_response, json=json, data=data)
 
-    def put(self, endpoint, json=None, data=None, base_url=None, origin_response=False):
-        return self._request('put', endpoint, base_url, origin_response, json=json, data=data)
+    def put(self, endpoint, json=None, data=None, base_url=None):
+        return self._request('put', endpoint, base_url, json=json, data=data)
 
     def login(self):
         raise NotImplementedError('子类必须实现 login() 方法')
