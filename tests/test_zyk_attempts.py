@@ -51,6 +51,7 @@ def question():
     return {
         "id": "question-1",
         "typeId": 1,
+        "typeName": "单选题",
         "title": "哪项是乐器？",
         "dataJson": json.dumps([
             {"SortOrder": 3, "Content": "钢琴"},
