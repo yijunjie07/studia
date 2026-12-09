@@ -71,7 +71,7 @@ class ExpireTest(unittest.TestCase):
         self.assertIsNone(self.store.session("mooc"))
         self.assertEqual([p["lapsed"] for p in self.app.state()["platforms"] if p["id"] == "mooc"], [True])
 
-    def test_a_job_refused_once_waits_without_signing_out(self):
+    def test_a_job_refused_once_errors_without_signing_out(self):
         self.platform.client.signed_in = Mock(return_value=True)
         self.platform.rows = [{"courseName": "网络课", "zhs": {"kind": "ai", "courseId": "c1"}}]
 
@@ -83,7 +83,7 @@ class ExpireTest(unittest.TestCase):
             if self.app.history:
                 break
             time.sleep(0.1)
-        self.assertEqual(self.app.history[0]["state"], "waiting")
+        self.assertEqual(self.app.history[0]["state"], "error")
         self.assertIn("暂时拒绝", self.app.history[0]["summary"])
         self.assertIsNotNone(self.store.session("zhs"))
         drain(5)
