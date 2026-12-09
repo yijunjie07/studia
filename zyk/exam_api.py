@@ -10,7 +10,7 @@ from urllib.parse import quote
 import requests
 
 from core.api_client import READ_PAUSES
-from core.exam_errors import ExamError, ExamServiceError, TaskUnavailableError
+from core.exam_errors import ExamError, ExamServiceError, PlatformRefusal, TaskUnavailableError
 from core.log import Logger
 from core.observability.events import record_upstream_failure
 from zyk.api import encrypt_zyk_payload
@@ -161,6 +161,7 @@ def _is_untimed_paper(res):
 
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_SUBMITTED_STATUSES = {"1", "2"}
 
 
 def _extract_record_id(res):
@@ -171,8 +172,8 @@ def _extract_record_id(res):
         val = data.get("id") or data.get("taskId")
         if val not in (None, "") and not isinstance(val, bool):
             return str(val)
-    elif data not in (None, "") and not isinstance(data, (bool, list)):
-        return str(data)
+    elif isinstance(data, str) and _UUID_RE.match(data.strip()):
+        return data.strip()
     msg = res.get("msg")
     if isinstance(msg, str) and _UUID_RE.match(msg.strip()):
         return msg.strip()
@@ -188,6 +189,7 @@ class ZykExamAPI:
         self._synthetic_tasks = {}
         self._pre_submit = {}
         self._submitted_record_ids = {}
+        self._verified_tasks = set()
         self._judgement_maps = {}
 
     def request(self, method, endpoint, *, read="", **kwargs):
@@ -196,10 +198,12 @@ class ZykExamAPI:
             endpoint = "/teacher/taskExamProblemRecord/examRecordPaperList"
             read = read or "作答记录"
             params = kwargs.get("params")
-            if isinstance(params, dict) and params.get("taskId"):
-                real_id = self._submitted_record_ids.get(str(params["taskId"]))
+            if isinstance(params, dict):
+                params = dict(params)
+                real_id = self._submitted_record_ids.get(str(params.get("taskId") or ""))
                 if real_id:
-                    kwargs = dict(kwargs, params={**params, "taskId": real_id})
+                    params["taskId"] = real_id
+                kwargs = dict(kwargs, params=params)
         for pause in (READ_PAUSES if read else ()) + (None,):
             try:
                 res = self._request(method, endpoint, read, **kwargs)
@@ -268,7 +272,10 @@ class ZykExamAPI:
             if read:
                 error = ExamError("资源库返回 code=%s%s" % (code, "（%s）" % msg if msg else ""))
                 raise _passing(error) if str(code) == "500" else error
-            raise ExamError("平台拒绝请求（code=%s%s）；请在网页检查开放时间、权限及作答条件" % (code, "：" + msg if msg else ""))
+            message = "平台拒绝请求（code=%s%s）；请在网页检查开放时间、权限及作答条件" % (code, "：" + msg if msg else "")
+            if isinstance(payload, dict) and payload.get("code") not in (None, "") and str(code) != "500":
+                raise PlatformRefusal(message, code=code, msg=msg)
+            raise ExamError(message)
         return payload
 
     def catalog(self, course, category):
@@ -300,16 +307,41 @@ class ZykExamAPI:
             raise ExamError("无法确认当前登录用户 ID")
         result = self.request("GET", "/teacher/exam/record/list", read="作答记录",
                               params={"examId": exam_id, "studentId": self.user_id})
-        return _checked_list(result)
+        records = list(_checked_list(result))
+        for task_id, task_exam_id in self._synthetic_tasks.items():
+            if task_exam_id != str(exam_id) or task_id in self._verified_tasks:
+                continue
+            if not self._new_submitted_records(task_id, records):
+                records.append({"id": task_id, "status": "0"})
+        return records
+
+    def _new_submitted_records(self, task_id, records):
+        snapshot = self._pre_submit.get(task_id)
+        if snapshot is None:
+            return []
+        pre_ids, pre_count = snapshot
+        submitted = [r for r in records if str(r.get("status")) in _SUBMITTED_STATUSES]
+        current_ids = {
+            str(r.get("id") or r.get("taskId"))
+            for r in submitted
+            if r.get("id") or r.get("taskId")
+        }
+        fresh = [r for r in submitted
+                 if (r.get("id") or r.get("taskId")) and
+                 str(r.get("id") or r.get("taskId")) not in pre_ids]
+        if not current_ids and len(submitted) > pre_count:
+            return submitted[pre_count:]
+        return fresh
 
     def completion_status(self, exam_id):
         if not exam_id:
             return "unknown"
-        records = self.records(exam_id)
+        records = [r for r in self.records(exam_id)
+                   if str(r.get("id") or r.get("taskId")) not in self._synthetic_tasks]
         if not records:
             return "not_started"
         statuses = {str(record.get("status")) for record in records}
-        if "2" in statuses:
+        if statuses & _SUBMITTED_STATUSES:
             return "submitted"
         if statuses == {"0"}:
             return "draft"
@@ -334,13 +366,24 @@ class ZykExamAPI:
             if res.get("questions"):
                 _normalize_question_types(res["questions"], self._judgement_maps)
             if res.get("questions") and not had_task:
-                synthetic_id = "zyk-new-%s" % uuid.uuid4().hex[:12]
-                self._synthetic_tasks[synthetic_id] = str(exam_id)
-                res["taskExamRecord"] = {
-                    "id": synthetic_id,
-                    "status": "0",
-                    "userId": self.user_id,
-                }
+                pre_recs = self.records(exam_id)
+                pre_submitted = [r for r in pre_recs if str(r.get("status")) in _SUBMITTED_STATUSES]
+                if pre_submitted:
+                    res["tjzt"] = 1
+                else:
+                    synthetic_id = "zyk-new-%s" % uuid.uuid4().hex[:12]
+                    self._synthetic_tasks[synthetic_id] = str(exam_id)
+                    pre_ids = {
+                        str(r.get("id") or r.get("taskId"))
+                        for r in pre_submitted
+                        if r.get("id") or r.get("taskId")
+                    }
+                    self._pre_submit[synthetic_id] = (pre_ids, len(pre_submitted))
+                    res["taskExamRecord"] = {
+                        "id": synthetic_id,
+                        "status": "0",
+                        "userId": self.user_id,
+                    }
             if res.get("surplusSecond") in (0, "0") and _is_untimed_paper(res):
                 res["surplusSecond"] = None
         return res
@@ -355,14 +398,6 @@ class ZykExamAPI:
         is_synthetic = raw_task_id in self._synthetic_tasks or raw_task_id.startswith("zyk-new-")
         if is_synthetic:
             body.pop("id", None)
-            pre_recs = self.records(exam_id)
-            pre_submitted = [r for r in pre_recs if str(r.get("status")) in ("1", "2")]
-            pre_ids = {
-                str(r.get("id") or r.get("taskId"))
-                for r in pre_submitted
-                if r.get("id") or r.get("taskId")
-            }
-            self._pre_submit[raw_task_id] = (pre_ids, len(pre_submitted))
         elif body.get("id") and str(body.get("id")) == exam_id:
             body.pop("id", None)
         if self.user_id and not body.get("userId"):
@@ -403,19 +438,20 @@ class ZykExamAPI:
         recs = []
         for attempt in range(3):
             recs = self.records(exam_id)
-            submitted = [x for x in recs if str(x.get("status")) in ("1", "2")]
+            submitted = [x for x in recs if str(x.get("status")) in _SUBMITTED_STATUSES]
             if expected_id:
                 if any(str(x.get("id") or x.get("taskId") or "") == expected_id for x in submitted):
+                    self._verified_tasks.add(task_key)
                     return True
             elif is_synthetic:
                 if pre_snapshot is not None:
-                    pre_ids, pre_count = pre_snapshot
-                    cur_ids = {
-                        str(x.get("id") or x.get("taskId"))
-                        for x in submitted
-                        if x.get("id") or x.get("taskId")
-                    }
-                    if (cur_ids - pre_ids) or (not cur_ids and len(submitted) > pre_count):
+                    fresh = self._new_submitted_records(task_key, recs)
+                    if fresh:
+                        if len(fresh) == 1:
+                            real_id = fresh[0].get("id") or fresh[0].get("taskId")
+                            if real_id:
+                                self._submitted_record_ids[task_key] = str(real_id)
+                        self._verified_tasks.add(task_key)
                         return True
             else:
                 if task_key and any(str(x.get("id") or x.get("taskId") or "") == task_key for x in submitted):

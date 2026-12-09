@@ -370,6 +370,20 @@ class WebServerTest(unittest.TestCase):
             self.app._answer(platform, [(row, item, 1)], True, job)
         self.assertIn("minSubmitDuration=5", job["findings"][0]["fields"])
 
+    def test_a_zyk_paper_is_answered_under_its_course_info_id(self):
+        # The shared runner takes course["id"] as courseInfoId; a 资源库 course row's id may be the enrollment.
+        platform = self.app.platforms["zyk"]
+        row = {"courseName": "资源库课", "courseId": "c1", "id": "enrollment", "courseInfoId": "info"}
+        platform.rows, platform.client = [row], Mock()
+        self.app._ai, self.app.mooc_memory = Mock(), Mock()
+        job = {"id": "j1", "course": "c1", "cancel": threading.Event()}
+        with patch("web.server.AnswerRunner") as runner, patch("web.server.ZykExamAPI"):
+            runner.return_value.run_paper.return_value = {"status": "submitted"}
+            self.app._answer(platform, [(row, {"id": "e1", "name": "作业一"}, 1)], True, job)
+        course = runner.return_value.run_paper.call_args.args[0]
+        self.assertEqual((course["id"], course["courseInfoId"]), ("info", "info"))
+        self.assertEqual(row["id"], "enrollment")
+
     def test_answer_propagates_cancel_and_handles_ai_service_error(self):
         from ai.client import AIServiceError
 

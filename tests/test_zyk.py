@@ -113,7 +113,8 @@ class ZykRulesTest(unittest.TestCase):
             }
             return r
 
-        session.request.side_effect = [make_paper_resp(), make_paper_resp()]
+        session.request.side_effect = [make_paper_resp(), make_paper_resp(), make_paper_resp()]
+        api.records = MagicMock(return_value=[])
         p1 = api.paper("e1")
         p2 = api.paper("e1")
         t1 = p1["taskExamRecord"]["id"]
@@ -122,22 +123,22 @@ class ZykRulesTest(unittest.TestCase):
         self.assertNotEqual(t1, "e1")
         self.assertIsNone(p1["surplusSecond"])
 
-        # Simulate redo when an old submission already exists:
-        # 1) pre-submit snapshot has old-rec
-        # 2) submit succeeds on HTTP, but if no new record appears, verify_submitted must be False
+        # Without a platform attempt record a redo cannot be told apart from a double submit:
+        # a paper already handed in gets no synthetic attempt and is marked as not answerable.
         api.records = MagicMock(return_value=[{"id": "old-rec", "examId": "e1", "status": "2"}])
+        p3 = api.paper("e1")
+        self.assertNotIn("taskExamRecord", p3)
+        self.assertEqual(p3["tjzt"], 1)
+
+        # A submit is confirmed only by a record that was not there when the paper opened.
+        api.records = MagicMock(return_value=[])
         resp_submit = MagicMock(status_code=200)
         resp_submit.json.return_value = {"code": 200, "msg": "操作成功"}
         session.request.side_effect = [resp_submit]
         api.submit({"id": t2, "examId": "e1", "categoryId": 1, "taskExamProblemRecordList": []})
         with patch("zyk.exam_api.time.sleep"):
             self.assertFalse(api.verify_submitted("e1", t2))
-
-        # 3) once a new record appears, verify_submitted returns True
-        api.records = MagicMock(return_value=[
-            {"id": "old-rec", "examId": "e1", "status": "2"},
-            {"id": "new-rec", "examId": "e1", "status": "2"},
-        ])
+        api.records = MagicMock(return_value=[{"id": "new-rec", "examId": "e1", "status": "2"}])
         self.assertTrue(api.verify_submitted("e1", t2))
 
     def test_timed_paper_is_not_treated_as_untimed(self):
@@ -159,6 +160,7 @@ class ZykRulesTest(unittest.TestCase):
         r4.json.return_value = {"id": "e4", "duration": None, "surplusSecond": 0, "questions": [{"id": "q1", "typeId": 1}]}
 
         session.request.side_effect = [r1, r2, r3, r4]
+        api.records = MagicMock(return_value=[])
         self.assertEqual(api.paper("e1")["surplusSecond"], 0)
         self.assertEqual(api.paper("e2")["surplusSecond"], 0)
         self.assertIsNone(api.paper("e3")["surplusSecond"])
@@ -242,9 +244,9 @@ class ZykRulesTest(unittest.TestCase):
         resp_submit.json.return_value = {"code": 200, "msg": "rec-new-1"}
         session.request.side_effect = [resp_paper, resp_submit]
 
+        api.records = MagicMock(return_value=[])
         paper = api.paper("e1")
         task_id = paper["taskExamRecord"]["id"]
-        api.records = MagicMock(return_value=[])
         api.submit({
             "id": task_id,
             "examId": "e1",

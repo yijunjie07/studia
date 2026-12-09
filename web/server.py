@@ -928,6 +928,9 @@ class Studia:
             for (course, item, category), name in zip(selected, names):
                 if cancel.is_set():
                     break
+                if platform.id == "zyk":
+                    # The shared runner takes course["id"] as courseInfoId; a 资源库 row's id may be the enrollment.
+                    course = dict(course, id=course.get("courseInfoId") or course.get("id"))
                 try:
                     result = runner.run_paper(course, item, category)
                 except (CaptchaRequired, StudyTimeLimit) as exc:
