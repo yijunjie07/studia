@@ -24,6 +24,9 @@ class MoocRulesTest(unittest.TestCase):
         self.assertEqual(resolve_mooc_rule("PPT").strategy, "instant")
         self.assertEqual(resolve_mooc_rule("VIDEO").strategy, "metadata")
         self.assertEqual(resolve_mooc_rule("pdf").strategy, "metadata")
+        # 「下载资料」节点：之前按默认规则已能完成，只是每次都被当成未适配上报。
+        self.assertEqual(resolve_mooc_rule("其它").strategy, "metadata")
+        self.assertTrue(resolve_mooc_rule("其它").known)
 
         unknown = resolve_mooc_rule("vr_lab")
         self.assertEqual(unknown.action, "study")

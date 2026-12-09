@@ -2,11 +2,12 @@
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
 
-from mooc.exam_api import ExamError, ExamServiceError, TaskUnavailableError
+from mooc.exam_api import ExamError, ExamServiceError, PlatformRefusal, TaskUnavailableError
 from mooc.paper import (
     get_questions_from_paper,
     paper_display_name,
@@ -38,6 +39,45 @@ def log_callback(callback, message):
             callback(message)
         except Exception:
             logger.debug("Log observer failed", exc_info=True)
+
+
+# Seconds past the platform's 最短交卷时间: its own count may trail ours by one 10-second heartbeat.
+SUBMIT_MARGIN = 15
+
+
+def min_submit_seconds(*sources):
+    """The teacher's 最短交卷时间 in seconds: minSubmitDuration is in minutes, 0 or 不限制 means none."""
+    seconds = 0
+    for source in sources:
+        if not isinstance(source, dict) or str(source.get("minSubmitDurationLimit")) == "1":
+            continue
+        try:
+            minutes = int(source.get("minSubmitDuration") or 0)
+        except (TypeError, ValueError):
+            continue
+        seconds = max(seconds, minutes * 60)
+    return seconds
+
+
+def refused_min_seconds(refusal):
+    """「该作业须作答满5分钟，才能提交试卷!」→ 300; None for any other refusal."""
+    match = re.search(r"满\s*(\d+)\s*分钟", getattr(refusal, "msg", "") or str(refusal))
+    return int(match.group(1)) * 60 if match else None
+
+
+def attempt_state(records, task_id):
+    """This attempt's own platform record: "draft" (status 0), "submitted" (status 2), else None."""
+    statuses = {str(record.get("status")) for record in records
+                if str(record.get("id") or record.get("taskId")) == str(task_id)}
+    if statuses == {"0"}:
+        return "draft"
+    if statuses == {"2"}:
+        return "submitted"
+    return None
+
+
+class _SubmitCancelled(ExamError):
+    """The job was stopped while finished answers waited for the 最短交卷时间."""
 
 
 class _PaperExamError(ExamError):
@@ -340,7 +380,7 @@ def pending_row(row, q):
 
 
 class AnswerRunner:
-    def __init__(self, api, ai, output_dir="ai_results", auto_submit=False, output=None, clock_factory=AttemptClock, *, on_log=None, on_progress=None, max_workers=1, manual_answer=None, confirm_submit=None, memory=None):
+    def __init__(self, api, ai, output_dir="ai_results", auto_submit=False, output=None, clock_factory=AttemptClock, *, on_log=None, on_progress=None, max_workers=1, manual_answer=None, confirm_submit=None, memory=None, cancel_event=None):
         self.max_workers = validate_workers(max_workers)
         self.api, self.ai, self.output_dir = api, ai, output_dir
         self.auto_submit = auto_submit
@@ -354,6 +394,8 @@ class AnswerRunner:
         # Standard answers the platform revealed for submitted attempts (mooc.memory).
         self.memory = memory
         self.learned = set()
+        # Only waits that can last minutes (the 最短交卷时间) listen to it.
+        self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
 
     def learn(self, course, exam_id, task_ids):
         """Learn the standard answers of submitted attempts; never lets a failure stop the paper."""
@@ -370,6 +412,46 @@ class AnswerRunner:
                 continue
             if count:
                 self.output("从已交卷记录记下 %s 题标准答案" % count)
+
+    def wait_min_submit(self, clock, seconds, completed, total, beats=None):
+        """Hold finished answers until the platform's 最短交卷时间 has passed, in real time only.
+        The attempt clock keeps the deadline (and, unless stopped, the heartbeats); beats, when
+        given, is a fresh clock reporting time after the first one was stopped."""
+        target = seconds + SUBMIT_MARGIN
+        if seconds <= 0 or clock.elapsed >= target:
+            return
+        minutes = (seconds + 59) // 60
+        self.output("平台要求作答满 %s 分钟才能交卷：答案已就绪，到时间再交" % minutes)
+        while True:
+            clock.check()
+            if beats is not None:
+                beats.check()
+            left = target - clock.elapsed
+            if left <= 0:
+                return
+            self.progress.questions("等满 %s 分钟再交卷 · %d:%02d" % (minutes, left // 60, left % 60), completed, total)
+            if self.cancel_event.wait(min(left, 10)):
+                raise _SubmitCancelled("任务已停止")
+
+    def recheck_unknown(self, exam_id, previous):
+        """An earlier submission was left unconfirmed: the platform's record of that attempt settles it."""
+        task_id = previous.get("task_id")
+        if not task_id:
+            return None
+        try:
+            return attempt_state(self.api.records(exam_id), task_id)
+        except ExamServiceError:
+            raise
+        except ExamError as exc:
+            self.output("核对上次交卷结果失败：%s" % exc)
+            return None
+
+    def refused_while_draft(self, exam_id, task_id):
+        """After an explicit refusal, True only when the platform still shows this attempt unsubmitted."""
+        try:
+            return attempt_state(self.api.records(exam_id), task_id) == "draft"
+        except ExamError:
+            return False
 
     def wait_for_ai(self, clock, delay):
         """Keep deadlines responsive during provider cooldowns and retries."""
@@ -441,10 +523,26 @@ class AnswerRunner:
             except (ValueError, OSError):
                 raise ExamError("已有报告无法读取，请先检查文件，避免重复交卷") from None
             if previous.get("status") in ("submitting", "submission_unknown"):
-                self.reused = True
-                self.progress.questions("交卷结果待确认", 0)
-                self.output("跳过已有交卷记录：%s（%s）" % (paper_display_name(item), previous["status"]))
-                return previous
+                state = self.recheck_unknown(exam_id, previous)
+                if state == "submitted":
+                    task_id = str(previous["task_id"])
+                    earlier = [str(value) for value in previous.get("submitted_task_ids", []) if value]
+                    report = {key: value for key, value in previous.items()
+                              if key not in ("failure_class", "findings", "stop_queue")}
+                    report.update(status="submitted", message="平台作答记录已确认交卷",
+                                  submitted_task_ids=list(dict.fromkeys(earlier + [task_id])))
+                    write_report(path, report)
+                    self.progress.questions("已交卷", 0)
+                    self.output("上次交卷已核对：%s 平台已收到" % paper_display_name(item))
+                    self.learn(course, exam_id, [task_id])
+                    return report
+                if state != "draft":
+                    self.reused = True
+                    self.progress.questions("交卷结果待确认", 0)
+                    self.output("跳过已有交卷记录：%s（%s）" % (paper_display_name(item), previous["status"]))
+                    # Nothing new was sent: an old unknown does not stop the papers after it.
+                    return {**{key: value for key, value in previous.items() if key != "stop_queue"}, "reused": True}
+                self.output("上次交卷没有成功（平台上仍是草稿）：%s，用已生成的答案重新交卷" % paper_display_name(item))
         submitted_task_ids = [str(value) for value in previous.get("submitted_task_ids", []) if value]
         if previous.get("status") == "submitted" and previous.get("task_id"):
             submitted_task_ids.append(str(previous["task_id"]))
@@ -562,6 +660,9 @@ class AnswerRunner:
                 remaining = int(remaining)
                 if remaining <= 0:
                     raise _PaperExamError("试卷已无剩余时间", failure_class="eligibility")
+            min_submit = min_submit_seconds(paper, item)
+            if min_submit and remaining is not None and min_submit + SUBMIT_MARGIN >= remaining:
+                raise _PaperExamError("剩余作答时间不够平台要求的最短交卷时间", failure_class="eligibility")
             report["task_id"] = str(task_id)
             try:
                 items = prepared_items(raw_questions)
@@ -866,31 +967,60 @@ class AnswerRunner:
                         report.update(status="preview", message="未确认交卷，答案已保存到本地，未向平台提交")
                     if not result:
                         return report
+                self.wait_min_submit(clock, min_submit, completed, question_total)
                 # The request below is the point of no return; every earlier
                 # deadline is still enforced against the confirmed answer.
                 clock.stop()
                 clock.check()
-                self.progress.questions("检查作答状态", completed, question_total)
-                # Recheck this attempt, not the entire history. A browser may
-                # have submitted this same draft while AI was still answering.
-                if attempt_not_draft(self.api.records(exam_id), task_id):
-                    raise _PaperExamError("本轮作答状态已变化，停止交卷", failure_class="eligibility")
-                clock.check()
-                availability = task_availability(item, category)
-                if not availability.available:
-                    raise TaskUnavailableError(availability.reason, availability.failure_class)
-                payload = {
-                    "courseId": course["courseId"], "courseInfoId": course.get("id") or course.get("courseInfoId"),
-                    "examId": exam_id, "examName": paper.get("name") or report["paper"],
-                    "device": 1, "categoryId": category, "examTime": clock.elapsed,
-                    "groupId": 0, "isLast": True, "id": task_id, "taskExamProblemRecordList": [entries[i] for i in sorted(entries)],
-                }
-                # Persist before the irreversible request, including on Ctrl-C or process exit.
-                report["status"] = "submitting"
-                write_report(path, report)
-                self.progress.detail("正在交卷：" + report["paper"])
-                self.progress.questions("正在交卷", completed, question_total)
-                self.api.submit(payload)
+                waited_for = min_submit
+                for attempt in range(2):
+                    self.progress.questions("检查作答状态", completed, question_total)
+                    # Recheck this attempt, not the entire history. A browser may
+                    # have submitted this same draft while AI was still answering.
+                    if attempt_not_draft(self.api.records(exam_id), task_id):
+                        raise _PaperExamError("本轮作答状态已变化，停止交卷", failure_class="eligibility")
+                    clock.check()
+                    availability = task_availability(item, category)
+                    if not availability.available:
+                        raise TaskUnavailableError(availability.reason, availability.failure_class)
+                    payload = {
+                        "courseId": course["courseId"], "courseInfoId": course.get("id") or course.get("courseInfoId"),
+                        "examId": exam_id, "examName": paper.get("name") or report["paper"],
+                        "device": 1, "categoryId": category, "examTime": clock.elapsed,
+                        "groupId": 0, "isLast": True, "id": task_id, "taskExamProblemRecordList": [entries[i] for i in sorted(entries)],
+                    }
+                    # Persist before the irreversible request, including on Ctrl-C or process exit.
+                    report["status"] = "submitting"
+                    write_report(path, report)
+                    self.progress.detail("正在交卷：" + report["paper"])
+                    self.progress.questions("正在交卷", completed, question_total)
+                    try:
+                        self.api.submit(payload)
+                    except PlatformRefusal as refusal:
+                        # An explicit refusal is not an unknown outcome once the
+                        # platform still shows this attempt as an open draft.
+                        if not self.refused_while_draft(exam_id, task_id):
+                            raise
+                        report["status"] = "answering"
+                        write_report(path, report)
+                        needed = refused_min_seconds(refusal)
+                        if attempt or needed is None or needed <= waited_for:
+                            detail = "平台拒绝交卷（code=%s%s）；平台上仍是未交的草稿，答案已保存，下次运行会复用" % (
+                                refusal.code, "：" + refusal.msg if refusal.msg else "")
+                            raise _PaperExamError(detail, failure_class="protocol", findings=[make_finding(
+                                "paper_error", name=report["paper"], kind=kind_label, detail=detail,
+                                reason_key="submit_refused", evidence={"stage": "submit"})]) from None
+                        # The platform named a minimum the paper's fields did not show.
+                        waited_for = needed
+                        beats = self.clock_factory(self.api, course, exam_id, task_id, None, self.auto_submit).start()
+                        try:
+                            self.wait_min_submit(clock, needed, completed, question_total, beats=beats)
+                        finally:
+                            beats.stop()
+                        beats.check()
+                        clock.check()
+                        continue
+                    break
                 self.progress.questions("确认交卷结果", completed, question_total)
                 if self.api.verify_submitted(exam_id, task_id):
                     submitted_task_ids.append(str(task_id))
@@ -915,6 +1045,9 @@ class AnswerRunner:
                     )
         except TaskUnavailableError as exc:
             report.update(status="skipped", message=str(exc), failure_class=exc.failure_class)
+        except _SubmitCancelled:
+            report.update(status="paused", message="任务已停止：答案已保存到本地，未交卷；下次运行会复用",
+                          failure_class="transient")
         except (ExamError, ValueError, TypeError, KeyError) as exc:
             state = "submission_unknown" if report["status"] == "submitting" else "error"
             report.update(status=state, message=str(exc))

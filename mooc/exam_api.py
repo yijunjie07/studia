@@ -43,6 +43,14 @@ class ExamServiceError(ExamError):
     """Authentication, rate limits or unavailable transport affect the queue."""
 
 
+class PlatformRefusal(ExamError):
+    """The platform answered a write with an explicit business code: the request was received and refused."""
+
+    def __init__(self, message, code=None, msg=""):
+        super().__init__(message)
+        self.code, self.msg = code, msg
+
+
 class TaskUnavailableError(ExamError):
     """The catalog window/type forbids opening this task; other tasks may run."""
 
@@ -195,7 +203,12 @@ class ExamAPI:
                 # A list read is not refused over opening times; code 500 is the platform tripping over itself.
                 error = ExamError("职教云返回 code=%s%s" % (code, "（%s）" % msg if msg else ""))
                 raise _passing(error) if str(code) == "500" else error
-            raise ExamError("平台拒绝请求（code=%s%s）；请在网页检查开放时间、权限及作答条件" % (code, "：" + msg if msg else ""))
+            message = "平台拒绝请求（code=%s%s）；请在网页检查开放时间、权限及作答条件" % (code, "：" + msg if msg else "")
+            # Only a business code is a definite refusal. Code 500 is the platform failing midway, and
+            # any other shape leaves the write's outcome open.
+            if isinstance(payload, dict) and payload.get("code") not in (None, "") and str(code) != "500":
+                raise PlatformRefusal(message, code=code, msg=msg)
+            raise ExamError(message)
         return payload
 
     def catalog(self, course, category):
