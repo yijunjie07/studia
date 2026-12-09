@@ -228,9 +228,11 @@ class ZykExamAPI:
                               params={"examId": exam_id, "studentId": self.user_id})
         records = list(_checked_list(result))
         for task_id, task_exam_id in self._synthetic_tasks.items():
-            if task_exam_id != str(exam_id) or task_id in self._verified_tasks:
+            if task_exam_id != str(exam_id):
                 continue
-            if not self._new_submitted_records(task_id, records):
+            if task_id in self._verified_tasks or self._new_submitted_records(task_id, records):
+                records.append({"id": task_id, "status": "2"})
+            else:
                 records.append({"id": task_id, "status": "0"})
         return records
 
@@ -239,7 +241,8 @@ class ZykExamAPI:
         if snapshot is None:
             return []
         pre_ids, pre_count = snapshot
-        submitted = [r for r in records if str(r.get("status")) in _SUBMITTED_STATUSES]
+        submitted = [r for r in records if str(r.get("status")) in _SUBMITTED_STATUSES
+                     and str(r.get("id") or r.get("taskId")) not in self._synthetic_tasks]
         current_ids = {
             str(r.get("id") or r.get("taskId"))
             for r in submitted
@@ -353,7 +356,7 @@ class ZykExamAPI:
                 if any(str(x.get("id") or x.get("taskId") or "") == expected_id for x in submitted):
                     self._verified_tasks.add(task_key)
                     return True
-            elif is_synthetic:
+            if is_synthetic:
                 if pre_snapshot is not None:
                     fresh = self._new_submitted_records(task_key, recs)
                     if fresh:
@@ -363,7 +366,7 @@ class ZykExamAPI:
                                 self._submitted_record_ids[task_key] = str(real_id)
                         self._verified_tasks.add(task_key)
                         return True
-            else:
+            elif not expected_id:
                 if task_key and any(str(x.get("id") or x.get("taskId") or "") == task_key for x in submitted):
                     return True
             if attempt < 2:

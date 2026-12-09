@@ -3,6 +3,8 @@ import json
 import re
 import unicodedata
 
+from core.text import clean_html_text
+
 
 _TYPE_NAME_TO_ID = {
     "单选题": 1,
@@ -76,13 +78,18 @@ def _judgement_mapping_from_question(q):
             continue
         code = str(sort_order).strip()
         content = "".join(
-            char for char in str(item.get("Content") or "").strip()
-            if not char.isspace() and not unicodedata.category(char).startswith("P")
+            char for char in clean_html_text(str(item.get("Content") or ""))
+            if not char.isspace()
+            and (char in "√✓×✗" or unicodedata.category(char)[0] not in ("P", "S"))
         )
         if content in _TRUE_WORDS:
             true_codes.append(code)
         elif content in _FALSE_WORDS:
             false_codes.append(code)
+        elif any(word in content for word in ("错", "否", "不", "×", "✗")):
+            false_codes.append(code)
+        elif any(word in content for word in ("正确", "对", "是", "√", "✓")):
+            true_codes.append(code)
     if len(true_codes) == 1 and len(false_codes) == 1:
         return {"1": true_codes[0], "0": false_codes[0]}
     # ZYK judgement questions use typeId=4 and grade against "A" (正确) / "B" (错误).
@@ -135,7 +142,7 @@ def _normalize_memory_questions(questions):
             if kind in (1, 2):
                 mapping = _choice_mapping(q)
             elif kind == 3:
-                mapping = _judgement_mapping_from_question(q) or {"1": "A", "0": "B"}
+                mapping = _judgement_mapping_from_question(q)
             if mapping and q.get("answer") not in (None, ""):
                 reverse_mapping = {platform: mooc for mooc, platform in mapping.items()}
                 q["answer"] = _mapped_answer(q["answer"], reverse_mapping)

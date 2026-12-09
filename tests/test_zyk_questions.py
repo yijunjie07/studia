@@ -92,6 +92,37 @@ class ZykQuestionsTest(unittest.TestCase):
         self.assertEqual(memory["answer"], record["answer"])
         self.assertEqual(platform_records([record], maps)[0]["answer"], original["answer"])
 
+    def test_judgement_html_parentheses_and_negative_phrases(self):
+        cases = (
+            (["<p>错误</p>", "<p>正确</p>"], {"1": "B", "0": "A"}),
+            (["正确（√）", "错误（×）"], {"1": "A", "0": "B"}),
+            (["对", "不正确"], {"1": "A", "0": "B"}),
+            (["对", "不对"], {"1": "A", "0": "B"}),
+            (["是", "不是"], {"1": "A", "0": "B"}),
+        )
+        for contents, expected in cases:
+            with self.subTest(contents=contents):
+                raw = {
+                    "typeId": 3,
+                    "dataJson": [
+                        {"SortOrder": code, "Content": content}
+                        for code, content in zip(("A", "B"), contents)
+                    ],
+                }
+                self.assertEqual(_judgement_mapping_from_question(raw), expected)
+
+    def test_memory_judgement_without_options_keeps_platform_answer(self):
+        raw = {
+            "id": "q-judgement",
+            "typeId": 3,
+            "typeName": "判断题",
+            "answer": "A",
+            "dataJson": [],
+        }
+        _normalize_memory_questions([raw])
+        self.assertEqual(raw["answer"], "A")
+        self.assertEqual(raw["typeId"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

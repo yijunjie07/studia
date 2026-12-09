@@ -169,7 +169,8 @@ class ZykAttemptTests(unittest.TestCase):
         api.request("GET", "/course/exam/record/getInfo", params={
             "taskId": task_id, "examId": "exam", "courseInfoId": "info",
         })
-        self.assertNotIn(task_id, [r["id"] for r in api.records("exam")])
+        # A confirmed attempt reads as handed in, so the pre-submit check stops any second submit.
+        self.assertIn({"id": task_id, "status": "2"}, api.records("exam"))
 
     def test_write_refusal_type_depends_on_business_code(self):
         response = {"code": 205, "msg": "作答时间不足"}
@@ -223,6 +224,53 @@ class ZykAttemptTests(unittest.TestCase):
         self.assertEqual(api.completion_status("exam"), "not_started")
         rows.append({"id": "real", "status": "1"})
         self.assertEqual(api.completion_status("exam"), "submitted")
+
+    def test_browser_submission_during_ai_stops_duplicate_submit(self):
+        rows = []
+        record_reads = 0
+
+        def handler(method, url, kwargs):
+            nonlocal record_reads
+            if url.endswith("/teacher/exam/record/list"):
+                record_reads += 1
+                if record_reads == 3:
+                    rows.append({"id": "browser-record", "status": "1"})
+                return {"code": 200, "rows": rows}
+            if url.endswith("/teacher/exam/paper"):
+                return paper()
+            raise AssertionError("unexpected request: %s %s" % (method, url))
+
+        api, session = self.make_api(handler)
+        with tempfile.TemporaryDirectory() as directory:
+            report = self.make_runner(api, self.make_ai(), directory).run_paper(
+                {"id": "info", "courseId": "course", "courseName": "课程"},
+                {"id": "exam", "name": "作业"}, 1,
+            )
+        self.assertEqual(report["status"], "error")
+        self.assertNotEqual(report["status"], "submitted")
+        self.assertNotEqual(report["status"], "submission_unknown")
+        self.assertFalse(any(method == "POST" for method, _, _ in session.calls))
+
+    def test_verify_uses_snapshot_when_response_id_is_not_listed(self):
+        response_id = "123e4567-e89b-12d3-a456-426614174000"
+        rows = []
+
+        def handler(method, url, kwargs):
+            if url.endswith("/teacher/exam/record/list"):
+                return {"code": 200, "rows": rows}
+            if url.endswith("/teacher/exam/paper"):
+                return paper()
+            if method == "POST":
+                return {"code": 200, "data": {"id": response_id}}
+            raise AssertionError("unexpected request: %s %s" % (method, url))
+
+        api, _ = self.make_api(handler)
+        task_id = api.paper("exam")["taskExamRecord"]["id"]
+        api.submit({"id": task_id, "examId": "exam", "categoryId": 1})
+        rows.append({"id": "another-record", "status": "2"})
+        with patch("zyk.exam_api.time.sleep"):
+            self.assertTrue(api.verify_submitted("exam", task_id))
+        self.assertEqual(api._submitted_record_ids[task_id], "another-record")
 
 
 if __name__ == "__main__":
