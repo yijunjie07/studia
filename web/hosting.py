@@ -701,7 +701,10 @@ class Hub:
         user = self.accounts.user(uid) or {}
         username = user.get("username") or uid
         self.accounts.submit_issue_report(check, uid=uid, username=username, source="auto")
-        self.notify_open_reports()
+        try:
+            self.notify_open_reports()
+        except Exception:
+            logger.exception("适配上报状态通知失败")
         return True
 
     def smtp(self):

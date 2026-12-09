@@ -19,8 +19,12 @@ const shortTime = (t) => {
   return `${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
 };
 const lastAt = (r, status) => [...(r.timeline || [])].reverse().find((e) => !status || e.status === status)?.at || 0;
-const reportOf = (check) => check && (state.myReports || []).find((r) => check.course_id
-  ? r.platform === check.platform && r.course_id === check.course_id : r.fingerprint === check.fingerprint) || null;
+const reportOf = (check) => {
+  if (!check) return null;
+  const platform = String(check.platform || "").slice(0, 32), course = String(check.course_id || "").slice(0, 128);
+  return (state.myReports || []).find((r) => course
+    ? r.platform === platform && r.course_id === course : r.fingerprint === check.fingerprint) || null;
+};
 const unseenFixed = () => (state.myReports || []).filter((r) => r.status === "resolved" && lastAt(r, "resolved") > state.myReportsSeen);
 // Administrators already see every report, with its evidence, in the admin panel.
 const adaptVisible = () => session.mode === "hosted" && Boolean(session.user) && session.user.role !== "admin" && state.issueReport;
@@ -101,7 +105,8 @@ function fixButtons(j, i) {
   const word = known && ADAPT_STATUS[known.status]?.[1];
   const issueBtn = !(state.issueReport && j.issue_check?.items?.length) ? ""
     : word && (known.status === "resolved" || known.status === "ignored") ? `<button class="btn small" data-go="#/adapt">${word}</button>`
-    : `<button class="btn small" data-history-issue="${i}">${word || (session.mode === "hosted" ? "已上报" : "上报问题")}</button>`;
+    : `<button class="btn small" data-history-issue="${i}">${word || (session.mode === "hosted"
+      ? (j.issue_check.filed ? "已上报" : "查看问题") : "上报问题")}</button>`;
   // An update stopped it and it was not restarted on its own (answering, or interrupted too long ago).
   if (j.state === "stopped" && j.summary === "更新时中断" && i === state.history.findIndex((x) => x.course === j.course && x.title === j.title)) {
     return type === "answer" ? `<button class="btn small" data-go="#/course/${j.platform}/${j.course}/answer">重新作答</button>`

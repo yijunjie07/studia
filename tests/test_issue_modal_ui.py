@@ -9,6 +9,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from web.accounts import Accounts
+from core.issue_check import build_issue_check, make_finding
+
 ROOT = Path(__file__).resolve().parent.parent
 APP = ROOT / "web" / "static" / "app"
 
@@ -152,6 +155,7 @@ def _check(items=8):
         "course_kind": "mooc",
         "job_title": "自动学习",
         "job_state": "done",
+        "filed": True,
         "headline": "2 种内容未能自动完成",
         "progress": 40,
         "items": [{"code": "unknown_type", "bucket": "unknown", "label": "未适配资源类型", "name": f"单元{i}",
@@ -210,6 +214,23 @@ class HostedIssueModalTest(unittest.TestCase):
         primary = html.split("data-issue-submit")[0].rsplit("<button", 1)[-1] + "data-issue-submit"
         self.assertNotIn('type="button"', primary)
 
+    def test_hosted_unfiled_modal_is_a_plain_problem_notice(self):
+        check = _check()
+        check.pop("filed")
+        res = self._run(check=check, mode="hosted", note="不应发送", submit=True)
+        self.assertIsNone(res["error"])
+        html = res["html"]
+        self.assertIn("发现适配问题", html)
+        self.assertNotIn("已自动上报", html)
+        self.assertNotIn('name="note"', html)
+        self.assertIn("其余 2 项见脱敏诊断内容", html)
+        self.assertNotIn("已一并上报", html)
+        self.assertNotIn("data-issue-submit", html)
+        primary = html.split(">好的<")[0].rsplit("<button", 1)[-1]
+        self.assertIn('type="button"', primary)
+        self.assertEqual(res["calls"], [])
+        self.assertEqual(res["closed"], 1)
+
     def test_hosted_empty_note_just_closes(self):
         res = self._run(check=_check(), mode="hosted", note="   ", submit=True)
         self.assertIsNone(res["submit_error"])
@@ -246,6 +267,8 @@ class HostedIssueModalTest(unittest.TestCase):
         self.assertIn("不再提示", html)
         self.assertIn(">关闭<", html)
         self.assertIn("复制诊断", html)
+        self.assertIn("其余 2 项见脱敏诊断内容", html)
+        self.assertNotIn("上报时一并附带", html)
         self.assertNotIn("data-issue-submit", html)
         self.assertEqual(res["calls"], [])  # submitting the form does nothing locally
 
@@ -285,6 +308,7 @@ const job = {
   title: "自动学习", state: "done", platform: "mooc", course: "c1", summary: "",
   issue_check: { fingerprint: "fp", platform: "mooc", course_id: "c1", items: [{ code: "unknown_type", label: "未适配资源类型", name: "单元1" }] },
 };
+Object.assign(job.issue_check, scenario.check || {});
 process.stdout.write(fixButtons(job, 0));
 """
 
@@ -315,11 +339,34 @@ class AdaptIssueButtonTest(unittest.TestCase):
         return out.stdout
 
     def test_hosted_button_says_it_is_already_reported(self):
-        html = self._run(mode="hosted", reports=[
-            {"fingerprint": "different-course-key", "platform": "mooc", "course_id": "c1", "status": "resolved"}
-        ])
+        check, reports = self._member_report()
+        html = self._run(mode="hosted", reports=reports, check=check)
         self.assertIn("已修好", html)
         self.assertNotIn("上报问题", html)
+
+    def test_long_course_id_matches_the_truncated_backend_course_key(self):
+        check, reports = self._member_report("c" * 200)
+        self.assertEqual(len(reports[0]["course_id"]), 128)
+        html = self._run(mode="hosted", reports=reports, check=check)
+        self.assertIn("已修好", html)
+
+    def test_unfiled_hosted_button_only_opens_the_problem(self):
+        self.assertIn("查看问题", self._run(mode="hosted", check={"filed": False}))
+        self.assertIn("已上报", self._run(mode="hosted", check={"filed": True}))
+
+    def _member_report(self, course_id="c1"):
+        with tempfile.TemporaryDirectory() as directory:
+            accounts = Accounts(directory)
+            check = build_issue_check({
+                "id": "j1", "kind": "study", "title": "自动学习", "platform": "mooc",
+                "course": course_id, "course_name": "大学英语", "state": "done", "summary": "完成", "lines": [],
+            }, findings=[make_finding("unknown_type", name="单元1")])
+            row_id = accounts.submit_issue_report(check, uid="u1", username="alice")["id"]
+            accounts.set_issue_report_status(row_id, "resolved")
+            reports = accounts.member_issue_reports("u1")
+        self.assertNotEqual(check["fingerprint"], reports[0]["fingerprint"])
+        self.assertEqual(reports[0]["course_id"], course_id[:128])
+        return check, reports
 
     def test_local_button_is_unchanged(self):
         self.assertIn("上报问题", self._run(mode="local"))

@@ -365,6 +365,19 @@ class HostedFiledEventTest(unittest.TestCase):
             self.assertTrue(saved["issue_check"]["filed"])
             self.assertTrue(hub.record_issue_check(uid, job["issue_check"]))
 
+    def test_admin_notification_failure_does_not_undo_a_successful_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            hub = Hub(directory, "http://127.0.0.1:8080", key=os.urandom(32))
+            uid = hub.accounts.create_user("alice", "alice-password")
+            app = hub.app(uid)
+            with unittest.mock.patch.object(hub, "notify_open_reports", side_effect=RuntimeError("通知失败")), \
+                    self.assertLogs("web.hosting", level="ERROR"):
+                job, events = self._run_stub_job(app, lambda: "学习完成")
+                self.assertTrue(hub.record_issue_check(uid, job["issue_check"]))
+            self.assertTrue(job["issue_check"]["filed"])
+            final = [e for e in events if e.get("type") == "job"][-1]
+            self.assertTrue(final["issue_check"]["filed"])
+
     def test_a_failing_archiver_leaves_filed_off(self):
         with tempfile.TemporaryDirectory() as directory:
             hub = Hub(directory, "http://127.0.0.1:8080", key=os.urandom(32))

@@ -941,8 +941,9 @@ class Accounts:
                      if isinstance(item, dict)][:30]
             mine.append({
                 "id": row["id"],
-                "fingerprint": row["fingerprint"],  # matches the issue check on their task history
+                "fingerprint": row["fingerprint"],  # course key, unlike the task history's check fingerprint
                 "platform": row["platform"],
+                "course_id": row["course_id"],
                 "course_name": row["course_name"],
                 "status": row["status"],
                 "note": self._member_note(row),  # what to do instead, for 不支持
