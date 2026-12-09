@@ -1267,14 +1267,13 @@ class HostedAccess:
             if hub.report_throttle.blocked(key):
                 raise HttpError(429, "上报太频繁，请稍后再试")
             try:
-                result = hub.accounts.submit_issue_report(check, uid=user["id"], username=user["username"], note=note)
+                result = hub.accounts.add_issue_note(check, uid=user["id"], username=user["username"], note=note)
             except AccountError as exc:
                 raise HttpError(400, str(exc))
-            hub.notify_open_reports()
-            if not result.get("already_reported"):
-                hub.report_throttle.fail(key)
-            ctx["app"].mark_reported(job_id)
-            hub.audit("issue_report", actor=user["username"], target=check.get("course_name", ""), ip=self._ip(request))
+            if result is None:
+                raise HttpError(404, "这次的问题还没有上报")
+            hub.report_throttle.fail(key)
+            hub.audit("issue_report_note", actor=user["username"], target=check.get("course_name", ""), ip=self._ip(request))
             return dict(result, ok=True)
         if method == "GET" and path == "/api/state" and user["role"] == "admin":
             return dict(ctx["app"].state(), site_jobs=hub.site_job_count(), open_reports=hub.accounts.open_issue_report_count())

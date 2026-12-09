@@ -1017,16 +1017,6 @@ class Studia:
                     return dict(job["issue_check"])
         return None
 
-    def mark_reported(self, job_id):
-        """Mark a finished job's post-task check as reported so refreshes keep the state."""
-        with self.lock:
-            for job in self.history:
-                if job.get("id") == job_id and isinstance(job.get("issue_check"), dict):
-                    job["issue_check"]["reported"] = True
-                    self._save()
-                    return True
-        return False
-
 
 class _EventLogHandler(logging.Handler):
     """Forward course and answer log lines (already redacted at the source) to the page."""

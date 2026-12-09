@@ -34,6 +34,8 @@ MAX_REPORT_TIMELINE = 30
 MAX_MEMBER_NOTE = 120
 ISSUE_REPORT_SOURCES = ("auto", "manual")
 MAX_REPORT_REPORTERS = 50
+MAX_REPORT_ITEMS = 30
+COURSE_REPORT_MIGRATION = "issue_reports_per_course_v1"
 
 
 class AccountError(Exception):
@@ -140,6 +142,7 @@ class Accounts:
                 self.db.execute("ALTER TABLE issue_reports ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
             if "timeline_json" not in report_cols:
                 self.db.execute("ALTER TABLE issue_reports ADD COLUMN timeline_json TEXT NOT NULL DEFAULT '[]'")
+            self._migrate_issue_report_courses()
         self._import_json()
 
     def _import_json(self):
@@ -646,135 +649,219 @@ class Accounts:
             "updated": row["updated"],
         }
 
+    @staticmethod
+    def _course_fingerprint(platform, course_id, fallback):
+        """One archive row per course; checks without a course id retain their own grouping."""
+        platform, course_id = str(platform or ""), str(course_id or "")
+        if not course_id:
+            return str(fallback or "")[:64]
+        return hashlib.sha256(("course|%s|%s" % (platform, course_id)).encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _item_key(item):
+        return tuple(str(item.get(key) or "") for key in ("code", "kind", "reason_key", "name"))
+
+    @classmethod
+    def _merged_items(cls, newer, older):
+        """Newer evidence wins and moves first, while preserving older distinct problems."""
+        merged, seen = [], set()
+        for item in list(newer or ()) + list(older or ()):
+            if not isinstance(item, dict):
+                continue
+            key = cls._item_key(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+            if len(merged) >= MAX_REPORT_ITEMS:
+                break
+        return merged
+
+    @classmethod
+    def _merged_payload(cls, newer, older, mixed_jobs=False):
+        payload = dict(newer) if isinstance(newer, dict) else {}
+        old_payload = older if isinstance(older, dict) else {}
+        items = cls._merged_items(payload.get("items"), old_payload.get("items"))
+        payload["items"] = items
+        counts = {"failed": 0, "skipped": 0, "unverified": 0, "unknown": 0, "total": len(items)}
+        for item in items:
+            bucket = item.get("bucket")
+            if bucket in counts:
+                counts[bucket] += 1
+        payload["counts"] = counts
+        if mixed_jobs:
+            payload["headline"] = "有 %d 项未能自动完成的课程内容" % len(items)
+        return payload
+
+    def _migrate_issue_report_courses(self):
+        """Collapse legacy per-finding rows into per-course rows, exactly once."""
+        if self.setting(COURSE_REPORT_MIGRATION, False):
+            return
+        with self.transaction():
+            rows = self.db.execute("SELECT * FROM issue_reports WHERE course_id != ''").fetchall()
+            groups = {}
+            for row in rows:
+                groups.setdefault((row["platform"], row["course_id"]), []).append(row)
+            for group in groups.values():
+                group.sort(key=lambda row: (float(row["updated"] or 0), row["id"]), reverse=True)
+                keeper = group[0]
+                payloads = [self._parse_json(row["payload_json"], {}) for row in group]
+                mixed_jobs = len({row["job_kind"] for row in group}) > 1
+                payload = payloads[0]
+                for older in payloads[1:]:
+                    payload = self._merged_payload(payload, older, mixed_jobs)
+                if len(group) == 1:
+                    payload = self._merged_payload(payload, {}, mixed_jobs)
+                reporters = self._merge_reporters([
+                    entry for row in group for entry in self._parse_json(row["reporters_json"], [])
+                ])
+                timeline = sorted(
+                    [entry for row in group for entry in self._timeline(row)],
+                    key=lambda entry: float(entry["at"]),
+                )[-MAX_REPORT_TIMELINE:]
+                statuses = {row["status"] for row in group}
+                status = next(state for state in ISSUE_REPORT_STATUSES if state in statuses)
+                fingerprint = self._course_fingerprint(keeper["platform"], keeper["course_id"], keeper["fingerprint"])
+                for old in group[1:]:
+                    self.db.execute("DELETE FROM issue_reports WHERE id = ?", (old["id"],))
+                self.db.execute(
+                    "UPDATE issue_reports SET fingerprint = ?, job_kind = ?, headline = ?, status = ?, source = 'auto', "
+                    "reporters_json = ?, payload_json = ?, timeline_json = ?, report_count = ?, created = ?, "
+                    "updated = ? WHERE id = ?",
+                    (
+                        fingerprint, keeper["job_kind"], payload.get("headline") or keeper["headline"], status,
+                        json.dumps(reporters, ensure_ascii=False), json.dumps(payload, ensure_ascii=False),
+                        json.dumps(timeline, ensure_ascii=False),
+                        sum(int(row["report_count"] or 1) for row in group),
+                        min(float(row["created"] or 0) for row in group),
+                        max(float(row["updated"] or 0) for row in group), keeper["id"],
+                    ),
+                )
+            self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)",
+                            (COURSE_REPORT_MIGRATION, json.dumps(True)))
+
     def submit_issue_report(self, check, *, uid, username, note="", source="manual"):
-        """Upsert a sanitized course adaptation report grouped by its problem fingerprint."""
+        """Archive one task's findings in its course row; each job contributes one hit."""
         if not isinstance(check, dict) or not check.get("fingerprint"):
             raise AccountError("上报内容无效")
         source = source if source in ISSUE_REPORT_SOURCES else "manual"
-        fingerprint = str(check["fingerprint"])[:64]
         platform = str(check.get("platform") or "")[:32]
         course_id = str(check.get("course_id") or "")[:128]
+        fingerprint = self._course_fingerprint(platform, course_id, check["fingerprint"])
         course_name = str(check.get("course_name") or "未知课程")[:160]
         course_type = str(check.get("course_type") or "")[:80]
         course_kind = str(check.get("course_kind") or "")[:40]
         job_kind = str(check.get("job_kind") or "")[:32]
         job_id = str(check.get("job_id") or "")[:32]
-        headline = str(check.get("headline") or "检测到未完成或跳过的课程内容")[:200]
         clean_note = self._clean_note(note) if source == "manual" else ""
         now = time.time()
-        payload_json = json.dumps(check, ensure_ascii=False)
         entry = {
-            "uid": str(uid or ""),
-            "username": str(username or "成员")[:64],
-            "job_id": job_id,
-            "job_ids": [job_id] if job_id else [],
-            "count": 1,
-            "at": now,
-            "note": clean_note,
-            "source": source,
+            "uid": str(uid or ""), "username": str(username or "成员")[:64],
+            "job_id": job_id, "job_ids": [job_id] if job_id else [], "count": 1,
+            "at": now, "note": clean_note, "source": source,
         }
-
         with self.transaction():
-            existing = self.db.execute(
-                "SELECT * FROM issue_reports WHERE fingerprint = ?", (fingerprint,)
-            ).fetchone()
+            existing = self.db.execute("SELECT * FROM issue_reports WHERE fingerprint = ?", (fingerprint,)).fetchone()
             if existing is None:
                 report_id = secrets.token_hex(8)
+                payload_json = json.dumps(check, ensure_ascii=False)
                 self.db.execute(
                     "INSERT INTO issue_reports (id, fingerprint, platform, course_id, course_name, "
                     "course_type, course_kind, job_kind, headline, status, source, report_count, "
                     "reporters_json, payload_json, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
-                        report_id, fingerprint, platform, course_id, course_name, course_type,
-                        course_kind, job_kind, headline, "open", source, 1,
-                        json.dumps([entry], ensure_ascii=False), payload_json, now, now,
+                        report_id, fingerprint, platform, course_id, course_name, course_type, course_kind,
+                        job_kind, str(check.get("headline") or "检测到未完成或跳过的课程内容")[:200],
+                        "open", "auto", 1, json.dumps([entry], ensure_ascii=False), payload_json, now, now,
                     ),
                 )
-                return {
-                    "id": report_id,
-                    "fingerprint": fingerprint,
-                    "already_reported": False,
-                    "report_count": 1,
-                    "reporter_count": 1,
-                    "status": "open",
-                    "source": source,
-                }
+                return {"id": report_id, "fingerprint": fingerprint, "already_reported": False,
+                        "report_count": 1, "reporter_count": 1, "status": "open", "source": "auto"}
 
             reporters = self._merge_reporters(self._parse_json(existing["reporters_json"], []))
-            entry_key = self._reporter_key(entry)
-            same_user = next((r for r in reporters if self._reporter_key(r) == entry_key), None)
-            same_job = (
-                same_user is not None
-                and (
-                    (job_id and job_id in same_user["job_ids"])
-                    or (not job_id and now - float(same_user.get("at") or 0) < 60)
-                )
+            same_user = next((r for r in reporters if self._reporter_key(r) == self._reporter_key(entry)), None)
+            known_job = job_id and any(job_id in reporter.get("job_ids", []) for reporter in reporters)
+            same_job = bool(known_job) or (
+                not job_id and same_user is not None and now - float(same_user.get("at") or 0) < 60
             )
-            report_count = int(existing["report_count"] or 1)
+            old_payload = self._parse_json(existing["payload_json"], {})
+            old_items = old_payload.get("items") if isinstance(old_payload.get("items"), list) else []
+            new_items = check.get("items") if isinstance(check.get("items"), list) else []
+            old_keys = {self._item_key(item) for item in old_items if isinstance(item, dict)}
+            has_new_problem = any(isinstance(item, dict) and self._item_key(item) not in old_keys for item in new_items)
+            mixed_jobs = (
+                "未能自动完成的课程内容" in str(existing["headline"] or "")
+                or bool(job_kind and existing["job_kind"] and job_kind != existing["job_kind"])
+            )
+            payload = self._merged_payload(check, old_payload, mixed_jobs)
+            headline = str(payload.get("headline") or check.get("headline") or existing["headline"])[:200]
             status = existing["status"]
-            row_source = existing["source"] if existing["source"] in ISSUE_REPORT_SOURCES else "manual"
-            if same_job:
-                dup_source = same_user.get("source") or "manual"
-                if source == "manual" and dup_source == "auto":
-                    same_user["source"] = "manual"
-                    same_user["at"] = now
-                    if clean_note:
-                        same_user["note"] = clean_note
-                    reporters.remove(same_user)
-                    reporters.insert(0, same_user)
-                    row_source = "manual"
-                    if status == "resolved":
-                        status = "open"
-                    already_reported = False
-                else:
-                    if source == "manual" and clean_note:
-                        same_user["note"] = clean_note
-                        same_user["at"] = now
-                    already_reported = True
+            if not same_job and (status == "resolved" or status == "ignored" and has_new_problem):
+                status = "open"
+            report_count = int(existing["report_count"] or 1) + (0 if same_job else 1)
+            if same_user is None:
+                reporters.insert(0, entry)
+                del reporters[MAX_REPORT_REPORTERS:]
             else:
-                report_count += 1
-                already_reported = False
-                if status == "resolved":
-                    status = "open"
-                if source == "manual":
-                    row_source = "manual"
-                if same_user is not None:
+                if not same_job:
                     same_user["count"] = self._reporter_count(same_user) + 1
-                    same_user["at"] = now
-                    if job_id:
-                        same_user["job_id"] = job_id
-                        if job_id not in same_user["job_ids"]:
-                            same_user["job_ids"] = (same_user["job_ids"] + [job_id])[-20:]
-                    if source == "manual":
-                        same_user["source"] = "manual"
-                        if clean_note:
-                            same_user["note"] = clean_note
-                    reporters.remove(same_user)
-                    reporters.insert(0, same_user)
-                else:
-                    reporters.insert(0, entry)
-                    del reporters[MAX_REPORT_REPORTERS:]
-            distinct_uids = {self._reporter_key(r) for r in reporters}
+                if job_id and job_id not in same_user["job_ids"]:
+                    same_user["job_ids"] = (same_user["job_ids"] + [job_id])[-20:]
+                    same_user["job_id"] = job_id
+                same_user["at"] = now
+                if clean_note:
+                    same_user["note"] = clean_note
+                if source == "manual":
+                    same_user["source"] = "manual"
+                reporters.remove(same_user)
+                reporters.insert(0, same_user)
             timeline_json = (self._timeline_with(existing, status, now, "regressed")
                              if status != existing["status"] else json.dumps(self._timeline(existing), ensure_ascii=False))
             self.db.execute(
-                "UPDATE issue_reports SET course_name = ?, course_type = ?, course_kind = ?, "
-                "headline = ?, status = ?, source = ?, report_count = ?, reporters_json = ?, payload_json = ?, "
+                "UPDATE issue_reports SET course_name = ?, course_type = ?, course_kind = ?, job_kind = ?, "
+                "headline = ?, status = ?, source = 'auto', report_count = ?, reporters_json = ?, payload_json = ?, "
                 "timeline_json = ?, updated = ? WHERE id = ?",
                 (
-                    course_name, course_type, course_kind, headline, status, row_source, report_count,
-                    json.dumps(reporters, ensure_ascii=False), payload_json, timeline_json, now, existing["id"],
+                    course_name, course_type, course_kind, job_kind or existing["job_kind"], headline, status,
+                    report_count, json.dumps(reporters, ensure_ascii=False), json.dumps(payload, ensure_ascii=False),
+                    timeline_json, now, existing["id"],
                 ),
             )
-            return {
-                "id": existing["id"],
-                "fingerprint": fingerprint,
-                "already_reported": already_reported,
-                "report_count": report_count,
-                "reporter_count": max(1, len(distinct_uids)),
-                "status": status,
-                "source": row_source,
-            }
+            return {"id": existing["id"], "fingerprint": fingerprint, "already_reported": same_job,
+                    "report_count": report_count, "reporter_count": max(1, len(reporters)),
+                    "status": status, "source": "auto"}
+
+    def add_issue_note(self, check, *, uid, username, note):
+        """Attach the member's latest explanation to an already archived course row."""
+        if not isinstance(check, dict) or not check.get("fingerprint"):
+            return None
+        clean_note = self._clean_note(note)[:MAX_MEMBER_NOTE]
+        if not clean_note:
+            raise AccountError("请填写补充说明")
+        fingerprint = self._course_fingerprint(check.get("platform"), check.get("course_id"), check["fingerprint"])
+        with self.transaction():
+            row = self.db.execute("SELECT * FROM issue_reports WHERE fingerprint = ?", (fingerprint,)).fetchone()
+            if row is None:
+                return None
+            now = time.time()
+            reporters = self._merge_reporters(self._parse_json(row["reporters_json"], []))
+            key = str(uid or "")
+            reporter = next((entry for entry in reporters if entry.get("uid") == key), None)
+            if reporter is None:
+                reporter = {"uid": key, "username": str(username or "成员")[:64], "job_id": "",
+                            "job_ids": [], "count": 0, "at": now, "note": "", "source": "manual"}
+                reporters.insert(0, reporter)
+            reporter.update(note=clean_note, at=now, source="manual")
+            self.db.execute(
+                "UPDATE issue_reports SET reporters_json = ?, timeline_json = ?, updated = ? WHERE id = ?",
+                (
+                    json.dumps(reporters, ensure_ascii=False),
+                    self._timeline_with(row, row["status"], now, "note", clean_note), now, row["id"],
+                ),
+            )
+            return {"id": row["id"], "fingerprint": fingerprint, "already_reported": True,
+                    "report_count": int(row["report_count"] or 1), "reporter_count": max(1, len(reporters)),
+                    "status": row["status"], "source": "auto"}
 
     def issue_reports(self):
         with self.lock:
