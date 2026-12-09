@@ -955,7 +955,8 @@ class Studia:
                                 else "paper_error")
                         kind_label = ("作业" if category == 1 else "考试") if platform.id == "zhs" else task_type_label(item, category)
                         field_keys = (
-                            ("id", "examId", "categoryId", "typeId", "questionSettingMethod", "status", "answerCount")
+                            ("id", "examId", "categoryId", "typeId", "questionSettingMethod", "status", "answerCount",
+                             "minSubmitDuration")
                             if platform.id == "mooc"
                             else ("id", "answerCount", "frequency", "zhs")
                         )
