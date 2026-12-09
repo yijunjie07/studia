@@ -103,6 +103,21 @@ class LinkedLoginTest(unittest.TestCase):
         self.assertIs(self.zyk.client, self.zyk_client)
         self.assertIsNone(self.mooc.client)
 
+    def test_a_failing_duplicate_callback_does_not_undo_a_finished_sign_in(self):
+        # The first callback is done and still linking the other platform when a second one arrives and fails.
+        self.app.login.start("mooc")
+        self.app.login.finish_browser("mooc", "shared-sso-token")
+        with patch.dict(PLATFORMS["mooc"], {"api": Mock(side_effect=RuntimeError("授权码已用过"))}):
+            self.app.login.finish_browser("mooc", "shared-sso-token")
+        self.assertEqual(self.mooc.login["status"], "done")
+        self.assertIs(self.mooc.client, self.mooc_client)
+
+    def test_a_new_sign_in_that_fails_still_says_so(self):
+        self.app.login.start("mooc")
+        with patch.dict(PLATFORMS["mooc"], {"api": Mock(side_effect=RuntimeError("连不上"))}):
+            self.app.login.finish_browser("mooc", "shared-sso-token")
+        self.assertEqual(self.mooc.login["status"], "failed")
+
 
 if __name__ == "__main__":
     unittest.main()

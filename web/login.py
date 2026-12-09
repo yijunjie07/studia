@@ -84,6 +84,9 @@ class Login:
             logger.info("%s%s 登录成功", self.app.who(), platform.spec["name"])
         except Exception as exc:
             logger.exception("%s%s 浏览器登录失败", self.app.who(), platform.spec["name"])
+            # A duplicate callback of a sign-in that already went through must not undo it.
+            if state.get("status") == "done" and self.app.logged_in(platform):
+                return
             state.update(status="failed", message=str(exc) or "登录失败")
             return
         # Done before linking the other platforms: their reads can take up to 30 seconds, and the page should
