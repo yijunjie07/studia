@@ -1,5 +1,5 @@
 // The pages the router opens (VIEWS).
-import { $, ICON, esc, inkOf } from "./base.js";
+import { $, ICON, SCAN_APP, esc, inkOf } from "./base.js";
 import { WAIT_WORD, ago, api, courseOf, duration, go, key, platformOf, session, state, toast } from "./api.js";
 import {
   accountGroups, currentPlatform, homeOf, learnt, qaSoon, rescanLink, rescannable,
@@ -128,9 +128,11 @@ const VIEWS = {
       ? `<div class="crumb"><span class="dot ${pid}"></span>MOOC / 资源库</div><h1 class="title">职教云登录</h1>`
       : `<div class="crumb"><span class="dot ${pid}"></span>${esc(p.name)}</div><h1 class="title">${again ? "重新扫码" : `登录${/^[A-Za-z]/.test(p.short) ? " " : ""}${esc(p.short)}`}</h1>`;
     if (p.login === "qr") {
-      setPage(`${head}<p class="sub">${again ? `${p.rescan ? "问答区要重新扫码" : "扫完问答区再用 8 小时"}` : p.lapsed ? "登录已过期，用智慧树 App 重新扫码" : "用智慧树 App 扫码"}</p>
+      // Which app scans it is the platform's own: 学习通 with its own, 智慧树 with 知到.
+      const app = SCAN_APP[p.id] || { scan: esc(`${p.short} App`), album: esc(`${p.short} App`) };
+      setPage(`${head}<p class="sub">${again ? `${p.rescan ? "问答区要重新扫码" : "扫完问答区再用 8 小时"}` : p.lapsed ? `登录已过期，用${app.scan} 重新扫码` : `用${app.scan} 扫码`}</p>
         <div class="login_card"><div class="qr"><div class="qr_empty">正在获取二维码…</div></div>
-          <div class="login_status"><div data-status><b>等待扫码</b><p>${TOUCH ? "长按保存二维码，在知到 App 里从相册扫码" : "二维码过期会自动刷新"}</p></div>
+          <div class="login_status"><div data-status><b>等待扫码</b><p>${TOUCH ? `长按保存二维码，在${app.album} 里从相册扫码` : "二维码过期会自动刷新"}</p></div>
             <button class="btn" data-start-login>刷新二维码</button></div></div>`);
       $("[data-start-login]", page).onclick = () => qrLogin(pid);
       qrLogin(pid);

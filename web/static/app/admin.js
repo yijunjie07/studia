@@ -60,7 +60,7 @@ function outcomeOf(e) {
   return STATE_WORD[e.state] || e.state;
 }
 // What a person did, in a word or two; who did it for them leads the word.
-const ACTION_PLATFORM = { mooc: "职教云", zhs: "智慧树", zyk: "资源库" };
+const ACTION_PLATFORM = { mooc: "职教云", zhs: "智慧树", zyk: "资源库", cx: "学习通" };
 const ACTION_WORD = { pause: "暂停", continue: "继续", timer_off: "取消定时暂停", move: "调整顺序", stop: "停止",
   restart_resume: "服务重启后接着跑", signin: "登录 Studia" };
 function actionWord(e) {
@@ -100,7 +100,7 @@ function timelineFacets(events) {
     ["result", "结果", [...Object.entries(TONE_WORD).map(([k, name]) => [k, name, (e) => e.type !== "action" && toneOf(e) === k]),
       ["action", "操作", (e) => e.type === "action"]]],
     ["who", "成员", [...new Set(events.map(whoOf))].map((name) => [name, name, (e) => whoOf(e) === name])],
-    ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"], ["zyk", "资源库"]].map(([k, name]) => [k, name, (e) => e.platform === k])],
+    ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"], ["zyk", "资源库"], ["cx", "学习通"]].map(([k, name]) => [k, name, (e) => e.platform === k])],
     ["job", "任务", [["study", "自动学习", (e) => e.job_kind === "study"], ["answer", "AI 答题", (e) => e.job_kind === "answer"],
       ["other", "其他", (e) => e.type === "run" && e.job_kind !== "study" && e.job_kind !== "answer"]]],
   ];
@@ -597,7 +597,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
     const enabled = data.reports?.enabled !== false;
     const STATUS_META = Object.fromEntries(Object.entries(ADAPT_STATUS).map(([k, [, word]]) => [k, [{ open: "wait", fixing: "blue" }[k] || "", word]]));
     const TIMELINE_WORD = { open: "发现", fixing: "处理中", resolved: "已修好", ignored: "不支持" };
-    const PLAT_NAME = { mooc: "MOOC", zhs: "智慧树", zyk: "资源库" };
+    const PLAT_NAME = { mooc: "MOOC", zhs: "智慧树", zyk: "资源库", cx: "学习通" };
     const gapTagOf = (platform, item) => `${platform}|${item?.kind || item?.code || "job_error"}`;
     const gapOptions = [];
     const seenGap = new Set();
@@ -620,7 +620,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
     const FACETS = [
       ["status", "状态", Object.keys(ADAPT_STATUS).map((k) => [k, ADAPT_STATUS[k][1]]).map(([k, name]) => [k, name, (r) => r.status === k])],
       ...(gapOptions.length ? [["gap", "缺口", gapOptions]] : []),
-      ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"], ["zyk", "资源库"]].map(([k, name]) => [k, name, (r) => r.platform === k])],
+      ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"], ["zyk", "资源库"], ["cx", "学习通"]].map(([k, name]) => [k, name, (r) => r.platform === k])],
       ["job", "任务", [["study", "自动学习", (r) => r.job_kind === "study"], ["answer", "AI 答题", (r) => r.job_kind === "answer"],
         ["other", "其他", (r) => r.job_kind !== "study" && r.job_kind !== "answer"]]],
     ];
