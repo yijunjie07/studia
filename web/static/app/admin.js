@@ -8,6 +8,7 @@ import { VIEWS } from "./views.js";
 import { ISSUE_PILL, SHARE_LABEL } from "./account.js";
 import { formatIssueMarkdown, issueEvidenceHtml, issueEvidenceLine, snapshotJson } from "./issues.js";
 import { ADAPT_STATUS, shortTime } from "./adapt.js";
+import { startJob } from "./jobs.js";
 import {
   HEALTH, openDefaultModelModal, openLinuxdoModal, openSmtpModal, openUserLimitModal, openUserPasswordModal,
 } from "./settings.js";
@@ -413,17 +414,19 @@ async function adminView(refresh = false, tab = state.adminTab) {
         p.progress != null ? `进度：${p.progress}%` : "",
         shares ? `考核：${shares}` : "",
       ].filter(Boolean).join(" · ");
-      // 题目回放: every captured paper read again by the code running now. Blue: it failed then and reads whole now.
-      const replay = r.replay;
-      const replayHtml = replay?.papers?.length ? `<div class="report_subhead report_subhead_bar">题目回放<span class="grow"></span>
-          <button class="btn small" data-report-questions="${esc(r.id)}">下载题目</button></div>
-        <div class="report_people">${replay.papers.map((p) => {
-          const fails = p.failed || [];
-          const failText = fails.slice(0, 5).map((f) => `第 ${f.no} 题：${f.error}`).join("；") + (p.total - p.ok > 5 ? ` 等 ${p.total - p.ok} 题` : "");
-          return `<div class="report_person"><b>${esc(p.name)}</b><span class="sub">${esc([p.kind, `${p.total} 题`].filter(Boolean).join(" · "))}</span>
-            <span class="grow"></span><span class="pill ${p.ok < p.total ? "wait" : p.failed_then ? "blue" : ""}">${p.ok}/${p.total}</span>
-            ${fails.length ? `<span class="report_fail">${esc(failText)}</span>` : ""}</div>`;
-        }).join("")}</div>` : "";
+      // 回放: run what the report kept (its papers, its unknown units) as the admin's own task, on a stand-in platform;
+      // the line says what there is and how the latest 回放 went (web/hosting.py start_replay, record_replay).
+      const can = r.replayable || {}, kept = r.replay?.papers?.length;
+      const last = [...(r.timeline || [])].reverse().find((e) => e.event === "replay_ok" || e.event === "replay_failed");
+      const what = [can.answer ? `${can.answer} 份试卷` : "", can.study ? `${can.study} 个资源` : ""].filter(Boolean).join(" · ");
+      const replayHtml = can.answer || can.study || kept ? `<div class="report_subhead report_subhead_bar">回放<span class="grow"></span>
+          ${can.answer ? `<button class="btn small" data-replay-kind="answer" data-replay-report="${esc(r.id)}">回放答题</button>` : ""}
+          ${can.study ? `<button class="btn small" data-replay-kind="study" data-replay-report="${esc(r.id)}">回放学习</button>` : ""}
+          ${kept ? `<button class="btn small" data-report-questions="${esc(r.id)}">下载题目</button>` : ""}</div>
+        <div class="report_people"><div class="report_person"><span class="sub">${esc(what || "存下的题目还不能回放")}</span>
+          ${last ? `<span class="grow"></span><span class="when">${ago(last.at)}</span>
+            <span class="pill ${last.event === "replay_ok" ? "blue" : "wait"}">${last.event === "replay_ok" ? "跑完了" : "没跑完"}</span>
+            ${last.note ? `<span class="report_fail">${esc(last.note)}</span>` : ""}` : ""}</div></div>` : "";
       const memberNote = r.status === "ignored" ? [...(r.timeline || [])].reverse().find((e) => e.status === "ignored")?.note || "" : "";
       const noteForm = state.reportNote === r.id ? `<form class="report_note" data-report-note="${esc(r.id)}">
           <input class="row_input" name="note" maxlength="120" required autocomplete="off" value="${esc(memberNote)}"
@@ -719,6 +722,14 @@ async function adminView(refresh = false, tab = state.adminTab) {
     Object.assign(adminList("timeline"), { q: el.dataset.timelineCourse, page: 1, facets: {}, open: null });
     state.timelineRange = 30;
     go("#/admin/timeline");
+  });
+  // 回放: the task starts in the admin's own line; the task page shows it running.
+  on("[data-replay-kind]", async (el) => {
+    el.disabled = true;
+    if (await startJob({ kind: el.dataset.replayKind }, `/api/admin/reports/${encodeURIComponent(el.dataset.replayReport)}/replay`)) {
+      toast("回放已开始");
+      go("#/jobs");
+    } else el.disabled = false;
   });
   on("[data-report-questions]", (el) => {
     location.href = `/api/admin/reports/${encodeURIComponent(el.dataset.reportQuestions)}/questions`;

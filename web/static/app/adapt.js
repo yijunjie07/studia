@@ -98,6 +98,7 @@ function noticeFixed(tries = 0) {
 }
 
 function fixButtons(j, i) {
+  if (j.replay_of) return "";  // a 回放 says how it went on its report
   const type = TYPE_OF[j.title];
   // On a site the server already reported the problem: say where it is. A settled one links to 适配进度; an open one
   // opens the notice, where a note can still be added. Locally (nothing recorded) it is the plain report button.

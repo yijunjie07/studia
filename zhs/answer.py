@@ -536,7 +536,7 @@ FAST_GAP = 0.25
 class ZHSAnswerRunner:
     def __init__(self, client, ai_client, *, auto_submit, on_progress=None, sleep=time.sleep,
                  rng=None, heartbeat_interval=10, batch_size=5, max_workers=8,
-                 cancel_event=None, memory=None, fast=False):
+                 cancel_event=None, memory=None, fast=False, fetch_images=None):
         self.client = client
         self.ai_client = ai_client
         self.auto_submit = auto_submit
@@ -551,6 +551,8 @@ class ZHSAnswerRunner:
         self._stats_lock = threading.Lock()
         self.reporter = Reporter(on_progress)
         self.sleep = sleep
+        # How a question's pictures are fetched for the model; a 回放 (web/sandbox.py) passes one that fetches none.
+        self.fetch_images = fetch_images
         self.rng = rng or random.Random()
         self.gap = FAST_GAP if fast else 1  # scales the pauses between platform requests
         self.heartbeat_interval = heartbeat_interval
@@ -1237,7 +1239,7 @@ class ZHSAnswerRunner:
             public = dict(public)
             public["context"] = (public["context"] + "\n" + hint
                                  if public.get("context") else hint)
-        images = download_images(prepared["images"]) if prepared.get("images") else None
+        images = (self.fetch_images or download_images)(prepared["images"]) if prepared.get("images") else None
         for attempt in range(3):
             if self.cancel_event.is_set():
                 raise KeyboardInterrupt

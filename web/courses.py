@@ -258,6 +258,9 @@ class Courses:
         platform = self.app.platform(pid)
         if platform.spec["units"] is None:
             raise HttpError(400, "%s 暂不支持查看学习单元" % platform.spec["name"])
+        course = getattr(self.app, "sandboxes", {}).get((pid, course_id))
+        if course is not None:  # a 回放's stand-in course (web/sandbox.py), read the way the real one is
+            return {"chapters": platform.spec["units"](course, course.row)}
         row = self.find_row(platform, course_id)
         try:
             return {"chapters": self.cached(platform, ("units", course_id), fresh,

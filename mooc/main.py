@@ -69,7 +69,7 @@ def course_units(client, course):
 
 
 class AIMoocHandler:
-    def __init__(self, jump_content: str = "", token: str = None, username: str = None, password: str = None, *, client=None, course_rows=None, on_progress=None, max_workers=1, cancel_event=None, activity_ai=None):
+    def __init__(self, jump_content: str = "", token: str = None, username: str = None, password: str = None, *, client=None, course_rows=None, on_progress=None, max_workers=1, cancel_event=None, activity_ai=None, mp3_duration=None):
         """初始化 API 客户端和日志"""
         # 跳过课程列表
         self.max_workers = validate_workers(max_workers)
@@ -83,6 +83,8 @@ class AIMoocHandler:
         # 根据是否提供token选择不同的初始化方式
         self.client = client if client is not None else AIMoocApi(token=token, username=username, password=password)
         self.course_rows = course_rows
+        # How long an audio unit plays (downloads the file); a 回放 (web/sandbox.py) passes one that doesn't.
+        self.mp3_duration = mp3_duration
 
         self.logging = Logger(__name__).get_log()
         self._current_course_name = "未知课程"
@@ -398,7 +400,7 @@ class AIMoocHandler:
             total_num = compute_study_total(
                 rule,
                 node,
-                mp3_duration=get_mp3_duration,
+                mp3_duration=getattr(self, "mp3_duration", None) or get_mp3_duration,
                 duration_parser=parse_duration,
             )
 
