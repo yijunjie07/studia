@@ -19,7 +19,8 @@ from core.observability.runs import build_run
 from core.settings import SettingsStore
 from mooc.answer import AnswerRunner
 from web.hosting import HostedAccess, Hub
-from web.server import JOBS, HttpError, Studia
+from web.replay import replay_unit
+from web.server import JOBS, REPLAY_KEEP, HttpError, Studia
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "adaptation"
 
@@ -78,9 +79,9 @@ class ReplayTaskTest(unittest.TestCase):
         return self.file([make_finding("paper_error", name="单元测验1", kind="测验", detail="第 2 题：暂不支持题型 99",
                                        evidence={"stage": "parse_question"})], [paper(questions)], platform)
 
-    def file_unit(self):
-        return self.file([make_finding("unknown_type", name="虚拟仿真实验", kind="vr_lab", detail="未知类型",
-                                       evidence={"stage": "study_unit", "unit": {"parser": "mooc.unit", "data": VR_NODE}})],
+    def file_unit(self, node=VR_NODE):
+        return self.file([make_finding("unknown_type", name=node["name"], kind=node["fileType"], detail="未知类型",
+                                       evidence={"stage": "study_unit", "unit": {"parser": "mooc.unit", "data": node}})],
                          kind="study")
 
     def post(self, path, body, ctx=None):
@@ -146,7 +147,62 @@ class ReplayTaskTest(unittest.TestCase):
         self.assertEqual([(u["name"], u["state"]) for u in chapters[0]["units"]], [("虚拟仿真实验", "done")])
         self.app._ai.assert_not_called()  # no discussions, no course rating
         (line,) = self.lines(report_id)
-        self.assertEqual((line["event"], line["note"]), ("replay_ok", "1/1 个资源学完"))
+        self.assertEqual((line["event"], line["note"]), ("replay_ok", "1/1 个资源处理完"))
+
+    def test_a_running_or_queued_replay_keeps_its_sandbox_past_the_finished_limit(self):
+        release, entered = threading.Event(), threading.Event()
+        original = self.app._study_replay
+        started = []
+
+        def hold_first(course, job):
+            if not entered.is_set():
+                entered.set()
+                if not release.wait(10):
+                    self.fail("第一个回放没有等到检查")
+            return original(course, job)
+
+        def drain_jobs():
+            release.set()
+            deadline = time.time() + 30
+            while any(job_id in self.app.jobs for job_id in started):
+                if time.time() > deadline:
+                    self.fail("回放没有结束")
+                time.sleep(0.05)
+
+        self.addCleanup(drain_jobs)
+        report_id = self.file_unit()
+        self.hub.check_replays()
+        with patch.object(self.app, "_study_replay", side_effect=hold_first):
+            first = self.post("/api/admin/reports/%s/replay" % report_id, {"kind": "study"})
+            started.append(first["id"])
+            self.assertTrue(entered.wait(10), "第一个回放没有开始")
+            for index in range(REPLAY_KEEP):
+                node = dict(VR_NODE, id="queued-%d" % index, name="排队资源 %d" % index)
+                started.append(self.app.start_replay({
+                    "report_id": "queued-%d" % index, "kind": "study", "platform": "mooc",
+                    "course_name": "高等数学", "nodes": [node],
+                })["id"])
+            course_id = self.app.jobs[first["id"]]["course"]
+            for job_id in started:
+                job = self.app.jobs[job_id]
+                self.assertIn((job["platform"], job["course"]), self.app.sandboxes)
+            chapters = self.app.courses.units("mooc", course_id)["chapters"]
+            self.assertEqual(chapters[0]["units"][0]["name"], "虚拟仿真实验")
+
+    def test_a_replay_course_without_a_sandbox_never_reads_the_real_platform(self):
+        with patch.object(self.app, "client", wraps=self.app.client) as client:
+            self.assertEqual(self.app.courses.units("mooc", "replay-missing"), {"chapters": []})
+            client.assert_not_called()
+
+    def test_an_answered_unit_passes_both_offline_and_study_replay(self):
+        node = dict(VR_NODE, id="homework-1", name="第一章作业", fileType="作业")
+        report_id = self.file_unit(node)
+        items = self.hub.accounts.issue_report(report_id)["payload"]["items"]
+        self.assertTrue(replay_unit(items[0]["evidence"]["unit"])[0])
+        job = self.replay(report_id, "study")
+        self.assertEqual((job["state"], job["summary"]), ("done", "1/1 个资源处理完"))
+        (line,) = self.lines(report_id)
+        self.assertEqual((line["event"], line["note"]), ("replay_ok", "1/1 个资源处理完"))
 
     def test_a_unit_type_the_code_still_does_not_know_fails_the_replay(self):
         report_id = self.file_unit()

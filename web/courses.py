@@ -261,6 +261,8 @@ class Courses:
         course = getattr(self.app, "sandboxes", {}).get((pid, course_id))
         if course is not None:  # a 回放's stand-in course (web/sandbox.py), read the way the real one is
             return {"chapters": platform.spec["units"](course, course.row)}
+        if course_id.startswith("replay-"):
+            return {"chapters": []}
         row = self.find_row(platform, course_id)
         try:
             return {"chapters": self.cached(platform, ("units", course_id), fresh,

@@ -423,8 +423,11 @@ class Studia:
             else:
                 course = sandbox.MoocCourse(replay["nodes"], course_name)
                 job.update(minutes=0, replay_units=len(course.nodes))
-                self.sandboxes[(platform.id, course_id)] = course
-                for stale in list(self.sandboxes)[:-REPLAY_KEEP]:
+                key = (platform.id, course_id)
+                self.sandboxes[key] = course
+                active = {key} | {(job["platform"], job["course"]) for job in self.jobs.values() if job.get("replay_of")}
+                finished = [saved for saved in self.sandboxes if saved not in active]
+                for stale in finished[:max(0, len(finished) - REPLAY_KEEP)]:
                     self.sandboxes.pop(stale, None)
                 target = lambda: self._study_replay(course, job)
             self._enter(job)
@@ -1244,10 +1247,11 @@ def _new_job(kind, title, pid, course_id, course_name, **extra):
 
 def _replay_outcome(job, state, summary, findings):
     """How a finished 回放 went, for its report: (ok, one plain sentence), or None when it was stopped. It got
-    through when every kept paper was handed in (every kept unit learned) and the code found nothing it couldn't
+    through when every kept paper was handed in (every kept unit handled) and the code found nothing it couldn't
     read on the way: a stand-in platform takes anything, so a finding is what tells."""
     if state == "stopped":
         return None
+    failed = 0
     if job.get("kind") == "answer":
         results = ((job.get("progress") or {}).get("overall") or {}).get("results") or ()
         total = len(job.get("papers") or ())
@@ -1255,9 +1259,11 @@ def _replay_outcome(job, state, summary, findings):
         tally = "%d/%d 份试卷答完" % (done, total)
     else:
         total = job.get("replay_units") or 0
-        done = (job.get("unit_counts") or {}).get("done") or 0
-        tally = "%d/%d 个资源学完" % (done, total)
-    if state == "done" and not findings and total and done >= total:
+        counts = job.get("unit_counts") or {}
+        done = (counts.get("done") or 0) + (counts.get("skipped") or 0)
+        failed = counts.get("failed") or 0
+        tally = "%d/%d 个资源处理完" % (done, total)
+    if state == "done" and not findings and not failed and total and done >= total:
         return True, tally
     found = [f for f in findings if isinstance(f, dict) and f.get("code") != "job_error"]
     if state != "done":
