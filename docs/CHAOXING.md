@@ -787,11 +787,15 @@ C 的补充：作业页非预览模式有多个干扰的 `type` input，取名�
 - 离线测试：`tests/test_cx_questions.py`、`tests/test_cx_exam_api.py`、`tests/test_cx_font_replay.py`、`tests/test_cx_answer_web.py`、`tests/test_cx_m2_fixes.py`；脱敏 fixture 位于 `tests/fixtures/adaptation/cx-work-*.json`。假客户端与假 AI 经真实 `Studia._answer` 验证保存 / 自动交卷路径，全程不联网。
 - **未验证假设**：当前真实页面的题型编号、选项值 / 字母、隐藏表单字段、保存与提交响应、记录页文案、草稿回查和可重做语义均须真实账号核对；离线通过不代表平台已确认这些协议。独立作业 / 考试、字体还原、答案记忆仍不属于本期交付。
 
-**M3 考试与回放**
+**M3 回放（已落地）**
 
-- 修改：`web/sandbox.py`（`ANSWER_PARSERS["cx.work"]`、`STUDY_PARSERS["cx.unit"]`）、`web/replay.py`（`cx` 分发分支）、`web/server.py::start_replay()`（超星 stand-in）。
-- 离线测试：`tests/cx/test_replay_dispatch.py`（未知 parser 报错、sandbox 缺失时 units 为空不回退真实平台）。
-- 真实验证项：`examAnswerId` 动态获取、最短交卷时间、风控触发条件。
+- 修改：`web/sandbox.py`（`ANSWER_PARSERS["cx.work"]`、`STUDY_PARSERS["cx.unit"]`，新增 `CxExams` / `CxCourse` 两个内存假平台）、`web/replay.py`（`replay_unit` 的 `cx.unit` 分支）、`web/server.py`（`start_replay` / `_study_replay` 的学习通分流）。`web/hosting.py::report_checks` 与 `Courses.units` 的 sandbox 规则是通用的，无需改动。
+- 回放答题：存下的 `cx.work` 整卷题交给 `CxExams`（`CxExamAPI` 形状：`register` / `records` / `paper` / `submit` / `verify_submitted`），跑真实 `AnswerRunner`；每份卷一个未交尝试、无时限，交卷只写内存。读不懂的题由 runner 记 finding，整卷 `needs_review`，回放记 `replay_failed`。
+- 回放学习：存下的 `cx.unit` 卡片组成一章假课程，`CxCourse`（`CxApi` 形状：`chapters` / `cards_for` / `video_status` / `video_progress` / `complete_*` / `unit_passed`）跑真实 `CxHandler`。视频状态只留 1 秒未播，真实上报循环第一轮即到达时长，**不等真实倍速**；完成回查读的是被写入标记的卡片。未知类型卡片仍记 finding，回放失败。
+- 离线判定：`replay_unit({"parser": "cx.unit"})` 用 `cx/rules.py::card_state` 判断——`unknown` 与 `skipped`（直播等有意跳过）都算未修好；`unverified_unit`（卡片读得懂、平台没确认写入）不做离线判定，留给下一次真实运行。
+- 结果只记 `replay_ok` / `replay_failed`，不归档上报、不进 runs；`replay-` 课程找不到 sandbox 时 `Courses.units` 返回空，绝不回退真实平台。
+- 离线测试：`tests/test_cx_replay.py`（真实 `start_replay` 全流程、零网络请求断言、托管 check 分类）。
+- **未验证假设**：沙箱只保证真实 runner / handler 的代码路径被走到，真实平台的视频时长、进度回查与完成确认语义仍须真实账号核对。
 
 **M4 答案记忆（可选）**
 

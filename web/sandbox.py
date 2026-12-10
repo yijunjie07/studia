@@ -16,8 +16,8 @@ COURSE_ID = "replay"
 CHAPTER_ID = "replay-chapter"
 CATEGORY = {"作业": 1, "考试": 2, "测验": 3}
 # Which platforms answer a kept paper with which parser's runner, and which study a kept unit.
-ANSWER_PARSERS = {"mooc": ("mooc", "zyk"), "zhs.exam": ("zhs",), "zhs.shared": ("zhs",)}
-STUDY_PARSERS = {"mooc.unit": ("mooc",)}
+ANSWER_PARSERS = {"mooc": ("mooc", "zyk"), "zhs.exam": ("zhs",), "zhs.shared": ("zhs",), "cx.work": ("cx",)}
+STUDY_PARSERS = {"mooc.unit": ("mooc",), "cx.unit": ("cx",)}
 SECONDS = 60
 
 
@@ -37,7 +37,7 @@ def study_nodes(platform, items):
         data = unit.get("data")
         if not isinstance(data, dict):
             continue
-        key = str(data.get("id") or data.get("name") or len(nodes))
+        key = str(data.get("id") or data.get("jobid") or data.get("name") or len(nodes))
         if key not in seen:
             seen.add(key)
             nodes.append(data)
@@ -151,6 +151,139 @@ class MoocCourse:
 
     def close(self):
         pass
+
+
+class CxExams:
+    """Stands in for cx.exam_api.CxExamAPI under AnswerRunner. Each kept paper is one chapter work with one open
+    attempt and no time limit; handing it in closes that attempt. All reads come from what was kept."""
+
+    def __init__(self, papers, course_name):
+        self.lock = threading.Lock()
+        self.course = {"id": COURSE_ID, "courseId": COURSE_ID, "clazzId": COURSE_ID, "cpi": USER_ID,
+                       "courseName": course_name}
+        self.works = {}  # work id -> {"paper", "submitted", "answers"}
+        for number, paper in enumerate(papers, 1):
+            self.works["replay-%d" % number] = {"paper": paper, "submitted": False, "answers": None}
+
+    @property
+    def user_id(self):
+        return USER_ID
+
+    def entries(self):
+        """The papers as the task list gives them to the runner: (course, item, category)."""
+        return [(self.course, {"id": work_id, "name": work["paper"].get("name") or "章节测验"}, 1)
+                for work_id, work in self.works.items()]
+
+    def _work(self, exam_id):
+        work = self.works.get(str(exam_id))
+        if work is None:
+            raise ExamError("回放里没有这份试卷")
+        return work
+
+    def _task(self, exam_id):
+        return "cx-work-%s" % exam_id
+
+    def register(self, item):
+        # The real adapter registers a catalog row before opening it; every kept paper is already here.
+        self._work(item.get("id"))
+
+    def records(self, exam_id):
+        work = self._work(exam_id)
+        with self.lock:
+            return [{"id": self._task(exam_id), "status": "1"}] if work["submitted"] else []
+
+    def paper(self, exam_id, task_id=None):
+        from cx.questions import runner_questions
+
+        work = self._work(exam_id)
+        with self.lock:
+            submitted = work["submitted"]
+        return {"taskExamRecord": {"id": self._task(exam_id), "status": "1" if submitted else "0",
+                                   "userId": USER_ID, "totalScore": 0},
+                "questions": runner_questions(copy.deepcopy(work["paper"]["questions"]))}
+
+    def heartbeat(self, course, exam_id, task_id, seconds):
+        return {"status": True}
+
+    def submit(self, payload, save_only=False):
+        work = self._work(payload.get("examId"))
+        with self.lock:
+            if work["submitted"]:
+                raise ExamError("回放里这份试卷已经交过了")
+            work["answers"] = copy.deepcopy(payload.get("taskExamProblemRecordList"))
+            work["submitted"] = not save_only
+        return {"status": True}
+
+    def verify_submitted(self, exam_id, task_id):
+        work = self._work(exam_id)
+        with self.lock:
+            return work["submitted"] and str(task_id) == self._task(exam_id)
+
+
+class CxCourse:
+    """Stands in for cx.api.CxApi under CxHandler: one chapter holding the kept cards. A video's status leaves
+    one second to play, so the real reporting loop finishes on its first pass without waiting out the duration.
+    Writes stay in memory, and the completion re-read sees the cards those writes marked."""
+
+    def __init__(self, nodes, course_name):
+        self.lock = threading.Lock()
+        self.row = {"id": COURSE_ID, "courseId": COURSE_ID, "clazzId": COURSE_ID, "cpi": USER_ID,
+                    "courseName": course_name}
+        self.nodes = copy.deepcopy(nodes)
+        self.done = set()
+        self.writes = []
+
+    def chapters(self, course):
+        return [{"name": "回放", "chapters": [{"id": CHAPTER_ID, "name": "回放", "available": True}]}]
+
+    def cards_for(self, course, chapter):
+        with self.lock:
+            done = set(self.done)
+        cards = []
+        for node in self.nodes:
+            card = copy.deepcopy(node)
+            if str(card.get("jobid")) in done:
+                card["isPassed"] = True
+            cards.append(card)
+        return {"knowledgeid": chapter.get("id") or CHAPTER_ID, "ktoken": ""}, cards
+
+    @staticmethod
+    def _duration(card):
+        # One second left: handle_video's first report already reaches the duration, so it never really waits.
+        return int(card.get("playTime") or 0) // 1000 + 1
+
+    def video_status(self, object_id):
+        card = next((c for c in self.nodes if c.get("objectId") == object_id), {})
+        return {"status": "success", "dtoken": "replay-dtoken", "duration": self._duration(card)}
+
+    def video_progress(self, course, job, dtoken, playing_time, dtype, isdrag, rt):
+        with self.lock:
+            self.writes.append({"jobid": job.get("jobid"), "playing_time": playing_time})
+            if playing_time >= self._duration(job):
+                self.done.add(str(job.get("jobid")))
+            return {"isPassed": str(job.get("jobid")) in self.done}
+
+    def _complete(self, job):
+        with self.lock:
+            self.done.add(str(job.get("jobid")))
+        return {"status": True}
+
+    def complete_document(self, course, job, knowledge, jtoken):
+        return self._complete(job)
+
+    def complete_read(self, course, job, knowledge, jtoken):
+        return self._complete(job)
+
+    def complete_book(self, course, job, knowledge, jtoken):
+        return self._complete(job)
+
+    def unit_passed(self, course, job):
+        # The same re-read CxApi.unit_passed does, against the cards the writes marked.
+        _, cards = self.cards_for(course, {"id": job.get("knowledgeid")})
+        for card in cards:
+            if str(card.get("jobid")) == str(job.get("jobid")) and card.get("type") == job.get("type"):
+                return card.get("isPassed") is True
+        return False
 
 
 class ZhsExams:
