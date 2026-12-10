@@ -24,11 +24,13 @@ from urllib.parse import parse_qs, urlsplit
 import core.log
 from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, TaskUnavailableError
 from zyk.exam_api import ZykExamAPI
+from cx.exam_api import CxExamAPI
 from mooc.paper import paper_display_name
 from ai.client import AIClient, AIError, AIServiceError
 from mooc.answer import AnswerRunner
 from core.api_client import RequestRateLimited
 from core.auth import AuthenticationExpired, PlatformUnavailable, StudyAuthenticationExpired
+from cx.api import CxCaptchaRequired
 from core.issue_check import build_issue_check, make_finding, should_report_failure
 from core.observability.runs import PAPER_DONE, build_run, trail_add, unit_add
 from mooc.oauth_login import oauth_login
@@ -247,6 +249,8 @@ class Studia:
             with platform.cache_lock:
                 platform.client, platform.rows, platform.entries, platform.cache = None, [], {}, {}
                 platform.score_reads = {}
+                if platform.id == "cx":
+                    platform.epoch += 1
                 platform.lapsed = False
 
     def passport(self, platform):
@@ -327,7 +331,7 @@ class Studia:
             return False
         try:
             if hasattr(client, "signed_in"):
-                return bool(client.signed_in())
+                return client.signed_in()
             client.get_info(strict=True)
             return True
         except AuthenticationExpired:
@@ -379,11 +383,13 @@ class Studia:
         platform = self.platform(str(body.get("platform", "")))
         kind = body.get("type")
         course_id = str(body.get("course", ""))
-        allowed = {"study"} | \
+        allowed = ({"study"} if platform.spec.get("handler") else set()) | \
                   ({"review"} if platform.spec["review"] else set()) | \
                   ({"answer"} if platform.spec["answer"] else set()) | \
                   ({"qa", "ask"} if platform.spec.get("qa") else set())
         if kind not in allowed:
+            if kind == "study" and not platform.spec.get("handler"):
+                raise HttpError(400, "%s暂不支持自动学习" % platform.spec["name"])
             raise HttpError(400, "这个平台暂不支持该操作")
         row = self.courses.find_row(platform, course_id)
         room = self.qa.room(platform, row) if kind in ("qa", "ask") else None  # reads the score: before the lock
@@ -439,11 +445,13 @@ class Studia:
             self._check_conflicts(platform.id, course_id, kind)
             job = _new_job(kind, REPLAY_TITLE[kind], platform.id, course_id, course_name, replay_of=report_id)
             if kind == "answer":
-                exams = (sandbox.ZhsExams if platform.id == "zhs" else sandbox.MoocExams)(replay["papers"], course_name)
+                exams = (sandbox.ZhsExams if platform.id == "zhs"
+                         else sandbox.CxExams if platform.id == "cx"
+                         else sandbox.MoocExams)(replay["papers"], course_name)
                 job["papers"] = [item["name"] for _, item, _ in exams.entries()]
                 target = lambda: self._answer_replay(platform, exams, job)
             else:
-                course = sandbox.MoocCourse(replay["nodes"], course_name)
+                course = (sandbox.CxCourse if platform.id == "cx" else sandbox.MoocCourse)(replay["nodes"], course_name)
                 job.update(minutes=0, replay_units=len(course.nodes))
                 key = (platform.id, course_id)
                 self.sandboxes[key] = course
@@ -770,7 +778,7 @@ class Studia:
                 state, summary = "stopped", "已停止"
         except KeyboardInterrupt:
             state, summary = "stopped", "已停止"
-        except (CaptchaRequired, StudyTimeLimit, NeedsRetry) as exc:
+        except (CaptchaRequired, CxCaptchaRequired, StudyTimeLimit, NeedsRetry) as exc:
             # Only the user can clear these: solve the captcha on the platform, or come back tomorrow.
             state, summary = "waiting", str(exc) or "平台要求验证"
         except StudyAuthenticationExpired as exc:
@@ -1067,7 +1075,12 @@ class Studia:
                 job.setdefault("findings", []).extend(findings)
 
     def _study_replay(self, course, job):
-        """A study 回放: the real MOOC study code on the kept units. Discussions and the course rating are left out."""
+        """A study 回放: the real study code on the kept units. Discussions and the course rating are left out."""
+        if job["platform"] == "cx":
+            self._run_handler(PLATFORMS["cx"]["handler"], {
+                "client": course, "course_rows": [course.row], "on_progress": self.progress_of(job),
+                "cancel_event": job["cancel"], "max_workers": 1}, job)
+            return "学习完成"
         self._run_handler(PLATFORMS["mooc"]["handler"], {
             "client": course, "course_rows": [course.row], "on_progress": self.progress_of(job),
             "cancel_event": job["cancel"], "max_workers": self.store.concurrency()["study"],
@@ -1089,7 +1102,7 @@ class Studia:
             else:
                 runner = AnswerRunner(exams, ai, output_dir=scratch / "reports", auto_submit=True,
                                       on_progress=on_progress, max_workers=workers, cancel_event=cancel,
-                                      memory=MoocAnswerMemory(scratch / "mooc-answers.json"))
+                                      memory=None if platform.id == "cx" else MoocAnswerMemory(scratch / "mooc-answers.json"))
             return self._answer_papers(platform, runner, exams.entries(), ai, job)
         finally:
             ai.session.close()
@@ -1105,13 +1118,16 @@ class Studia:
                     self.client(platform), ai, auto_submit=auto_submit, on_progress=on_progress,
                     cancel_event=cancel, max_workers=workers, fast=self.answer_pace() == "fast",
                     memory=self.memory or ZhsAnswerMemory(Path(self.store.path).parent / "zhs-answers.json"))
-            else:
+            elif platform.id in ("cx", "zyk", "mooc"):
                 # No manual-answer or confirm callbacks: unanswerable papers stay unsubmitted.
-                exam_api = ZykExamAPI(self.client(platform)) if platform.id == "zyk" else ExamAPI(self.client(platform))
+                exam_api = (CxExamAPI(self.client(platform)) if platform.id == "cx"
+                            else ZykExamAPI(self.client(platform)) if platform.id == "zyk"
+                            else ExamAPI(self.client(platform)))
                 runner = AnswerRunner(exam_api, ai, output_dir=self.reports_dir,
                                       auto_submit=auto_submit, on_progress=on_progress, max_workers=workers,
                                       cancel_event=cancel,
-                                      memory=self.mooc_memory or MoocAnswerMemory(Path(self.store.path).parent / "mooc-answers.json"))
+                                      memory=None if platform.id == "cx" else (
+                                          self.mooc_memory or MoocAnswerMemory(Path(self.store.path).parent / "mooc-answers.json")))
             return self._answer_papers(platform, runner, selected, ai, job)
         finally:
             ai.session.close()
@@ -1133,10 +1149,36 @@ class Studia:
             if platform.id == "zyk":
                 # The shared runner takes course["id"] as courseInfoId; a 资源库 row's id may be the enrollment.
                 course = dict(course, id=course.get("courseInfoId") or course.get("id"))
+            elif platform.id == "cx":
+                identity = course.get("id") or "%s:%s" % (course.get("courseId"), course.get("clazzId"))
+                course = dict(course, id=identity)
             runner.capture = None
             try:
+                if platform.id == "cx":
+                    runner.api.register(item)
                 result = runner.run_paper(course, item, category)
-            except (CaptchaRequired, StudyTimeLimit) as exc:
+                if platform.id == "cx":
+                    raw = (runner.api._papers.get(str(item["id"]), {}).get("raw") or []
+                           if isinstance(runner.api, CxExamAPI) else [])
+                    encrypted = [question for question in raw if question.get("error") == "字体加密，暂无法读题"]
+                    if encrypted:
+                        by_id = {str(question["id"]): question for question in encrypted}
+                        for finding in result.get("findings") or []:
+                            evidence = finding.get("evidence") or {}
+                            qid = str((evidence.get("snapshot") or {}).get("id", ""))
+                            finding.update(code="paper_error", detail="字体加密，暂无法读题",
+                                           reason_key="font_decrypt_failed")
+                            if qid in by_id:
+                                evidence["fixture"] = {"parser": "cx.work", "question": by_id[qid]}
+                        result.update(status="needs_review", message="字体加密，暂无法读题",
+                                      failure_class="adaptation", answers=None)
+                if platform.id == "cx" and result.get("status") == "preview":
+                    runner.api.submit({"examId": item["id"],
+                                       "taskExamProblemRecordList": [row["record"] for row in result["answers"]
+                                                                     if row.get("record", {}).get("answer") != ""]},
+                                      save_only=True)
+                    result.update(status="saved", message="答案已保存到学习通草稿，未自动交卷")
+            except (CaptchaRequired, CxCaptchaRequired, StudyTimeLimit) as exc:
                 logger.warning("答题受阻 · %s · 课程「%s」· 试卷「%s」· %s", pname, course_name, name, exc)
                 self.progress_event(job, "result", name, status="waiting")
                 raise
@@ -1161,7 +1203,8 @@ class Studia:
                     code = ("paper_skipped" if status == "skipped"
                             else "paper_unknown" if status == "submission_unknown"
                             else "paper_error")
-                    kind_label = ("作业" if category == 1 else "考试") if platform.id == "zhs" else task_type_label(item, category)
+                    kind_label = (("作业" if category == 1 else "考试") if platform.id == "zhs"
+                                  else "章节测验" if platform.id == "cx" else task_type_label(item, category))
                     field_keys = (
                         ("id", "examId", "categoryId", "typeId", "questionSettingMethod", "status", "answerCount",
                          "minSubmitDuration")
@@ -1172,13 +1215,25 @@ class Studia:
                     capture = getattr(runner, "capture", None)
                     if isinstance(capture, dict) and capture.get("questions"):
                         # The whole paper goes with the report, so a fix can be replayed against all of it.
+                        if platform.id == "cx":
+                            paper = runner.api._papers.get(str(item["id"]), {}) if isinstance(runner.api, CxExamAPI) else {}
+                            capture = dict(capture, parser="cx.work", questions=paper.get("raw") or capture["questions"])
                         job.setdefault("captures", []).append(dict(capture, name=name, kind=kind_label, status=status))
                     runner_findings = [f for f in result.get("findings") or () if isinstance(f, dict)]
                     if runner_findings:
                         # The runner already split the paper by cause, each with its snapshot.
+                        if platform.id == "cx" and isinstance(runner.api, CxExamAPI):
+                            raw = runner.api._papers.get(str(item["id"]), {}).get("raw") or []
+                            by_id = {str(question["id"]): question for question in raw}
+                            for finding in runner_findings:
+                                fixture = (finding.get("evidence") or {}).get("fixture") or {}
+                                question = fixture.get("question") or {}
+                                if str(question.get("id")) in by_id:
+                                    fixture.update(parser="cx.work", question=by_id[str(question["id"])])
                         job.setdefault("findings", []).extend(
                             dict(f, code=f.get("code") or code, name=f.get("name") or name,
-                                 kind=f.get("kind") or kind_label, fields=f.get("fields") or fields)
+                                 kind=kind_label if platform.id == "cx" else f.get("kind") or kind_label,
+                                 fields=f.get("fields") or fields)
                             for f in runner_findings)
                     else:
                         job.setdefault("findings", []).append(make_finding(
@@ -1222,7 +1277,7 @@ class Studia:
 class _EventLogHandler(logging.Handler):
     """Forward course and answer log lines (already redacted at the source) to the page."""
 
-    PREFIXES = ("zhs.", "mooc.", "zyk.", "core.log", "core.answer_memory", "ai.")
+    PREFIXES = ("zhs.", "mooc.", "zyk.", "cx.", "core.log", "core.answer_memory", "ai.")
 
     def __init__(self, app=None):
         super().__init__(logging.INFO)
@@ -1662,6 +1717,9 @@ def make_handler(access):
             except (PlatformUnavailable, ZHSError) as exc:
                 logger.warning("网页接口平台异常 · %s %s · %s", method, url.path, exc)
                 self._send(502, {"error": str(exc) or "平台暂时无法访问"})
+            except (CaptchaRequired, CxCaptchaRequired) as exc:  # a read hit the platform's verification wall
+                logger.warning("网页接口需要验证 · %s %s · %s", method, url.path, exc)
+                self._send(409, {"error": str(exc) or "平台要求人工验证，请到平台处理后重试"})
             except RequestRateLimited as exc:
                 logger.warning("网页接口限流 · %s %s · %s", method, url.path, exc)
                 self._send(503, {"error": str(exc)})

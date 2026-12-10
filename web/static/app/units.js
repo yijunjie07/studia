@@ -6,7 +6,24 @@ import { repaint } from "./jobs.js";
 /* ---------------------------------------------------------------- units (course grid) */
 
 const UNIT_WORD = { done: "已完成", queued: "待学", running: "正在学习", failed: "失败", skipped: "跳过", waiting: "等你操作" };
-const KIND_WORD = { video: "视频", doc: "文档", ppt: "课件", audio: "音频", img: "图片", pdf: "文档", word: "文档", excel: "表格" };
+// Every platform's own type names, looked up in lower case: the common file types, plus the ones 超星学习通 sends
+// (cx/rules.py: document / read / book / work …).
+const KIND_WORD = {
+  video: "视频", mp4: "视频", flv: "视频", avi: "视频", mov: "视频", webm: "视频", m3u8: "视频",
+  audio: "音频", mp3: "音频", wav: "音频", m4a: "音频", aac: "音频",
+  doc: "文档", docx: "文档", pdf: "文档", ppt: "文档", pptx: "文档", xls: "文档", xlsx: "文档", txt: "文档",
+  document: "文档", office: "文档", wps: "文档", word: "文档", excel: "文档",
+  img: "图片", image: "图片", jpg: "图片", jpeg: "图片", png: "图片", gif: "图片",
+  link: "链接", url: "链接", 网页: "链接",
+  swf: "动画", flash: "动画",
+  read: "阅读", book: "图书", work: "章节测验", workid: "章节测验", live: "直播", vote: "投票", questionnaire: "问卷",
+};
+// A type the table cannot name reads as 其他, never as the platform's English word; a type the platform already
+// writes in Chinese (资源库's 资源 …) is kept.
+const kindWord = (kind) => {
+  const raw = String(kind ?? "");
+  return KIND_WORD[raw.toLowerCase()] || (/[A-Za-z]/.test(raw) ? "其他" : raw || "其他");
+};
 function tally(chapters) {
   const t = { all: 0, done: 0, running: 0, queued: 0, failed: 0, skipped: 0, waiting: 0 };
   for (const ch of chapters) for (const u of ch.units) { t.all += 1; t[u.state] = (t[u.state] || 0) + 1; }
@@ -67,7 +84,7 @@ document.addEventListener("mouseover", (event) => {
   const [ci, ui] = (cell?.dataset.u || "").split(":").map(Number);
   const u = grid && unitsOf(grid.dataset.k)?.[ci]?.units[ui];
   if (!u) { tip.classList.remove("show"); return; }
-  const kind = KIND_WORD[u.kind] || u.kind;
+  const kind = kindWord(u.kind);
   tip.innerHTML = `<b>${esc(u.name)}</b><br><span class="mono">${esc([kind, u.minutes ? `${u.minutes} 分钟` : "", UNIT_WORD[u.state]].filter(Boolean).join(" · "))}</span>`;
   const r = cell.getBoundingClientRect();
   tip.style.left = `${Math.max(8, Math.min(innerWidth - 270, r.left - 8))}px`;

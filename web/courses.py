@@ -12,6 +12,8 @@ from core.task_metrics import completion_with_score, score_text
 from mooc.exam_api import ExamAPI, ExamError
 from mooc.paper import paper_display_name, paper_exam_id
 from zyk.exam_api import ZykExamAPI
+from cx.api import CxCaptchaRequired
+from cx.exam_api import CxExamAPI
 from zhs.answer import catalog
 from zhs.api import CaptchaRequired
 from web.errors import HttpError
@@ -24,7 +26,7 @@ logger = core.log.Logger(__name__).get_log()
 
 
 def _task_id(pid, item, category):
-    if pid == "zhs":
+    if pid in ("zhs", "cx"):
         return str(item["id"])
     return "%s-%s" % (category, re.sub(r"[^\w-]", "_", paper_exam_id(item)))
 
@@ -51,6 +53,23 @@ def _mooc_catalog(client, row, api_cls=ExamAPI):
             for course, item, category in listed]
 
 
+def _cx_catalog(client, row):
+    """Chapter task-point work cards only, with their platform completion state."""
+    api = CxExamAPI(client)
+    items = api.catalog(row)
+
+    def status(item):
+        try:
+            return api.completion_status(item)
+        except ExamError:
+            return "read_failed"
+
+    with ThreadPoolExecutor(INTERACTIVE_WORKERS) as pool:
+        statuses = dict(zip((str(i["id"]) for i in items), pool.map(status, items)))
+    return [(row, dict(item, _completion_status=statuses.get(str(item["id"]), "unknown")), None)
+            for item in items]
+
+
 def _course(pid, row, shares=None):
     z = row.get("zhs") or {}
     progress = row.get("studySpeed", z.get("progress"))
@@ -73,10 +92,12 @@ class Courses:
         platform = self.app.platform(pid)
         client = self.app.client(platform)
         try:
-            result = client.my_course_list(page_size=9999, strict=True) if pid != "zhs" else client.my_course_list()
+            result = client.my_course_list() if pid in ("zhs", "cx") else client.my_course_list(page_size=9999, strict=True)
         except AuthenticationExpired:
             raise self.app.expire(platform)
-        rows = result.get("rows") if isinstance(result, dict) else None
+        except CxCaptchaRequired as exc:
+            raise HttpError(409, str(exc))
+        rows = result if pid == "cx" and isinstance(result, list) else result.get("rows") if isinstance(result, dict) else None
         if not isinstance(rows, list):
             raise PlatformUnavailable("课程列表读取失败，请稍后重试")
         shares = self._score_shares(platform, client, rows)
@@ -184,11 +205,12 @@ class Courses:
             entries = (
                 catalog(client, row) if pid == "zhs"
                 else _mooc_catalog(client, row, api_cls=ZykExamAPI) if pid == "zyk"
+                else _cx_catalog(client, row) if pid == "cx"
                 else _mooc_catalog(client, row)
             )
         except AuthenticationExpired:
             raise self.app.expire(platform)
-        except CaptchaRequired as exc:
+        except (CaptchaRequired, CxCaptchaRequired) as exc:
             raise HttpError(409, str(exc))
         except ExamError as exc:
             raise HttpError(502, str(exc) or "试卷列表读取失败")
@@ -211,8 +233,9 @@ class Courses:
             else:
                 score = score_text(item)
                 score = None if score in ("?", "--") else score
-            name = (item.get("name") if pid == "zhs" else paper_display_name(item)) or "未命名试卷"
-            kind_label = "作业" if pid == "zhs" and category == 1 else "考试" if pid == "zhs" else task_type_label(item, category)
+            name = (item.get("name") if pid in ("zhs", "cx") else paper_display_name(item)) or "未命名试卷"
+            kind_label = "作业" if pid == "zhs" and category == 1 else "考试" if pid == "zhs" else (
+                "章节测验" if pid == "cx" else task_type_label(item, category))
             status_label = ("已提交" if done else availability.label or ("未开考" if item.get("_start") else None)
                             or STATUS_LABEL.get(item.get("_completion_status"), "未作答"))
             unknown_mooc_type = pid in ("mooc", "zyk") and item.get("typeId") not in (None, "", 1, "1", 3, "3", 4, "4")
@@ -264,16 +287,20 @@ class Courses:
         if course_id.startswith("replay-"):
             return {"chapters": []}
         row = self.find_row(platform, course_id)
+        client = self.app.client(platform)
         try:
             return {"chapters": self.cached(platform, ("units", course_id), fresh,
-                                             lambda: platform.spec["units"](self.app.client(platform), row))}
+                                             lambda: platform.spec["units"](client, row))}
         except AuthenticationExpired:
             raise self.app.expire(platform)
-        except CaptchaRequired as exc:
+        except (CaptchaRequired, CxCaptchaRequired) as exc:
             raise HttpError(409, str(exc))
 
     def forget(self, platform, course_id):
         """The job changed this course's progress and papers; read them afresh next time."""
+        client = getattr(platform.client, "_catalog_cache", None)
+        if client is not None:  # shared Chaoxing chapter/card reads (study and answer)
+            client.clear()
         with platform.cache_lock:
             platform.cache.pop(("units", course_id), None)
             platform.cache.pop(("tasks", course_id), None)

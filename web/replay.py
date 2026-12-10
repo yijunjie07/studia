@@ -18,6 +18,17 @@ def replay(fx):
         return [prepared for _, prepared in prepare_shared_items(question)]
     if parser == "zhs.exam":
         return [prepare(question, fx.get("allow_images", False))]
+    if parser == "cx.work":
+        # The real answering path (AnswerRunner) reads runner_questions and then mooc's parser:
+        # prepare only the way answering does, with its validation.
+        from cx.questions import prepare_question as validate_question, runner_questions
+        from mooc.parallel import prepared_items
+        validate_question(question)  # keep Chaoxing's own validation/error messages before the shared runner
+        items = prepared_items(runner_questions([question]))
+        errors = [error for _, _, error in items if error is not None]
+        if errors:
+            raise errors[0]
+        return [prepared for _, prepared, _ in items]
     if parser == "mooc":
         items = prepared_items([question])
         errors = [error for _, _, error in items if error is not None]
@@ -74,6 +85,17 @@ def replay_unit(capture):
 
         rule = resolve_zhs_course_rule(data.get("kind"))
         return (False, "还不支持这种课程") if rule is None else (True, rule.label)
+    if parser == "cx.unit":
+        from cx.rules import card_state
+        if (data or {}).get("type") == "workid":
+            # Chapter quizzes belong to the answering task, not study progress.
+            return True, "章节测验（由答题处理）"
+        state = card_state(data if isinstance(data, dict) else {})
+        if state == "unknown":
+            return False, "还不支持这种任务点"
+        if state == "skipped":
+            return False, "这类任务点暂不支持自动完成"
+        return True, str(data.get("type") or "任务点")
     raise ValueError("unknown parser %r" % (parser,))
 
 
@@ -100,6 +122,9 @@ def replay_item(item, *, papers=(), units=None):
         return None
     capture = evidence.get("unit") or (units or {}).get((item.get("code"), item.get("kind")))
     if not isinstance(capture, dict):
+        return None
+    if capture.get("parser") == "cx.unit" and item.get("code") == "unverified_unit":
+        # The card itself was readable; the platform never confirmed the write. Only a real rerun tells.
         return None
     try:
         return replay_unit(capture)[0]

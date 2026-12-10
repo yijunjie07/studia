@@ -3,6 +3,9 @@ import base64
 import re
 import threading
 
+from cx.api import CxApi
+from cx.main import CxHandler
+from cx.decode import course_id as cx_course_id
 from mooc.api import AIMoocApi
 from mooc.main import AIMoocHandler, course_units as mooc_units
 from zhs.api import ZHSApi, course_offers
@@ -23,6 +26,10 @@ PLATFORMS = {
             "handler": ZHSHandler, "units": zhs_units, "answer": True, "review": True, "qa": True, "needs_ai": False},
     "zyk": {"name": "资源库", "short": "资源库", "login": "browser", "api": ZykApi,
             "handler": ZykHandler, "units": zyk_units, "answer": True, "review": False, "needs_ai": False},
+    "cx": {"name": "学习通", "short": "学习通", "login": "qr", "api": CxApi,
+           "handler": CxHandler,
+           "units": lambda client, row: CxHandler(client).course_units(row),
+           "answer": True, "review": False, "needs_ai": False},
 }
 
 
@@ -56,10 +63,13 @@ class Platform:
         spec = self.spec
         return {"id": self.id, "name": spec["name"], "short": spec["short"], "login": spec["login"],
                 "logged_in": logged_in, "lapsed": self.lapsed, "rescan": rescan, "rescan_at": rescan_at,
-                "features": {"answer": spec["answer"], "review": spec["review"], "qa": bool(spec.get("qa"))}}
+                "features": {"study": bool(spec.get("handler")), "answer": spec["answer"],
+                             "review": spec["review"], "qa": bool(spec.get("qa"))}}
 
 
 def _course_id(pid, row):
+    if pid == "cx":
+        return cx_course_id(row)
     if pid == "zhs":
         z = row.get("zhs") or {}
         return "%s-%s" % (z.get("kind"), z.get("courseId") or z.get("secret"))
