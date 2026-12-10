@@ -39,68 +39,107 @@ const checkPill = (check) => {
   return word ? `<span class="pill ${cls}">${word}</span>` : "";
 };
 /* 时间线: one line through time, oldest on the left and 现在 at its right end. Evenly spaced, not to scale (a quiet
-   week would be all line). Plain runs are small dots strung along it; what needs a look is a milestone: a dot on a
-   stem with its time, course and outcome, above and below the line by turns. */
+   week would be all line). Everything that happened is a node: a dot on a stem with its time, who and what, and one
+   word, above and below the line by turns. Only what needs a look is coloured; the rest is plain graphite. */
 const TL_RANGES = [[1, "今天"], [7, "7 天"], [30, "30 天"]];
 // What an event comes to, as a colour (the legend and the 结果 filter use the same words).
 const TONE_WORD = { ok: "正常", warn: "有问题", err: "失败", pass: "通过", status: "状态变化" };
 const REPORT_EVENT = { found: ["warn", "发现问题"], regressed: ["err", "又出现"], replay_passed: ["pass", "回放通过"],
   replay_ok: ["pass", "回放跑完了"], replay_failed: ["err", "回放没跑完"] };
 function toneOf(e) {
+  if (e.type === "action") return "ok";
   if (e.type === "report") return REPORT_EVENT[e.event]?.[0] || "status";
   if (e.state === "error" || e.checks?.fail?.length) return "err";
   if (e.problems > 0) return "warn";
   return e.checks?.pass?.length ? "pass" : "ok";
 }
-// The milestone's one word (a plain run's is its state).
+// The node's one word: what really happened (a run's is how it ended; a report's is its own event).
 function outcomeOf(e) {
+  if (e.type === "action") return actionWord(e);
   if (e.type === "report") return REPORT_EVENT[e.event]?.[1] || `设为${ADAPT_STATUS[e.status]?.[1] || e.status}`;
-  if (e.state === "error") return "失败";
-  if (e.checks?.fail?.length) return "又出现";
-  if (e.problems > 0) return `${e.problems} 个问题`;
-  if (e.checks?.pass?.length) return "重跑通过";
-  return e.state === "done" ? "" : STATE_WORD[e.state] || e.state;
+  return STATE_WORD[e.state] || e.state;
 }
-// Who did it: a run's member; the site itself for what it noticed; whoever moved a report by hand.
-const whoOf = (e) => (e.type === "run" ? e.username : REPORT_EVENT[e.event] ? "系统" : e.by || "管理员");
-// The line shown on hover: 成员 · 课程 · 任务 · 时间 · 结果.
-const tipOf = (e) => [whoOf(e), e.course_name, e.type === "run" ? e.job_title || LABEL[e.job_kind] || "任务" : "适配上报", shortTime(e.at),
-  e.note ? `${outcomeOf(e)}：${e.note}` : outcomeOf(e)].filter(Boolean).join(" · ");
+// What a person did, in a word or two; who did it for them leads the word.
+const ACTION_PLATFORM = { mooc: "职教云", zhs: "智慧树", zyk: "资源库" };
+const ACTION_WORD = { pause: "暂停", continue: "继续", timer_off: "取消定时暂停", move: "调整顺序", stop: "停止",
+  restart_resume: "服务更新后接着跑", signin: "登录 Studia" };
+function actionWord(e) {
+  const platform = ACTION_PLATFORM[e.platform] || "";
+  const word = e.kind === "start" ? `开始${e.job_title || LABEL[e.job_kind] || "任务"}`
+    : e.kind === "timer" ? `定时 ${e.note || ""} 暂停`.replace(/\s+/g, " ")
+    : e.kind === "platform_login" ? `登录${platform}` : e.kind === "platform_logout" ? `退出${platform}`
+    : ACTION_WORD[e.kind] || e.kind || "";
+  const by = e.by === "定时" || e.by === "系统" ? e.by : e.by ? "管理员" : "";
+  return `${by}${word}`;
+}
+// Who it belongs to: the member of a run or an action; the site itself for what it noticed; whoever moved a report by hand.
+const whoOf = (e) => (e.type === "run" || e.type === "action" ? e.username : REPORT_EVENT[e.event] ? "系统" : e.by || "管理员");
+// The label's second line: 成员 · 课程名 (a report is the site's own, so it keeps the course alone).
+const subjectOf = (e) => (e.type === "report" ? e.course_name || "" : [whoOf(e), e.course_name].filter(Boolean).join(" · "));
+// The line shown on hover: 成员 · 课程 · 任务 · 时间 · 结果 (a run adds what it found and how its checks went).
+function tipOf(e) {
+  const word = outcomeOf(e), run = e.type === "run";
+  const what = run ? e.job_title || LABEL[e.job_kind] || "任务" : e.type === "action" ? e.job_title : "适配上报";
+  const more = run ? [e.problems > 0 ? `${e.problems} 个问题` : "", e.checks?.fail?.length ? "又出现" : e.checks?.pass?.length ? "重跑通过" : ""] : [];
+  return [whoOf(e), e.course_name, what, shortTime(e.at), word, ...more,
+    e.note && e.type !== "action" ? `${word}：${e.note}` : ""].filter(Boolean).join(" · ");
+}
+// What the search looks through: who, the course, the task, what it said, the node's word.
+const timelineText = (e) => [whoOf(e), e.course_name, e.job_title, e.summary, e.note, outcomeOf(e),
+  ...((e.story?.problems) || []).map((p) => `${p.label} ${p.name}`), ...((e.story?.papers) || []).map((p) => p.name)].join(" ").toLowerCase();
+// The filters: 结果 (what it came to; 操作 is everything a person did), 成员, 平台, 任务.
+function timelineFacets(events) {
+  return [
+    ["result", "结果", [...Object.entries(TONE_WORD).map(([k, name]) => [k, name, (e) => e.type !== "action" && toneOf(e) === k]),
+      ["action", "操作", (e) => e.type === "action"]]],
+    ["who", "成员", [...new Set(events.map(whoOf))].map((name) => [name, name, (e) => whoOf(e) === name])],
+    ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"], ["zyk", "资源库"]].map(([k, name]) => [k, name, (e) => e.platform === k])],
+    ["job", "任务", [["study", "自动学习", (e) => e.job_kind === "study"], ["answer", "AI 答题", (e) => e.job_kind === "answer"],
+      ["other", "其他", (e) => e.type === "run" && e.job_kind !== "study" && e.job_kind !== "answer"]]],
+  ];
+}
 const dayOf = (t) => new Date(t * 1000).toDateString();
+// Where a report stands now, read off the newest event about it (for a run that does not say so itself).
+function newestReportStatus(events) {
+  const newest = new Map();
+  for (const e of events) if (e.type === "report" && e.report_id && (!newest.has(e.report_id) || e.at >= newest.get(e.report_id).at)) newest.set(e.report_id, e);
+  return (id) => { const r = newest.get(id); return r ? (r.event === "found" ? "open" : r.status || "") : ""; };
+}
+// 适配进度 as a tiny state machine: 待处理 → 处理中 → 已修好, the steps reached inked; 不支持 is one plain capsule.
+const FSM_STEPS = ["open", "fixing", "resolved"];
+function fsmHtml(status) {
+  if (!ADAPT_STATUS[status]) return "";
+  const word = esc(ADAPT_STATUS[status][1]);
+  if (status === "ignored") return `<span class="tl_fsm off"><small>${word}</small></span>`;
+  const at = FSM_STEPS.indexOf(status);
+  return `<span class="tl_fsm" aria-label="适配进度：${word}">${FSM_STEPS.map((s, i) => `<i class="st-${s}${i <= at ? " on" : ""}"></i>`).join("")}<small>${word}</small></span>`;
+}
 /* rows: what the search and filters leave, newest first. reportOf: a course's report, for a run that checked it
-   without filing anything itself (a run carries report_id only when it filed). */
-function timelineHtml(rows, reportOf) {
+   without filing anything itself (a run carries report_id only when it filed). statusOf: a report's status, for a
+   run that does not carry report_status. */
+function timelineHtml(rows, reportOf, statusOf = newestReportStatus(rows)) {
   const asc = [...rows].sort((a, b) => a.at - b.at), last = asc[asc.length - 1], today = dayOf(Date.now() / 1000);
   const parts = [];
-  let day = "", dots = null, turn = 0;
-  const close = () => {
-    if (!dots) return;
-    const tip = dots.length === 1 ? tipOf(dots[0]) : `${shortTime(dots[0].at).slice(0, 5)} · ${dots.length} 次运行 · ${[...new Set(dots.map(whoOf))].join("、")}`;
-    parts.push(`<button type="button" class="tl_dots" data-tl-tip="${esc(tip)}" aria-label="${esc(tip)}">${dots.map((e) =>
-      `<i class="${e.state === "done" ? "" : "idle"}${e === last ? " latest" : ""}" data-tl-tip="${esc(tipOf(e))}"></i>`).join("")}</button>`);
-    dots = null;
-  };
+  let day = "", turn = 0;
   for (const e of asc) {
     if (dayOf(e.at) !== day) {
-      close();
       day = dayOf(e.at);
       parts.push(`<span class="tl_day"><i></i><small>${day === today ? "今天" : shortTime(e.at).slice(0, 5)}</small></span>`);
     }
-    const tone = toneOf(e);
-    if (tone === "ok") { (dots ||= []).push(e); continue; }
-    close();
-    const report = e.report_id || (e.type === "run" && e.checks ? reportOf(e) : "");
-    const tip = tipOf(e);
+    const tone = toneOf(e), tip = tipOf(e);
+    // Anything about a report opens it; a plain run and an action just show their line.
+    const report = e.type === "action" ? "" : e.type === "report" ? e.report_id || "" : e.report_id || (e.checks ? reportOf(e) : "");
+    const fsm = e.type === "run" && e.report_id ? fsmHtml(typeof e.report_status === "string" ? e.report_status : statusOf(e.report_id)) : "";
     parts.push(`<button type="button" class="tl_ms ${turn++ % 2 ? "down" : "up"} ${tone}${e === last ? " latest" : ""}" data-tl-tip="${esc(tip)}" aria-label="${esc(tip)}"${
       report ? ` data-timeline-report="${esc(report)}" data-course="${esc(e.course_name)}"` : ""}>
-      <span class="tl_label"><small>${shortTime(e.at)}</small><b>${esc(e.course_name || "")}</b><em>${esc(outcomeOf(e))}</em></span><i class="tl_stem"></i><i class="tl_dot"></i></button>`);
+      <span class="tl_label"><small>${shortTime(e.at)}</small><b>${esc(subjectOf(e))}</b><span class="tl_out"><em>${esc(outcomeOf(e))}</em>${fsm}</span></span><i class="tl_stem"></i><i class="tl_dot"></i></button>`);
   }
-  close();
   return `<div class="tl"><div class="tl_scroll"><div class="tl_track"><i class="tl_line"></i>${parts.join("")}<span class="tl_now"><i></i><small>现在</small></span></div></div>
     <div class="legend tl_legend">${["ok", "warn", "err", "pass"].map((k) => `<span><i class="tl_key ${k}"></i>${TONE_WORD[k]}</span>`).join("")}</div></div>`;
 }
-/* Drawn in like the rest of Studia: the line is swept out left to right across what is in view, and each node is
-   inked as it passes (its dot pressed in, the stem drawn, the label filled from the left). */
+/* Drawn in like the rest of Studia: the line is swept out left to right across what is in view, and each node in
+   view is inked as it passes (its dot pressed in, the stem drawn, the label filled from the left). Hundreds of
+   nodes stay cheap: only the ones on screen are animated, the rest are simply there. */
 function drawTimeline(scroller, delay) {
   const box = scroller.getBoundingClientRect(), span = 640, line = $(".tl_line", scroller);
   if (line) {
@@ -109,11 +148,10 @@ function drawTimeline(scroller, delay) {
   }
   const press = [{ transform: "scale(0)" }, { transform: "none" }], drawn = [{ transform: "scaleY(0)" }, { transform: "none" }];
   const ink = (el, frames, options) => el && moves(el, frames, { duration: 420, easing: EASE_IO, fill: "backwards", ...options });
-  for (const el of scroller.querySelectorAll(".tl_day, .tl_dots > i, .tl_ms, .tl_now")) {
+  for (const el of scroller.querySelectorAll(".tl_day, .tl_ms, .tl_now")) {
     const x = (el.getBoundingClientRect().left - box.left) / box.width;
     if (x < -0.1 || x > 1) continue;
     const at = delay + Math.max(0, x) * span;
-    if (el.matches(".tl_dots > i")) { ink(el, press, { delay: at }); continue; }
     if (el.matches(".tl_day")) ink(el.querySelector("i"), drawn, { delay: at });
     else ink(el.querySelector(".tl_dot") || el.querySelector("i"), press, { delay: at });
     ink(el.querySelector(".tl_stem"), drawn, { delay: at + 70 });
@@ -342,24 +380,15 @@ async function adminView(refresh = false, tab = state.adminTab) {
       && filed.get(e.report_id)?.some((at) => Math.abs(at - e.at) < 120)));
     const days = TL_RANGES.some(([n]) => n === state.timelineRange) ? state.timelineRange : 7;
     const from = new Date(); from.setHours(0, 0, 0, 0); from.setDate(from.getDate() - (days - 1));
-    const people = [...new Set(events.map(whoOf))];
-    const FACETS = [
-      ["result", "结果", Object.entries(TONE_WORD).map(([k, name]) => [k, name, (e) => toneOf(e) === k])],
-      ["who", "成员", people.map((name) => [name, name, (e) => whoOf(e) === name])],
-      ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"], ["zyk", "资源库"]].map(([k, name]) => [k, name, (e) => e.platform === k])],
-      ["job", "任务", [["study", "自动学习", (e) => e.job_kind === "study"], ["answer", "AI 答题", (e) => e.job_kind === "answer"],
-        ["other", "其他", (e) => e.type === "run" && e.job_kind !== "study" && e.job_kind !== "answer"]]],
-    ];
-    const text = (e) => [whoOf(e), e.course_name, e.job_title, e.summary, e.note,
-      ...((e.story?.problems) || []).map((p) => `${p.label} ${p.name}`), ...((e.story?.papers) || []).map((p) => p.name)].join(" ").toLowerCase();
-    const found = events.filter((e) => e.at >= from.getTime() / 1000 && (!q || text(e).includes(q)));
+    const FACETS = timelineFacets(events);
+    const found = events.filter((e) => e.at >= from.getTime() / 1000 && (!q || timelineText(e).includes(q)));
     const { rows, counts } = facetFilter("timeline", found, FACETS);
     const reports = new Map(events.filter((e) => e.report_id).map((e) => [`${e.platform}|${e.course_id}`, e.report_id]));
     const range = `<div class="tabs seg tl_range" role="radiogroup" aria-label="时间范围">${TL_RANGES.map(([n, word]) =>
       `<button class="tab" role="radio" aria-checked="${n === days}" data-tl-range="${n}">${word}</button>`).join("")}</div>`;
     const filtered = q || Object.values(list.facets).some((v) => v?.length);
     body = `${listTools("timeline", "搜索成员或课程", FACETS, counts, range)}
-      ${rows.length ? timelineHtml(rows, (e) => reports.get(`${e.platform}|${e.course_id}`) || "")
+      ${rows.length ? timelineHtml(rows, (e) => reports.get(`${e.platform}|${e.course_id}`) || "", newestReportStatus(data.timeline?.events || []))
         : `<div class="models"><div class="model plain"><span class="m1"><small class="sans">${!events.length ? `最近 ${data.timeline?.days || 30} 天没有记录`
           : filtered ? "没有符合条件的记录" : "这段时间没有记录"}</small></span></div></div>`}`;
   } else if (tab === "reports") {
@@ -696,13 +725,14 @@ async function adminView(refresh = false, tab = state.adminTab) {
       }
     });
   });
-  // 时间线: a milestone opens its report; the range switch draws the line again, its thumb gliding over.
+  // 时间线: a node that needs a look opens its report; a plain one shows its line; the range switch draws the line again, its thumb gliding over.
   on("[data-timeline-report]", (el) => {
     const list = adminList("reports");
     Object.assign(list, { q: el.dataset.course || "", page: 1, facets: {}, open: null });
     state.reportOpen = el.dataset.timelineReport;
     go("#/admin/reports");
   });
+  on(".tl_ms:not([data-timeline-report])", (el) => showTlTip(el));
   on("[data-tl-range]", (el) => {
     if (el.getAttribute("aria-checked") === "true") return;
     const was = $('.tl_range [aria-checked="true"]', page)?.getBoundingClientRect();
@@ -877,4 +907,4 @@ async function adminView(refresh = false, tab = state.adminTab) {
   });
 }
 
-export { adminCache, adminView, closeFacet, pageHead, reportCount };
+export { actionWord, adminCache, adminView, closeFacet, pageHead, reportCount, timelineFacets, timelineHtml, timelineText };
