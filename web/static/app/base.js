@@ -24,7 +24,10 @@ const store = {
 /* ---------------------------------------------------------------- icons */
 
 const GITHUB_URL = "https://github.com/yijunjie07/studia";
-const COLOR = { mooc: "var(--mooc)", zhs: "var(--zhs)", zyk: "var(--zyk)" };
+const COLOR = { mooc: "var(--mooc)", zhs: "var(--zhs)", zyk: "var(--zyk)", cx: "var(--cx)" };
+// Which app scans a platform's code: the line under the login title, and the phone's "save it, then scan from the album" hint.
+// 超星学习通 (cx) is scanned with its own app, so it never shows 智慧树's.
+const SCAN_APP = { zhs: { scan: "智慧树 App", album: "知到 App" }, cx: { scan: "学习通 App", album: "学习通 App" } };
 function ring(percent, color = "var(--indigo)", size = 16) {
   const p = Math.max(0, Math.min(100, Number(percent) || 0));
   const r = size / 2 - 1.5, c = 2 * Math.PI * r, mid = size / 2;
@@ -74,4 +77,4 @@ ICON.queued = ICON.running;
 ICON.paused = ICON.stopped;
 const repoTag = () => `<a class="repo_tag" href="${GITHUB_URL}" target="_blank" rel="noopener noreferrer">${ICON.github}<span>GitHub</span><span class="repo_ext" aria-hidden="true">${ICON.external}</span></a>`;
 
-export { $, BUILD, COLOR, ICON, MOCK, OAUTH_NOTICE, RESET, TOKEN, esc, inkOf, params, repoTag, ring, sleep, store };
+export { $, BUILD, COLOR, ICON, MOCK, OAUTH_NOTICE, RESET, SCAN_APP, TOKEN, esc, inkOf, params, repoTag, ring, sleep, store };

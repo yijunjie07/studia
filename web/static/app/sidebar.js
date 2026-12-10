@@ -7,7 +7,7 @@ import { adaptVisible, unseenFixed } from "./adapt.js";
 
 /* ---------------------------------------------------------------- sidebar */
 
-const INITIAL = { mooc: "M", zhs: "智", zyk: "资" };
+const INITIAL = { mooc: "M", zhs: "智", zyk: "资", cx: "学" };
 
 // MOOC and 资源库 share one 职教云 SSO login; group them into a single account row while keeping
 // their course tabs separate in the sidebar.
