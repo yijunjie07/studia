@@ -125,17 +125,31 @@ def decode_chapters(text):
 
 def decode_cards(text):
     defaults, cards, seen = {}, [], set()
-    for match in re.finditer(r"\bmArg\s*=\s*", text):
+    payloads = []
+    assignments = list(re.finditer(r"\bmArg\s*=\s*", text))
+    for match in assignments:
         try:
             payload, _ = json.JSONDecoder().raw_decode(text[match.end():])
         except (ValueError, TypeError) as exc:
             raise ValueError("任务卡片 JSON 无法解析") from exc
-        if not isinstance(payload, dict) or not isinstance(payload.get("defaults"), dict):
+        # The page often declares `var mArg = ""` first and assigns the object later.
+        if isinstance(payload, dict):
+            payloads.append(payload)
+        elif not (isinstance(payload, str) and not payload):
+            raise ValueError("任务卡片缺少 defaults")
+    if not payloads:
+        if assignments:
+            return defaults, cards  # an empty last page (`var mArg = "";`) has no task cards
+        raise ValueError("任务卡片缺少 defaults")
+    for payload in payloads:
+        if not isinstance(payload.get("defaults"), dict):
             raise ValueError("任务卡片缺少 defaults")
         page_defaults = payload["defaults"]
-        if not any(str(page_defaults.get(key) or "") for key in ("knowledgeid", "knowledgeId")):
+        has_identity = any(str(page_defaults.get(key) or "") for key in ("knowledgeid", "knowledgeId"))
+        if not has_identity and payload.get("attachments"):
             raise ValueError("任务卡片缺少章节身份")
-        defaults.update(page_defaults)
+        if has_identity:
+            defaults.update(page_defaults)
         attachments = payload.get("attachments", [])
         if not isinstance(attachments, list):
             raise ValueError("任务卡片 attachments 格式不对")
@@ -156,6 +170,5 @@ def decode_cards(text):
             if key not in seen:
                 seen.add(key)
                 cards.append(card)
-    if not defaults:
-        raise ValueError("页面没有任务卡片")
+    # The last page of cards_for may be a valid empty page (no chapter identity, no attachments).
     return defaults, cards

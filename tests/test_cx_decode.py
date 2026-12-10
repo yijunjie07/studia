@@ -47,7 +47,16 @@ class DecodeCoursesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode_cards("var mArg = {broken;")
         with self.assertRaises(ValueError):
-            decode_cards("mArg={\"defaults\":{},\"attachments\":[]};")
+            decode_cards("mArg={\"defaults\":{\"knowledgeid\":\"\"},\"attachments\":[{\"type\":\"video\"}]};")
+
+    def test_object_literal_is_found_after_an_empty_declaration(self):
+        html = '<script>var mArg = ""; mArg = {"defaults": {"knowledgeid": "8"}, "attachments": [{"type": "video"}]};</script>'
+        _, cards = decode_cards(html)
+        self.assertEqual(cards[0]["type"], "video")
+
+    def test_empty_last_page_returns_an_empty_list(self):
+        self.assertEqual(decode_cards('<script>var mArg = {"defaults": {}, "attachments": []};</script>')[1], [])
+        self.assertEqual(decode_cards('<script>var mArg = "";</script>')[1], [])
 
     def test_unrecognised_or_login_html_is_not_an_empty_course_or_chapter_list(self):
         login = '<form action="https://passport2.chaoxing.com/fanyalogin"></form>'

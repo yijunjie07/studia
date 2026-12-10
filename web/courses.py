@@ -12,6 +12,7 @@ from core.task_metrics import completion_with_score, score_text
 from mooc.exam_api import ExamAPI, ExamError
 from mooc.paper import paper_display_name, paper_exam_id
 from zyk.exam_api import ZykExamAPI
+from cx.api import CxCaptchaRequired
 from cx.exam_api import CxExamAPI
 from zhs.answer import catalog
 from zhs.api import CaptchaRequired
@@ -94,6 +95,8 @@ class Courses:
             result = client.my_course_list() if pid in ("zhs", "cx") else client.my_course_list(page_size=9999, strict=True)
         except AuthenticationExpired:
             raise self.app.expire(platform)
+        except CxCaptchaRequired as exc:
+            raise HttpError(409, str(exc))
         rows = result if pid == "cx" and isinstance(result, list) else result.get("rows") if isinstance(result, dict) else None
         if not isinstance(rows, list):
             raise PlatformUnavailable("课程列表读取失败，请稍后重试")
@@ -207,7 +210,7 @@ class Courses:
             )
         except AuthenticationExpired:
             raise self.app.expire(platform)
-        except CaptchaRequired as exc:
+        except (CaptchaRequired, CxCaptchaRequired) as exc:
             raise HttpError(409, str(exc))
         except ExamError as exc:
             raise HttpError(502, str(exc) or "试卷列表读取失败")
@@ -284,16 +287,20 @@ class Courses:
         if course_id.startswith("replay-"):
             return {"chapters": []}
         row = self.find_row(platform, course_id)
+        client = self.app.client(platform)
         try:
             return {"chapters": self.cached(platform, ("units", course_id), fresh,
-                                             lambda: platform.spec["units"](self.app.client(platform), row))}
+                                             lambda: platform.spec["units"](client, row))}
         except AuthenticationExpired:
             raise self.app.expire(platform)
-        except CaptchaRequired as exc:
+        except (CaptchaRequired, CxCaptchaRequired) as exc:
             raise HttpError(409, str(exc))
 
     def forget(self, platform, course_id):
         """The job changed this course's progress and papers; read them afresh next time."""
+        client = getattr(platform.client, "_catalog_cache", None)
+        if client is not None:  # shared Chaoxing chapter/card reads (study and answer)
+            client.clear()
         with platform.cache_lock:
             platform.cache.pop(("units", course_id), None)
             platform.cache.pop(("tasks", course_id), None)

@@ -1148,7 +1148,7 @@ class Studia:
                                                                      if row.get("record", {}).get("answer") != ""]},
                                       save_only=True)
                     result.update(status="saved", message="答案已保存到学习通草稿，未自动交卷")
-            except (CaptchaRequired, StudyTimeLimit) as exc:
+            except (CaptchaRequired, CxCaptchaRequired, StudyTimeLimit) as exc:
                 logger.warning("答题受阻 · %s · 课程「%s」· 试卷「%s」· %s", pname, course_name, name, exc)
                 self.progress_event(job, "result", name, status="waiting")
                 raise
@@ -1687,6 +1687,9 @@ def make_handler(access):
             except (PlatformUnavailable, ZHSError) as exc:
                 logger.warning("网页接口平台异常 · %s %s · %s", method, url.path, exc)
                 self._send(502, {"error": str(exc) or "平台暂时无法访问"})
+            except (CaptchaRequired, CxCaptchaRequired) as exc:  # a read hit the platform's verification wall
+                logger.warning("网页接口需要验证 · %s %s · %s", method, url.path, exc)
+                self._send(409, {"error": str(exc) or "平台要求人工验证，请到平台处理后重试"})
             except RequestRateLimited as exc:
                 logger.warning("网页接口限流 · %s %s · %s", method, url.path, exc)
                 self._send(503, {"error": str(exc)})

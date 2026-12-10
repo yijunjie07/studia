@@ -19,8 +19,16 @@ def replay(fx):
     if parser == "zhs.exam":
         return [prepare(question, fx.get("allow_images", False))]
     if parser == "cx.work":
-        from cx.questions import prepare_question
-        return [prepare_question(question)]
+        # The real answering path (AnswerRunner) reads runner_questions and then mooc's parser:
+        # prepare only the way answering does, with its validation.
+        from cx.questions import prepare_question as validate_question, runner_questions
+        from mooc.parallel import prepared_items
+        validate_question(question)  # keep Chaoxing's own validation/error messages before the shared runner
+        items = prepared_items(runner_questions([question]))
+        errors = [error for _, _, error in items if error is not None]
+        if errors:
+            raise errors[0]
+        return [prepared for _, prepared, _ in items]
     if parser == "mooc":
         items = prepared_items([question])
         errors = [error for _, _, error in items if error is not None]
@@ -79,7 +87,9 @@ def replay_unit(capture):
         return (False, "还不支持这种课程") if rule is None else (True, rule.label)
     if parser == "cx.unit":
         from cx.rules import card_state
-
+        if (data or {}).get("type") == "workid":
+            # Chapter quizzes belong to the answering task, not study progress.
+            return True, "章节测验（由答题处理）"
         state = card_state(data if isinstance(data, dict) else {})
         if state == "unknown":
             return False, "还不支持这种任务点"

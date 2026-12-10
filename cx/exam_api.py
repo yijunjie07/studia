@@ -53,9 +53,17 @@ def work_item(course, card, *, enc="", defaults=None):
 
 
 class CxExamAPI:
-    def __init__(self, client):
+    def __init__(self, client, catalog_cache=None):
         self.client = client
         self.session = client.session
+        # Chapters/cards read once per client (shared with the study handler, cleared by Courses.forget):
+        # "courseId:clazzId" -> (("name", [(chapter, defaults, cards), ...]),).
+        if catalog_cache is None:
+            catalog_cache = getattr(client, "_catalog_cache", None)
+            if catalog_cache is None:
+                catalog_cache = {}
+                setattr(client, "_catalog_cache", catalog_cache)
+        self._catalog_cache = catalog_cache
         self._papers = {}
         self._last_records = {}
 
@@ -63,19 +71,40 @@ class CxExamAPI:
     def user_id(self):
         return str(getattr(self.client, "user_id", "") or "")
 
+    def _discover(self, course):
+        """Chapters and their cards, read once per client until Courses.forget clears it."""
+        key = "%s:%s" % (_value(course, "courseId", "id"), _value(course, "clazzId", "classId"))
+        cached = self._catalog_cache.get(key)
+        if cached is None:
+            groups = []
+            for group in self.client.chapters(course):
+                chapters = []
+                for chapter in group.get("chapters", ()):
+                    if not chapter.get("id"):
+                        continue
+                    defaults, cards = self.client.cards_for(course, chapter)
+                    chapters.append((chapter, defaults, cards))
+                groups.append({"name": group.get("name") or "章节", "chapters": chapters})
+            cached = (groups,)
+            self._catalog_cache[key] = cached
+        return cached[0]
+
     def catalog(self, course, category=None):
         """Only chapter task-point work cards; homework and exam entrances stay out of M2."""
         items = []
-        for group in self.client.chapters(course):
-            for chapter in group.get("chapters", ()):
+        for group in self._discover(course):
+            for chapter, defaults, cards in group["chapters"]:
                 if not chapter.get("available", True):
                     continue
-                defaults, cards = self.client.cards_for(course, chapter)
                 for card in cards:
                     item = work_item(course, card, defaults=defaults)
                     if item is not None:
                         items.append(item)
         return items
+
+    def heartbeat(self, course, exam_id, task_id, seconds):
+        """Chapter work has no exam clock: AttemptClock's deadline and 最短交卷时间 still run locally."""
+        return {"status": True}
 
     def register(self, item):
         """Bind a catalog card before the shared runner opens it."""
@@ -101,6 +130,12 @@ class CxExamAPI:
             raise ExamServiceError("学习通连接失败：%s" % (last or "未知网络错误"))
         body = getattr(response, "text", "") or ""
         url = getattr(response, "url", "") or ""
+        location = response.headers.get("Location", "") if hasattr(response, "headers") else ""
+        if (response.status_code in (301, 302, 303, 307, 308)
+                and ("passport2.chaoxing.com" in location or "/login" in location or "fanyalogin" in location)):
+            error = AuthenticationExpired("学习通登录已失效，请重新扫码登录")
+            error.confirmed = True
+            raise error
         if (response.status_code in (401, 403) or "passport2.chaoxing.com" in body
                 or "fanyalogin" in body or "fanyalogin" in url or url.rstrip("/").endswith("/login")):
             error = AuthenticationExpired("学习通登录已失效，请重新扫码登录")
@@ -116,9 +151,14 @@ class CxExamAPI:
                   "cpi": item.get("cpi", ""), "api": "1", "mooc2": "1", "ut": "s"}
         response = self._request("GET", ROOT + "/mooc-ans/work/record-list", params=params)
         text = response.text
-        times = [int(n) for n in re.findall(r"第\s*(\d+)\s*次", text)]
-        rows = [{"id": str(n), "taskExamRecordId": str(n), "status": 2,
-                 "totalScore": 0.0, "name": "第%d次作答" % n} for n in sorted(set(times), reverse=True)]
+        headings = [(m.group(1), m.start()) for m in re.finditer(r"第\s*(\d+)\s*次", text)]
+        rows = []
+        for index, (number, start) in enumerate(headings):
+            end = headings[index + 1][1] if index + 1 < len(headings) else len(text)
+            # A numbered heading is not proof of a hand-in: the first attempt may itself be a draft.
+            status = 2 if "已提交" in text[start:end] else 0
+            rows.append({"id": str(number), "taskExamRecordId": str(number), "status": status,
+                         "totalScore": 0.0, "name": "第%s次作答" % number})
         answer_ids = []
         for tag in re.findall(r"<input\b[^>]*>", text, re.I):
             name = re.search(r'\bname=["\']([^"\']+)', tag, re.I)
@@ -171,11 +211,16 @@ class CxExamAPI:
         fields.setdefault("workAnswerId", fields.get("workAnswerId", ""))
         fields.setdefault("answerwqbid", "".join(str(q["id"]) + "," for q in raw))
         submitted = self._last_records.get(exam_id, [])
-        task_id = fields.get("workAnswerId") or "cx-work-" + exam_id
+        current = [row for row in submitted if row.get("workAnswerId")]
+        # A current draft is still answerable even when an older attempt was handed in.
+        handed_in = any(str(row.get("status")) == "2" for row in (current or submitted))
+        task_id = (fields.get("workAnswerId")
+                   or next((row.get("workAnswerId") for row in submitted if row.get("workAnswerId")), None)
+                   or "cx-work-" + exam_id)
         self._papers[exam_id].update(item=dict(item, **fields), fields=fields, raw=raw,
-                                     task_id=task_id, draft=not submitted,
+                                     task_id=task_id, draft=not handed_in,
                                      known_attempts=max((int(r["id"]) for r in submitted if str(r.get("id", "")).isdigit()), default=0))
-        return {"taskExamRecord": {"id": task_id, "status": 1 if submitted else 0,
+        return {"taskExamRecord": {"id": task_id, "status": 1 if handed_in else 0,
                                     "totalScore": 0.0},
                 "questions": runner_questions(raw)}
 

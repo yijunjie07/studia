@@ -114,6 +114,30 @@ class CxExamTest(unittest.TestCase):
         self.api._papers["work-1"] = {"draft": True, "task_id": "cx-work-work-1"}
         self.assertEqual(self.api.completion_status(ITEM), "draft")
 
+    def test_draft_record_is_not_handed_in(self):
+        self.client.session.records = "第1次作答 <input name='workAnswerId' value='88'> 未提交 草稿"
+        rows = self.api.records("work-1")
+        self.assertEqual([r["status"] for r in rows], [0, 0])
+        self.assertEqual(self.api.completion_status(ITEM), "draft")
+
+    def test_draft_paper_opens_for_more_answers(self):
+        self.client.session.records = "第1次作答 <input name='workAnswerId' value='88'> 未提交 草稿"
+        self.api.records("work-1")
+        paper = self.api.paper("work-1")
+        self.assertEqual(paper["taskExamRecord"]["status"], 0)
+        self.assertEqual(paper["taskExamRecord"]["id"], "88")
+        self.assertGreaterEqual(len(paper["questions"]), 1)
+
+    def test_current_draft_stays_answerable_after_an_older_submission(self):
+        self.client.session.records = "第1次作答 已提交 <input name='workAnswerId' value='88'> 未提交 草稿"
+        self.api.records("work-1")
+        paper = self.api.paper("work-1")
+        self.assertEqual(paper["taskExamRecord"]["status"], 0)
+        self.assertEqual(paper["taskExamRecord"]["id"], "88")
+
+    def test_work_heartbeat_is_a_safe_noop(self):
+        self.assertEqual(self.api.heartbeat(COURSE, "work-1", "cx-work-work-1", 30), {"status": True})
+
     def test_missing_record_detail_never_reports_submitted(self):
         self.client.session.records = ["作答记录 暂无记录", "草稿", "第1次作答 <input name='workAnswerId' value='cx-work-work-1'> 已提交"]
         self.client.session.detail = "网络错误"

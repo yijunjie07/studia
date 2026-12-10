@@ -25,7 +25,7 @@ def question(qid="q1", type_id=0, title="哪项是水果？"):
     options = [{"label": label, "value": label, "text": text}
                for label, text in (("A", "苹果"), ("B", "桌子"), ("C", "汽车"), ("D", "石头"))]
     return {"id": qid, "cxQuestionId": qid, "typeId": type_id, "title": title,
-            "raw_html": "", "options": options if type_id in (0, 1) else [], "error": ""}
+            "raw_html": "", "options": options if type_id in (0, 1, 7) else [], "error": ""}
 
 
 GOOD = question()

@@ -98,6 +98,11 @@ class CxApi(BaseAPIClient):
                 pass
             if response.status_code in (301, 302, 303, 307, 308) and _needs_person(location):
                 raise CxCaptchaRequired("学习通把请求转到了验证页，请到学习通 App 处理验证后再试")
+            if (response.status_code in (301, 302, 303, 307, 308)
+                    and ("passport2.chaoxing.com" in location or "/login" in location)):
+                error = AuthenticationExpired("学习通登录已失效，请重新扫码登录")
+                error.confirmed = True
+                raise error
             if response.status_code in (401, 403):
                 if write:
                     # A 403 on a write is the study rate guard; resending would dig deeper.

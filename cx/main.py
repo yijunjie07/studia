@@ -22,7 +22,7 @@ from cx.rules import (
 
 class CxHandler:
     def __init__(self, client, course_rows=None, on_progress=None, cancel_event=None,
-                 max_workers=1, **_ignored):
+                 max_workers=1, catalog_cache=None, **_ignored):
         self.client = client
         self.findings = []  # Kept on the handler so web.server._run_handler can collect them during study.
         self.logging = None
@@ -32,6 +32,11 @@ class CxHandler:
         self.max_workers = 1
         self.progress = _Reporter(on_progress)
         self.course_rows = course_rows
+        # Chapter/card reads are shared with the answer task when the web server passes its cache in.
+        self.catalog_cache = catalog_cache if catalog_cache is not None else getattr(client, "_catalog_cache", None)
+        if self.catalog_cache is None:
+            self.catalog_cache = {}
+            setattr(client, "_catalog_cache", self.catalog_cache)
         self.study_record_list = ()  # done ids observed while reading the catalog
         self._course_failed = False
         self._course_processed = False
@@ -57,15 +62,26 @@ class CxHandler:
         """Catalog once; the UI and the study runner read the same chapters, cards and findings."""
         course_name = course.get("courseName") or "未知课程"
         self._current_course_name = course_name
-        chapter_data = self.client.chapters(course)
+        key = "%s:%s" % (course.get("courseId") or course.get("id"), course.get("clazzId") or course.get("classId"))
+        cached = self.catalog_cache.get(key)
+        if cached is None:
+            chapter_data = []
+            for chapter_group in self.client.chapters(course):
+                chapters = []
+                for chapter in chapter_group.get("chapters", []):
+                    if not chapter.get("id"):
+                        continue
+                    defaults, cards = self.client.cards_for(course, chapter)
+                    chapters.append((chapter, defaults, cards))
+                chapter_data.append({"name": chapter_group.get("name") or "章节", "chapters": chapters})
+            cached = (chapter_data,)
+            self.catalog_cache[key] = cached
+        chapter_data = cached[0]
         groups, work = [], []
         seen = set()
         for chapter_group in chapter_data:
             units = []
-            for chapter in chapter_group.get("chapters", []):
-                if not chapter.get("id"):
-                    continue
-                defaults, cards = self.client.cards_for(course, chapter)
+            for chapter, defaults, cards in chapter_group["chapters"]:
                 knowledge = defaults.get("knowledgeid") or chapter["id"]
                 for card in cards:
                     prop = card.get("property") if isinstance(card.get("property"), dict) else {}
@@ -79,21 +95,22 @@ class CxHandler:
                     if not card.get("jobid"):
                         self._finding(name, card)
                         continue
+                    if kind == "work":
+                        # Chapter work is answered by the AI answering task (CxExamAPI), not studied here:
+                        # neither a skipped-unit finding nor a study pass/fail row (§ answer/study split).
+                        continue
                     if state == "unknown":
                         self._finding(name, card)
                     elif state == "skipped":
                         self._finding(name, card, "skipped")
-                    elif kind == "work":
-                        # Answering comes after M1: the task is listed, but it is not a study write.
-                        self._finding(name, card, "skipped")
-                        state = "skipped"
                     if not chapter.get("available", True):
                         state = "skipped"
-                    unit_id = "%s:%s:%s" % (knowledge, card.get("type") or "unknown", card["jobid"])
+                    # The progress key the study writes and the catalog grid share: the card's job id.
+                    unit_id = str(card["jobid"])
                     if unit_id not in seen:
                         seen.add(unit_id)
                         units.append({
-                            "id": card["jobid"], "name": name, "kind": kind,
+                            "id": unit_id, "name": name, "kind": kind,
                             "state": "skipped" if state == "unknown" else state,
                         })
                         if state == "done":
@@ -169,6 +186,8 @@ class CxHandler:
                     return "cancelled"
                 if not outcome:
                     self._unverified(node, kind, card, "视频完成后平台没有确认这个任务点")
+                if outcome:
+                    card["isPassed"] = True  # confirmed by unit_passed; keep the shared catalog view current
                 return "success" if outcome else "error"
             jtoken = job.get("jtoken") or ""
             if not jtoken:
@@ -189,6 +208,8 @@ class CxHandler:
                 return "skipped"
             if not outcome:
                 self._unverified(node, kind, card, "写入后平台没有确认这个任务点完成，请到学习通核对")
+            if outcome:
+                card["isPassed"] = True  # confirmed by unit_passed; keep the shared catalog view current
             return "success" if outcome else "error"
         except (PlatformRefusal, AuthenticationExpired, RequestRateLimited, CxCaptchaRequired):
             # A refusal, a login loss, throttling or a verification demand stops the whole task.
