@@ -5,6 +5,7 @@ import threading
 
 from cx.api import CxApi
 from cx.main import CxHandler
+from cx.decode import course_id as cx_course_id
 from mooc.api import AIMoocApi
 from mooc.main import AIMoocHandler, course_units as mooc_units
 from zhs.api import ZHSApi, course_offers
@@ -61,12 +62,13 @@ class Platform:
         spec = self.spec
         return {"id": self.id, "name": spec["name"], "short": spec["short"], "login": spec["login"],
                 "logged_in": logged_in, "lapsed": self.lapsed, "rescan": rescan, "rescan_at": rescan_at,
-                "features": {"answer": spec["answer"], "review": spec["review"], "qa": bool(spec.get("qa"))}}
+                "features": {"study": bool(spec.get("handler")), "answer": spec["answer"],
+                             "review": spec["review"], "qa": bool(spec.get("qa"))}}
 
 
 def _course_id(pid, row):
     if pid == "cx":
-        return "%s:%s" % (row.get("courseId"), row.get("clazzId"))
+        return cx_course_id(row)
     if pid == "zhs":
         z = row.get("zhs") or {}
         return "%s-%s" % (z.get("kind"), z.get("courseId") or z.get("secret"))

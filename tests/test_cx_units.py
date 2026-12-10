@@ -50,7 +50,8 @@ class UnitsTest(unittest.TestCase):
         finding = handler.findings[0]
         self.assertEqual(finding["evidence"]["unit"]["parser"], "cx.unit")
         self.assertEqual(finding["evidence"]["unit"]["data"]["type"], "experiment")
-        self.assertEqual(finding["bucket"], "failed")
+        self.assertEqual(finding["code"], "unknown_type")
+        self.assertEqual(finding["bucket"], "unknown")
 
     def test_display_only_jobs_and_passed_states(self):
         client = Client()

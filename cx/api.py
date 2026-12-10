@@ -70,9 +70,13 @@ class CxApi(BaseAPIClient):
             if response.status_code != 200:
                 raise PlatformUnavailable("学习通返回 HTTP %s" % response.status_code)
             final_path = getattr(response, "url", "") or ""
-            login_page = "fanyalogin" in final_path or final_path.rstrip("/").endswith("/login")
+            body = getattr(response, "text", "") or ""
+            login_page = ("fanyalogin" in final_path or final_path.rstrip("/").endswith("/login")
+                          or "passport2.chaoxing.com" in body or "fanyalogin" in body)
             if not allow_login and login_page:
-                raise AuthenticationExpired("学习通登录已失效，请重新扫码登录")
+                error = AuthenticationExpired("学习通登录已失效，请重新扫码登录")
+                error.confirmed = True
+                raise error
             return response
         except (AuthenticationExpired, PlatformUnavailable, RequestRateLimited):
             if response is not None:
@@ -180,8 +184,8 @@ class CxApi(BaseAPIClient):
         try:
             self.my_course_list()
             return True
-        except AuthenticationExpired:
-            return None  # One 401/403 is not enough evidence to destroy saved login.
+        except AuthenticationExpired as exc:
+            return False if getattr(exc, "confirmed", False) else None
         except PlatformUnavailable:
             return None
 
@@ -195,38 +199,35 @@ class CxApi(BaseAPIClient):
     def chapters(self, course):
         params = {
             "courseid": course["courseId"], "clazzid": course["clazzId"],
-            "cpi": course.get("cpi") or self.user_id or "", "ut": "s", "t": "studentcourse",
-            "nocache": "1", "v": "2025-0618-1823", "mooc2": "1",
+            "cpi": course.get("cpi") or self.user_id or "", "ut": "s",
         }
         return self._read(
-            "GET", VISIT + "/mycourse/studentcourse", decode_chapters, "课程章节", params=params,
+            "GET", COURSES + "/mycourse/studentcourse", decode_chapters, "课程章节", params=params,
         )
 
     def cards_for(self, course, chapter):
         defaults, cards = {}, []
         seen = set()
-        previous = chapter["id"]
-        for page in range(9):
+        for page in range(7):
             params = {
                 "clazzid": course["clazzId"], "courseid": course["courseId"],
                 "knowledgeid": chapter["id"], "num": page, "cpi": course.get("cpi") or self.user_id or "",
-                "ut": "s", "v": "2025-0618-1823", "jobCount": chapter.get("jobCount") or 0,
-                "prevKnowledgeId": previous, "firstHeader": "true", "sw": "375",
+                "ut": "s", "v": "2025-0424-1038-3", "mooc2": "1",
             }
             page_defaults, page_cards = self._read(
-                "GET", VISIT + "/mycourse/studentstudycourselist", decode_cards, "章节任务卡片", params=params,
+                "GET", VISIT + "/mooc-ans/knowledge/cards", decode_cards, "章节任务卡片", params=params,
             )
             defaults.update(page_defaults)
             added = False
-            for card in page_cards:
-                key = (str(chapter["id"]), str(card.get("type") or ""), str(card.get("jobid") or ""))
+            for position, card in enumerate(page_cards):
+                key = (str(chapter["id"]), str(card.get("type") or ""),
+                       str(card["jobid"]) if card.get("jobid") not in (None, "") else "position:%d" % position)
                 if key not in seen:
                     seen.add(key)
                     cards.append(card)
                     added = True
             if not added:
                 break
-            previous = chapter["id"]
         return defaults, cards
 
     def shared_exam_sso(self):

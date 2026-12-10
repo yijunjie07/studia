@@ -8,17 +8,18 @@ from cx.rules import KINDS, card_state
 class CxHandler:
     def __init__(self, client):
         self.client = client
-        self.findings = []
+        self.findings = []  # Kept on the handler so web.server._run_handler can collect them during study.
 
     def _finding(self, name, card):
         self.findings.append(make_finding(
-            "unsupported_unit", name=name, kind=str(card.get("type") or "unknown"),
+            "unknown_type", name=name, kind=str(card.get("type") or "unknown"),
             detail="只读目录中的任务类型或字段尚不支持",
             evidence={"stage": "read_units", "title": name,
                       "unit": {"parser": "cx.unit", "data": card}, "snapshot": fixture(card)},
         ))
 
     def course_units(self, course):
+        """Discover units and findings on this instance; future study must reuse this same entry point."""
         chapter_data = self.client.chapters(course)
         groups = []
         for chapter_group in chapter_data:

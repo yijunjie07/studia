@@ -12,8 +12,8 @@ from web.platforms import PLATFORMS
 from web.server import Studia
 
 
-COURSE = '<input class="courseId" value="1"><input class="clazzId" value="2">' \
-         '<a class="course-name" href="?cpi=3&x=1">课程 login 指南</a>'
+COURSE = '<div class="course"><input class="courseId" value="1"><input class="clazzId" value="2">' \
+         '<a class="course-name" href="?cpi=3&x=1">课程 login 指南</a></div>'
 
 
 class Response:

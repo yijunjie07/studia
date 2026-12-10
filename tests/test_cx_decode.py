@@ -49,6 +49,27 @@ class DecodeCoursesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode_cards("mArg={\"defaults\":{},\"attachments\":[]};")
 
+    def test_unrecognised_or_login_html_is_not_an_empty_course_or_chapter_list(self):
+        login = '<form action="https://passport2.chaoxing.com/fanyalogin"></form>'
+        for parser in (decode_course_list, decode_chapters):
+            with self.subTest(parser=parser.__name__):
+                with self.assertRaises(ValueError):
+                    parser(login)
+                with self.assertRaises(ValueError):
+                    parser("<html><h1>服务器错误</h1></html>")
+
+    def test_only_explicit_empty_markers_mean_empty_lists(self):
+        self.assertEqual(decode_course_list("<div>暂无课程</div>"), [])
+        self.assertEqual(decode_chapters("<div>暂无章节</div>"), [])
+
+    def test_jobless_cards_of_the_same_type_keep_their_page_positions(self):
+        text = '''mArg={"defaults":{"knowledgeid":"8001"},"attachments":[
+          {"type":"video","property":{"name":"视频甲"}},
+          {"type":"video","property":{"name":"视频乙"}}
+        ]};'''
+        _, cards = decode_cards(text)
+        self.assertEqual([card["name"] for card in cards], ["视频甲", "视频乙"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -329,7 +329,7 @@ class Studia:
             return False
         try:
             if hasattr(client, "signed_in"):
-                return bool(client.signed_in())
+                return client.signed_in()
             client.get_info(strict=True)
             return True
         except AuthenticationExpired:
@@ -381,11 +381,13 @@ class Studia:
         platform = self.platform(str(body.get("platform", "")))
         kind = body.get("type")
         course_id = str(body.get("course", ""))
-        allowed = {"study"} | \
+        allowed = ({"study"} if platform.spec.get("handler") else set()) | \
                   ({"review"} if platform.spec["review"] else set()) | \
                   ({"answer"} if platform.spec["answer"] else set()) | \
                   ({"qa", "ask"} if platform.spec.get("qa") else set())
         if kind not in allowed:
+            if kind == "study" and not platform.spec.get("handler"):
+                raise HttpError(400, "%s暂不支持自动学习" % platform.spec["name"])
             raise HttpError(400, "这个平台暂不支持该操作")
         row = self.courses.find_row(platform, course_id)
         room = self.qa.room(platform, row) if kind in ("qa", "ask") else None  # reads the score: before the lock

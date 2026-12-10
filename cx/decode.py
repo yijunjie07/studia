@@ -91,6 +91,8 @@ def decode_course_list(text):
             "cpi": (params.get("cpi") or [""])[0],
             "studySpeed": float(progress.group()) if progress else None,
         })
+    if not rows and not any(marker in root.text() for marker in ("暂无课程", "没有课程", "您还没有课程")):
+        raise ValueError("页面不是可识别的课程列表")
     return rows
 
 
@@ -116,6 +118,8 @@ def decode_chapters(text):
                 "available": bool(raw_id),
             })
         result.append({"name": heading.text() if heading is not None else "章节", "chapters": chapters})
+    if not result and not any(marker in root.text() for marker in ("暂无章节", "没有章节", "暂无课程内容")):
+        raise ValueError("页面不是可识别的章节列表")
     return result
 
 
@@ -135,7 +139,7 @@ def decode_cards(text):
         attachments = payload.get("attachments", [])
         if not isinstance(attachments, list):
             raise ValueError("任务卡片 attachments 格式不对")
-        for raw in attachments:
+        for position, raw in enumerate(attachments):
             if not isinstance(raw, dict):
                 continue
             card = dict(raw)
@@ -147,7 +151,8 @@ def decode_cards(text):
                 card["jobid"] = str(jobid)
             card["name"] = prop.get("name") or card.get("name") or "未命名任务"
             key = (str(page_defaults.get("knowledgeid") or page_defaults.get("knowledgeId") or ""),
-                   str(card.get("type") or ""), str(card.get("jobid") or ""))
+                   str(card.get("type") or ""),
+                   str(card.get("jobid")) if card.get("jobid") not in (None, "") else "position:%d" % position)
             if key not in seen:
                 seen.add(key)
                 cards.append(card)

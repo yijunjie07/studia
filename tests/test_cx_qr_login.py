@@ -98,9 +98,9 @@ class QrLoginTest(unittest.TestCase):
             client.login_qr_status("id")
 
     def test_finish_checks_uid_and_courses_before_serializing(self):
-        session = Session([Response(body='<input class="courseId" value="1">'
+        session = Session([Response(body='<div class="course"><input class="courseId" value="1">'
                                          '<input class="clazzId" value="2">'
-                                         '<a class="course-name" href="?cpi=3&x=1">课</a>')])
+                                         '<a class="course-name" href="?cpi=3&x=1">课</a></div>')])
         session.cookies.set("_uid", "42", domain=".chaoxing.com")
         client = CxApi(session=session)
         client._qr_result = {"status": True}

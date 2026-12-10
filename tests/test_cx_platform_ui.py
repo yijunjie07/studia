@@ -233,5 +233,55 @@ class CxSourceTest(unittest.TestCase):
             self.assertGreaterEqual(_contrast(cx, value), 1.25, f"--cx 和 {other} 太像")
 
 
+COURSE_STUBS = {
+    "base.js": 'export const $ = () => null; export const ICON = {play:"play",repeat:"repeat"}; '
+               'export const esc = (x) => String(x ?? ""); export const inkOf = () => "#000"; '
+               'export const store = {get:(k,v)=>v,set:()=>{}};',
+    "api.js": 'export const ago=()=>""; export const api=async()=>({}); export const blocker=()=>""; '
+              'export const key=(...x)=>x.join(":"); export const runOf=()=>[]; export const selectedOf=()=>new Set(); '
+              'export const session={mode:"local"}; export const state={papers:{},history:[],jobs:[],earned:{},paperErrors:{}}; export const toast=()=>{};',
+    "sidebar.js": 'export const hoursLeft=()=>""; export const qaClock=()=>""; export const qaLeft=()=>0; '
+                  'export const qaSoon=()=>false; export const rescanLink=()=>"";',
+    "motion.js": 'export const LABEL={study:"自动学习",review:"每日复习"}; export const page={style:{setProperty(){}},querySelectorAll:()=>[]}; '
+                 'export const setPage=(html)=>{globalThis.rendered=html}; export const setQuiet=()=>{};',
+    "units.js": 'export const gridHtml=()=>"学习单元"; export const loadUnits=()=>{}; export const unitsOf=()=>[];',
+    "player.js": 'export const PAPER_TONE={}; export const answerRows=()=>[]; export const cellsHtml=()=>""; '
+                 'export const isAnswer=()=>false; export const paperWord=()=>""; export const questionStates=()=>[];',
+    "jobs.js": 'export const examCode=()=>{}; export const repaint=()=>{}; export const startJob=()=>{};',
+}
+
+COURSE_HARNESS = r'''
+import { renderCourse } from "./course.js";
+const course = {id:"101:202",name:"课程",features:{answer:false,review:false,qa:false}};
+renderCourse({id:"cx",name:"学习通",short:"学习通",features:{study:false,answer:false}}, course, "study", true);
+const readOnly = globalThis.rendered;
+renderCourse({id:"mooc",name:"MOOC",short:"MOOC",features:{study:true,answer:true}},
+  {...course,features:{answer:true}}, "study", true);
+process.stdout.write(JSON.stringify({readOnly, supported:globalThis.rendered}));
+'''
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class CxCourseActionsTest(unittest.TestCase):
+    def test_read_only_platform_hides_study_and_answer_actions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "package.json").write_text(json.dumps({"type": "module"}), encoding="utf-8")
+            for name, source in COURSE_STUBS.items():
+                (root / name).write_text(source, encoding="utf-8")
+            shutil.copyfile(APP / "course.js", root / "course.js")
+            (root / "harness.mjs").write_text(COURSE_HARNESS, encoding="utf-8")
+            out = subprocess.run(["node", str(root / "harness.mjs")], capture_output=True, text=True,
+                                 encoding="utf-8", timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            result = json.loads(out.stdout)
+        self.assertNotIn("自动学习", result["readOnly"])
+        self.assertNotIn("学完课件和视频", result["readOnly"])
+        self.assertNotIn('>答题<', result["readOnly"])
+        self.assertIn("学习单元", result["readOnly"])
+        self.assertIn("自动学习", result["supported"])
+        self.assertIn(">答题<", result["supported"])
+
+
 if __name__ == "__main__":
     unittest.main()
