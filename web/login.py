@@ -114,7 +114,7 @@ class Login:
             except Exception as exc:
                 logger.warning("%s%s 联动登录失败：%s", self.app.who(), other.spec["name"], exc)
         self.app.publish({"type": "account"})
-        _record(self.app, "login", platform.id)
+        _record(self.app, "platform_login", platform.id)
 
     def status(self, pid, qid=""):
         platform = self.app.platform(pid)
@@ -182,7 +182,7 @@ class Login:
                 self.app.store.set("zhs_signed_in_at", time.time())
                 self.app.store.set(PASSPORT_LAPSED, None)
             self.app.publish({"type": "account"})  # other tabs and devices pick up the login
-            _record(self.app, "login", pid)
+            _record(self.app, "platform_login", pid)
             # The exam session is set up while the fresh ticket still works, but after the page is told: its
             # redirects took a second or more that people sat watching the code.
             threading.Thread(target=self._exam_sso, args=(platform, client), name="exam-sso", daemon=True).start()
@@ -224,5 +224,5 @@ class Login:
                     self.app.store.set("zhs_signed_in_at", None)
         logger.info("%s%s 退出登录", self.app.who(), "职教云" if platform.spec["login"] == "browser" else platform.spec["name"])
         self.app.publish({"type": "account"})
-        _record(self.app, "logout", platform.id)
+        _record(self.app, "platform_logout", platform.id)
         return {}

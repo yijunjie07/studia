@@ -558,7 +558,7 @@ class Hub:
             return 400, "无法登录", str(exc), home, None
         user = self.accounts.user(uid)
         self.audit("linuxdo_register" if created else "linuxdo_login", actor=user["username"], target=uname or ext_id, ip=ip, ok=True)
-        self.record_event(uid, {"kind": "linuxdo", "by": "管理员" if user.get("role") == "admin" else ""})
+        self.record_signin(uid)
         return 302, "", "", home, uid
 
     # ------------------------------------------------------------ admin helpers
@@ -835,6 +835,13 @@ class Hub:
         else:
             raise HttpError(400, "回放只能是答题或学习")
         return self.app(uid).start_replay(replay)
+
+    def record_signin(self, uid):
+        """Best-effort sign-in event; timeline storage must not block authentication."""
+        try:
+            self.record_event(uid, {"kind": "signin", "by": ""})
+        except Exception:
+            logger.warning("记录登录事件失败", exc_info=True)
 
     def record_event(self, uid, event):
         """An action on the administrator-only 时间线, never returned to a member."""
@@ -1322,7 +1329,7 @@ class HostedAccess:
             hub.throttle.clear(*keys)
             hub.user_throttle.clear(account)
             hub.audit("login", actor=user["username"], ip=ip)
-            hub.record_event(user["id"], {"kind": "password", "by": "管理员" if user.get("role") == "admin" else ""})
+            hub.record_signin(user["id"])
             return self._signed_in(user["id"])
         if method == "POST" and path == "/api/auth/register/code":
             rules = hub.registration()

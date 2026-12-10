@@ -115,7 +115,33 @@ class SiteEventsTest(unittest.TestCase):
         result = self.hub.app(self.admin).start_replay({"report_id": "r1", "kind": "study", "platform": "mooc",
                                                          "course_name": "回放课", "nodes": []})
         replay = next(event for event in self.actions() if event["job_id"] == result["id"])
-        self.assertEqual((replay["kind"], replay["username"], replay["by"]), ("start", "admin", "管理员"))
+        self.assertEqual((replay["kind"], replay["username"], replay["by"]), ("start", "admin", ""))
+
+    def test_paused_job_does_not_record_a_start_after_restart(self):
+        app = self.ctx_alice["app"]
+        job_id = self.study()
+        self.call("POST", "/api/jobs/pause", {"id": job_id}, self.ctx_alice)
+        deadline = time.time() + 2
+        while app.jobs[job_id]["state"] != "paused" and time.time() < deadline:
+            time.sleep(0.02)
+        starts = len([event for event in self.actions() if event["kind"] == "start"])
+        app.shutdown()
+        drain(5)
+        app.closing = False
+        app.resume()
+        self.assertEqual(len([event for event in self.actions() if event["kind"] == "start"]), starts)
+        self.assertFalse(any(event["kind"] == "restart_resume" and event["job_id"] == job_id
+                             for event in self.actions()))
+
+    def test_stopping_an_already_stopping_job_is_not_recorded_again(self):
+        app = self.ctx_alice["app"]
+        job_id = self.study()
+        self.call("POST", "/api/jobs/stop", {"id": job_id}, self.ctx_alice)
+        app.stop_job(who="管理员")
+        app.shutdown()
+        stops = [event for event in self.actions() if event["kind"] == "stop" and event["job_id"] == job_id]
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(stops[0]["by"], "")
 
     def test_platform_login_and_logout_events(self):
         app = self.ctx_alice["app"]
@@ -135,9 +161,10 @@ class SiteEventsTest(unittest.TestCase):
         with patch.object(login, "_exam_sso"):
             self.assertEqual(login.status("zhs", "q1")["status"], "done")
         login.logout("mooc")
-        events = [e for e in self.actions() if e["kind"] in ("login", "logout")]
+        events = [e for e in self.actions() if e["kind"] in ("platform_login", "platform_logout")]
         self.assertEqual([(e["kind"], e["platform"], e["by"]) for e in reversed(events)],
-                         [("login", "mooc", ""), ("login", "zhs", ""), ("logout", "mooc", "")])
+                         [("platform_login", "mooc", ""), ("platform_login", "zhs", ""),
+                          ("platform_logout", "mooc", "")])
 
     def test_password_and_linuxdo_login_events(self):
         response = self.access.public(self.req, "POST", "/api/auth/login", {}, {"username": "admin", "password": "admin-password"})
@@ -149,11 +176,22 @@ class SiteEventsTest(unittest.TestCase):
             response = self.hub.linuxdo_callback(code="code", state=state, cookie_state=state, error="",
                                                   session_uid=None, ip="127.0.0.1")
         self.assertEqual(response[0], 302)
-        events = [e for e in self.actions() if e["kind"] in ("password", "linuxdo")]
-        self.assertEqual([e["kind"] for e in reversed(events)], ["password", "linuxdo"])
-        self.assertTrue(all(e["platform"] == "" for e in events))
-        self.assertEqual(events[0]["by"], "")
-        self.assertEqual(events[1]["by"], "管理员")
+        events = [e for e in self.actions() if e["kind"] == "signin"]
+        self.assertEqual([e["kind"] for e in reversed(events)], ["signin", "signin"])
+        self.assertTrue(all(e["platform"] == "" and e["by"] == "" for e in events))
+
+    def test_signin_event_storage_failure_does_not_break_signin(self):
+        with patch.object(self.accounts, "add_event", side_effect=RuntimeError("database is locked")):
+            response = self.access.public(self.req, "POST", "/api/auth/login", {},
+                                          {"username": "alice", "password": "alice-password"})
+            self.assertEqual(response.status, 200)
+            state = "state"
+            self.hub.pending_linuxdo[state] = {"action": "login", "uid": None, "expires": time.time() + 60}
+            with patch.object(self.hub, "linuxdo_active", return_value=True), \
+                    patch("web.hosting.linuxdo_exchange", return_value={"id": 42, "username": "linux-user"}):
+                response = self.hub.linuxdo_callback(code="code", state=state, cookie_state=state, error="",
+                                                      session_uid=None, ip="127.0.0.1")
+            self.assertEqual(response[0], 302)
 
     def test_members_cannot_read_actions_and_members_api_never_returns_them(self):
         self.study()

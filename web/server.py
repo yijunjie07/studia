@@ -419,7 +419,8 @@ class Studia:
                 target = lambda: self._study(platform, row, job["minutes"], job)
             self._enter(job, paused=paused, pause_at=pause_at)
         result = self._go(job, target, platform)
-        self._event("restart_resume" if resumes else "start", job, by="系统" if resumes else "")
+        if resumes or not paused:
+            self._event("restart_resume" if resumes else "start", job, by="系统" if resumes else "")
         return result
 
     def start_replay(self, replay):
@@ -451,7 +452,7 @@ class Studia:
                 target = lambda: self._study_replay(course, job)
             self._enter(job)
         result = self._go(job, target, None)
-        self._event("start", job, by="管理员")
+        self._event("start", job)
         return result
 
     def _enter(self, job, *, paused=False, pause_at=None):
@@ -493,7 +494,8 @@ class Studia:
         with self.lock:
             stopped = []
             for job in list(self.jobs.values()):
-                if job_id in (None, job["id"]):
+                if job_id in (None, job["id"]) and (not job["cancel"].is_set()
+                                                     or job.get("hold") in ("pause", "queue")):
                     job["hold"] = None  # a stop outranks a pause or a step aside on its way
                     job["cancel"].set()
                     stopped.append(job)
