@@ -3,12 +3,24 @@ import requests
 
 
 class AuthenticationExpired(RuntimeError):
-    pass
+    def __init__(self, message, *, endpoint="", status=None):
+        self.endpoint = endpoint
+        self.status = status
+        super().__init__(message)
+
+
+class StudyAuthenticationExpired(AuthenticationExpired):
+    """A study-write login expired independently of the platform's other APIs."""
 
 
 class PlatformUnavailable(RuntimeError):
     """The platform could not be reached or is down (timeouts, 5xx, 429): worth a later retry."""
     failure_class = "transient"
+
+    def __init__(self, message, *, endpoint="", status=None):
+        self.endpoint = endpoint
+        self.status = status
+        super().__init__(message)
 
 
 class PlatformResponseError(PlatformUnavailable):

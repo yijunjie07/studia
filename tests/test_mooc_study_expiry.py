@@ -91,7 +91,8 @@ class MoocStudyExpiryTests(unittest.TestCase):
         self.assertIn("暂时拒绝", job["summary"])
         self.assertIsNotNone(self.platform.client)
         self.assertIsNotNone(self.store.session("mooc"))
-        self.assertNotIn("issue_check", job)
+        self.assertEqual(job["issue_check"]["items"][0]["code"], "job_error")
+        self.assertEqual(job["issue_check"]["items"][0]["failure_class"], "protocol")
 
     def test_findings_survive_a_rate_limited_handler(self):
         self.app.issue_report = Mock(return_value=True)

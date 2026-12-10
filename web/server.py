@@ -29,7 +29,7 @@ from mooc.paper import paper_display_name
 from ai.client import AIClient, AIError, AIServiceError
 from mooc.answer import AnswerRunner
 from core.api_client import RequestRateLimited
-from core.auth import AuthenticationExpired, PlatformUnavailable
+from core.auth import AuthenticationExpired, PlatformUnavailable, StudyAuthenticationExpired
 from cx.api import CxCaptchaRequired
 from core.issue_check import build_issue_check, make_finding, should_report_failure
 from core.observability.runs import PAPER_DONE, build_run, trail_add, unit_add
@@ -758,6 +758,7 @@ class Studia:
         )) if papers else ""
         started_logged = False
         non_adaptation_error = False
+        protocol_error = None
         try:
             while True:
                 self._wait_turn(job)
@@ -780,12 +781,30 @@ class Studia:
         except (CaptchaRequired, CxCaptchaRequired, StudyTimeLimit, NeedsRetry) as exc:
             # Only the user can clear these: solve the captcha on the platform, or come back tomorrow.
             state, summary = "waiting", str(exc) or "平台要求验证"
-        except AuthenticationExpired:
+        except StudyAuthenticationExpired as exc:
+            login_state = self.signed_in(platform)
+            if login_state is True:
+                state, summary = "waiting", "智慧树学习接口的登录已过期，请重新扫码登录"
+                non_adaptation_error = True
+                logger.warning("%s智慧树学习接口 %s 登录已过期（HTTP 401），其他接口仍有效，保留登录",
+                               self.who(), exc.endpoint)
+            elif login_state is False:
+                error = self.lapse(platform)
+                non_adaptation_error = True
+                state, summary = "waiting", str(error)
+            else:
+                protocol_error = exc
+                state, summary = "error", "智慧树 暂时拒绝了请求，请稍后重试"
+                logger.warning("%s智慧树学习接口 %s 登录已过期（HTTP 401），暂时无法确认其他接口，保留登录",
+                               self.who(), exc.endpoint)
+        except AuthenticationExpired as exc:
             error = self.expire(platform)
-            non_adaptation_error = error.status in (400, 401, 403, 429, 503)
+            non_adaptation_error = error.status in (400, 401, 403, 429)
+            protocol_error = exc if error.status == 503 else None
             state, summary = ("waiting" if error.status == 401 else "error"), str(error)
         except HttpError as exc:  # e.g. a queued job rebuilt the client and found the login expired
             non_adaptation_error = exc.status in (400, 401, 403, 429)
+            protocol_error = exc
             state, summary = "waiting" if exc.status == 401 else "error", str(exc)
         except Exception as exc:
             non_adaptation_error = (isinstance(exc, (AIError, PlatformUnavailable, RequestRateLimited))
@@ -800,7 +819,14 @@ class Studia:
             issue_check = run = outcome = None
             findings = list(job.get("findings") or ())
             if state == "error" and not findings and not non_adaptation_error:
-                findings.append(make_finding("job_error", name=title, kind=job.get("kind") or "", detail=summary))
+                detail = summary
+                if protocol_error is not None:
+                    endpoint = getattr(protocol_error, "endpoint", "") or "未知接口"
+                    status = getattr(protocol_error, "status", None)
+                    detail += " · 接口：%s" % endpoint
+                    if status is not None:
+                        detail += " · HTTP %s" % status
+                findings.append(make_finding("job_error", name=title, kind=job.get("kind") or "", detail=detail))
             replay_of = job.get("replay_of")
             on_run = getattr(self, "on_run", None)  # never let the run record keep a job from ending
             if replay_of:
@@ -818,6 +844,10 @@ class Studia:
                         findings=findings,
                         course_meta=job.get("_course_meta"),
                     )
+                    if protocol_error is not None:
+                        for item in issue_check["items"]:
+                            if item["code"] == "job_error":
+                                item["failure_class"] = "protocol"
                 if callable(on_run):
                     run = build_run(dict(job, state=state, summary=summary, ended=time.time(),
                                          findings=issue_check["items"] if issue_check else findings))
