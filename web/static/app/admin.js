@@ -57,8 +57,24 @@ function toneOf(e) {
 function outcomeOf(e) {
   if (e.type === "action") return actionWord(e);
   if (e.type === "report") return REPORT_EVENT[e.event]?.[1] || `设为${ADAPT_STATUS[e.status]?.[1] || e.status}`;
+  // A run that ended because someone stopped it says who did (see mergeStops).
+  if (e.type === "run" && e.stopped_by !== undefined) return stopWord(e.stopped_by);
+  // A waiting run says what it is waiting for; 等你操作 is said to the member, and this line is not.
+  if (e.type === "run" && e.state === "waiting") return waitingWord(e);
   return STATE_WORD[e.state] || e.state;
 }
+// 卡住的原因：summary 里第一个「，」或「；」之前的那一段，太长就截断；整句进悬停提示。
+const WAITING_CHARS = 12;
+function waitingWord(e) {
+  const reason = String(e.summary || "").trim().split(/[，；]/)[0].trim();
+  if (!reason) return "等成员处理";
+  const chars = [...reason];
+  return chars.length > WAITING_CHARS ? `${chars.slice(0, WAITING_CHARS).join("")}…` : reason;
+}
+// 合并后的词：谁停的（成员自己点的仍是「已停止」）。
+function stopWord(by) { return by === "系统" || by === "定时" ? `${by}停止` : by ? "管理员停止" : "已停止"; }
+// Who stopped it, for the hover line.
+const stopWho = (by) => (by === "系统" || by === "定时" ? by : by ? "管理员" : "本人");
 // What a person did, in a word or two; who did it for them leads the word.
 const ACTION_PLATFORM = { mooc: "职教云", zhs: "智慧树", zyk: "资源库" };
 const ACTION_WORD = { pause: "暂停", continue: "继续", timer_off: "取消定时暂停", move: "调整顺序", stop: "停止",
@@ -87,19 +103,24 @@ function tipOf(e) {
   const word = outcomeOf(e), run = e.type === "run";
   const what = run ? e.job_title || LABEL[e.job_kind] || "任务" : e.type === "action" ? e.job_title : "适配上报";
   const more = run ? [e.problems > 0 ? `${e.problems} 个问题` : "", e.checks?.fail?.length ? "又出现" : e.checks?.pass?.length ? "重跑通过" : ""] : [];
-  // The result word is said once: with a note it becomes 词：note.
-  const result = e.note && e.type !== "action" ? `${word}：${e.note}` : word;
-  return [whoOf(e), e.course_name, what, shortTime(e.at), result, ...more].filter(Boolean).join(" · ");
+  // The result word is said once: with a note it becomes 词：note. A waiting run's node only carries the first
+  // clause of its summary, so the whole sentence is said here instead.
+  const whole = run && e.state === "waiting" && e.summary ? String(e.summary).trim() : "";
+  const result = whole || (e.note && e.type !== "action" ? `${word}：${e.note}` : word);
+  // A run that ended because someone stopped it says when and who.
+  const stopped = run && e.stopped_by !== undefined ? `停止于 ${shortTime(e.stopped_at)}（${stopWho(e.stopped_by)}）` : "";
+  return [whoOf(e), e.course_name, what, shortTime(e.at), result, ...more, stopped].filter(Boolean).join(" · ");
 }
 // What the search looks through: who, the course, the task, what it said, the node's word.
-const timelineText = (e) => [whoOf(e), e.course_name, e.job_title, e.summary, e.note, outcomeOf(e),
+const timelineText = (e) => [whoOf(e), e.course_name, e.job_title, e.summary, e.note, outcomeOf(e), e.stopped_by || "",
   ...((e.story?.problems) || []).map((p) => `${p.label} ${p.name}`), ...((e.story?.papers) || []).map((p) => p.name)].join(" ").toLowerCase();
 // The filters: 结果 (what it came to; 操作 is everything a person did), 成员, 平台, 任务.
 function timelineFacets(events) {
+  const evs = mergeStops(events);
   return [
     ["result", "结果", [...Object.entries(TONE_WORD).map(([k, name]) => [k, name, (e) => e.type !== "action" && toneOf(e) === k]),
       ["action", "操作", (e) => e.type === "action"]]],
-    ["who", "成员", [...new Set(events.map(whoOf))].map((name) => [name, name, (e) => whoOf(e) === name])],
+    ["who", "成员", [...new Set(evs.map(whoOf))].map((name) => [name, name, (e) => whoOf(e) === name])],
     ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"], ["zyk", "资源库"]].map(([k, name]) => [k, name, (e) => e.platform === k])],
     ["job", "任务", [["study", "自动学习", (e) => e.job_kind === "study"], ["answer", "AI 答题", (e) => e.job_kind === "answer"],
       ["other", "其他", (e) => e.type === "run" && e.job_kind !== "study" && e.job_kind !== "answer"]]],
@@ -129,6 +150,32 @@ const REPLAY_END = ["replay_ok", "replay_failed"];
 const jobOf = (e) => (e?.job_id ? String(e.job_id) : "");
 // Only a task's own moments carry its id: what a person did to it, its run, and a replay's end.
 const nodeJob = (e) => (e.type === "action" || e.type === "run" || (e.type === "report" && REPLAY_END.includes(e.event)) ? jobOf(e) : "");
+/* 停止 和 已停止 是同一件事: someone pressed 停止 and the task then ended as a stopped run, moments apart. When a
+   task's end is a run in state stopped, the 停止 actions before it are folded into that run's node (which keeps who
+   stopped it and when), so the line says it once. A 停止 with no such run after it — a replay stopped midway, or a
+   task that ended some other way — stays a node of its own. Idempotent: a merged run carries stopped_by and its
+   actions are already gone. */
+function mergeStops(events) {
+  const list = [...(events || [])];
+  const ends = new Map(), stops = new Map();  // job id -> the node that ends it; job id -> its 停止 actions
+  for (const e of [...list].sort((a, b) => a.at - b.at)) {
+    const id = nodeJob(e);
+    if (!id) continue;
+    if (e.type === "action") { if (e.kind === "stop") stops.set(id, [...(stops.get(id) || []), e]); }
+    else if (!ends.has(id)) ends.set(id, e.type === "run" && e.state === "stopped" ? e : null);
+  }
+  const gone = new Set(), merged = new Map();
+  for (const [id, run] of ends) {
+    if (!run) continue;
+    const before = (stops.get(id) || []).filter((s) => s.at <= run.at);
+    const last = before[before.length - 1];
+    if (!last) continue;
+    for (const s of before) gone.add(s);
+    merged.set(run, { ...run, stopped_by: last.by || "", stopped_at: last.at });
+  }
+  if (!gone.size) return list;
+  return list.filter((e) => !gone.has(e)).map((e) => merged.get(e) || e);
+}
 const hm = (t) => {
   const d = new Date(t * 1000), two = (n) => String(n).padStart(2, "0");
   return `${two(d.getHours())}:${two(d.getMinutes())}`;
@@ -148,7 +195,7 @@ function spanWord(seconds) {
    paused stretches, its word and its tip. */
 const secOf = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 function timelineBands(rows, { active = [], all = rows, now = Date.now() / 1000, since = null } = {}) {
-  const asc = [...rows].sort((a, b) => a.at - b.at);
+  const asc = [...mergeStops(rows)].sort((a, b) => a.at - b.at);
   const started = new Set();  // tasks whose start is among the events loaded, even if a filter hid it
   for (const e of all || []) if (e.type === "action" && (e.kind === "start" || e.kind === "restart_resume") && jobOf(e)) started.add(jobOf(e));
   const live = new Map((active || []).map((a) => [String(a.job_id), a]));
@@ -222,7 +269,7 @@ const bandHtml = (bands) => bands.map((b) => `<div class="tl_band ${b.tone}" sty
    without filing anything itself (a run carries report_id only when it filed). statusOf: a report's status, for a
    run that does not carry report_status. opts: { active, all, now } for the task bands. */
 function timelineHtml(rows, reportOf, statusOf = newestReportStatus(rows), opts = {}) {
-  const asc = [...rows].sort((a, b) => a.at - b.at), last = asc[asc.length - 1], today = dayOf(Date.now() / 1000);
+  const asc = [...mergeStops(rows)].sort((a, b) => a.at - b.at), last = asc[asc.length - 1], today = dayOf(Date.now() / 1000);
   const bands = timelineBands(asc, opts), bandRows = bands.reduce((n, b) => Math.max(n, b.row + 1), 0);
   const parts = [];
   let day = "", turn = 0, i = -1;
@@ -574,8 +621,8 @@ async function adminView(refresh = false, tab = state.adminTab) {
     // A run that filed a report and the report's 发现问题 / 又出现 are one moment: the run's milestone says it once.
     const filed = new Map();
     for (const e of data.timeline?.events || []) if (e.type === "run" && e.report_id) filed.set(e.report_id, [...(filed.get(e.report_id) || []), e.at]);
-    const events = (data.timeline?.events || []).filter((e) => !(e.type === "report" && ["found", "regressed"].includes(e.event)
-      && filed.get(e.report_id)?.some((at) => Math.abs(at - e.at) < 120)));
+    const events = mergeStops((data.timeline?.events || []).filter((e) => !(e.type === "report" && ["found", "regressed"].includes(e.event)
+      && filed.get(e.report_id)?.some((at) => Math.abs(at - e.at) < 120))));
     const days = TL_RANGES.some(([n]) => n === state.timelineRange) ? state.timelineRange : 7;
     const from = new Date(); from.setHours(0, 0, 0, 0); from.setDate(from.getDate() - (days - 1));
     const FACETS = timelineFacets(events);
@@ -1108,4 +1155,4 @@ async function adminView(refresh = false, tab = state.adminTab) {
   });
 }
 
-export { actionWord, adminCache, adminView, closeFacet, layoutBands, lightTimeline, pageHead, placeBandWords, reportCount, timelineBands, timelineFacets, timelineHtml, timelineText };
+export { actionWord, adminCache, adminView, closeFacet, layoutBands, lightTimeline, mergeStops, pageHead, placeBandWords, reportCount, timelineBands, timelineFacets, timelineHtml, timelineText };

@@ -91,10 +91,15 @@ globalThis.innerWidth = 1280;
 
 HARNESS = r"""
 import "./dom.mjs";
-import { timelineHtml, actionWord, timelineFacets, timelineText, timelineBands, lightTimeline, layoutBands } from "./admin.js";
+import * as admin from "./admin.js";
+const { timelineHtml, actionWord, timelineFacets, timelineText, timelineBands, lightTimeline, layoutBands } = admin;
+// 合并「停止 + 已停止」还没实现时照旧用原事件（这样只有新测试是红的）。
+const mergeStops = admin.mergeStops || ((events) => events);
 
 const scenario = JSON.parse(process.argv[2] || "{}");
 const out = { error: null };
+// 搜索和筛选看的是合并后的事件（停止 动作并进 stopped 的 run）。
+const merged = mergeStops(scenario.events || []);
 try {
   const opts = { active: scenario.active || [], all: scenario.all, now: scenario.now, since: scenario.since };
   out.html = timelineHtml(scenario.events || [], () => scenario.report || "", undefined, opts);
@@ -115,7 +120,7 @@ try {
   lightTimeline("", { classList: { toggle: (n, v) => (v ? root.add(n) : root.delete(n)) }, querySelectorAll: () => els });
   out.lightOff = { lit: els.map((e) => e.lit()), dimmed: root.has("has_job") };
   out.words = Object.fromEntries((scenario.events || []).map((e, i) => [i, e.type === "action" ? actionWord(e) : null]));
-  out.texts = (scenario.events || []).map((e) => timelineText(e));
+  out.texts = merged.map((e) => timelineText(e));
   out.nodes = out.html.split('<button type="button" class="tl_ms').slice(1).map((b) => ({
     cls: b.slice(0, b.indexOf('"')),
     tip: (b.match(/data-tl-tip="([^"]*)"/) || [, ""])[1],
@@ -126,7 +131,7 @@ try {
   const facets = timelineFacets(scenario.events || []);
   out.facets = Object.fromEntries(facets.map(([key, label, options]) => [key, {
     label,
-    options: options.map(([value, name, test]) => ({ value, name, hit: (scenario.events || []).filter((e) => test(e)).map((e) => e.id) })),
+    options: options.map(([value, name, test]) => ({ value, name, hit: merged.filter((e) => test(e)).map((e) => e.id) })),
   }]));
   if (scenario.layout || scenario.words) {
     /* 括号排版: a small fake line to lay out (nodes, 现在, brackets with their gaps and words). Every layout read and
@@ -359,7 +364,7 @@ class TimelineStateMachineTest(TimelineCase):
         self.assertIn("warn", node["cls"])
 
     def test_run_words_follow_the_state(self):
-        for state, word in (("done", "完成"), ("error", "失败"), ("stopped", "已停止"), ("waiting", "等你操作")):
+        for state, word in (("done", "完成"), ("error", "失败"), ("stopped", "已停止"), ("waiting", "等成员处理")):
             with self.subTest(state=state):
                 node = self._label([_done_run(state=state)])
                 self.assertIn(f"<em>{word}</em>", node["label"])
@@ -667,6 +672,114 @@ class TimelineLayoutTest(TimelineCase):
         self.assertEqual(res["scrollBefore"], [])  # 滚动当帧不排版
         self.assertEqual(res["frames"], 1)
         self.assertIn("write:word:b1.left", res["scrollLog"])
+
+
+class TimelineStopMergeTest(TimelineCase):
+    """「停止」和「已停止」是同一件事：同一个任务里有人点了停止、任务随即以 stopped 结束，只画一个节点。"""
+
+    T0 = 1765340000.0
+
+    def _stopped(self, by="", stop_at=20 * 60, run_at=20 * 60 + 3, state="stopped"):
+        """开始 → 停止 → 以 stopped 结束的 run（同 job_id，时刻几乎一样）。"""
+        return [
+            dict(_action({"at": self.T0}, kind="start", course="大学英语", job_id="j1"), id="j1-s"),
+            dict(_action({"at": self.T0 + stop_at}, kind="stop", by=by, course="大学英语", job_id="j1"), id="j1-x"),
+            _done_run(at=self.T0 + run_at, id="j1-r", job_id="j1", state=state, started=self.T0, ended=self.T0 + run_at),
+        ]
+
+    def test_stop_and_stopped_run_are_one_node(self):
+        res = self._run(self._stopped())
+        self.assertEqual(res["html"].count('class="tl_ms'), 2)  # 开始 + 合并后的结束
+        self.assertNotIn("<em>停止</em>", res["html"])  # 单独的 停止 动作节点没有了
+        self.assertIn("<em>已停止</em>", res["nodes"][1]["label"])
+
+    def test_merged_word_says_who_stopped(self):
+        for by, word in (("", "已停止"), ("管理员", "管理员停止"), ("root", "管理员停止"),
+                         ("系统", "系统停止"), ("定时", "定时停止")):
+            with self.subTest(by=by):
+                res = self._run(self._stopped(by=by))
+                self.assertIn(f"<em>{word}</em>", res["nodes"][1]["label"])
+
+    def test_tip_says_when_and_who_stopped(self):
+        tip = self._run(self._stopped(by="管理员"))["nodes"][1]["tip"]
+        self.assertIn("停止于", tip)
+        self.assertIn("管理员", tip)
+        own = self._run(self._stopped())["nodes"][1]["tip"]
+        self.assertIn("停止于", own)
+        self.assertIn("本人", own)
+
+    def test_bracket_still_ends_at_the_run(self):
+        res = self._run(self._stopped())
+        self.assertEqual(res["nodeJobs"], [["0", "j1"], ["1", "j1"]])
+        band = res["bands"][0]
+        self.assertEqual(band["from"], 0)
+        self.assertEqual(band["to"], 1)  # 终点还是 run 那个节点
+        self.assertEqual(band["text"], "20 分钟")
+
+    def test_stop_without_a_run_stays_one_node(self):
+        """被停的回放：没有 run，停止 照旧是它自己的节点，括号也画到它。"""
+        events = [dict(_action({"at": self.T0}, kind="start", course="大学英语", job_id="j1"), id="j1-s"),
+                  dict(_action({"at": self.T0 + 20 * 60}, kind="stop", course="大学英语", job_id="j1"), id="j1-x")]
+        res = self._run(events)
+        self.assertEqual(res["html"].count('class="tl_ms'), 2)
+        self.assertIn("<em>停止</em>", res["nodes"][1]["label"])
+        self.assertEqual(res["bands"][0]["to"], 1)
+
+    def test_stop_of_a_job_that_ended_another_way_stays(self):
+        """run 不是 stopped（跑完了）：停止 照旧是它自己的节点。"""
+        res = self._run(self._stopped(state="done"))
+        self.assertEqual(res["html"].count('class="tl_ms'), 3)
+        self.assertIn("<em>停止</em>", res["nodes"][1]["label"])
+        self.assertIn("<em>完成</em>", res["nodes"][2]["label"])
+
+    def test_merged_node_is_a_result_not_an_action(self):
+        res = self._run(self._stopped(by="管理员"))
+        result = {o["name"]: o["hit"] for o in res["facets"]["result"]["options"]}
+        self.assertNotIn("j1-x", result.get("操作", []))  # 被去掉的 停止 动作不再算操作
+        self.assertIn("j1-r", result["正常"])  # 合并后的节点算 run（结果）
+        self.assertIn("管理员停止", " ".join(res["texts"]))  # 搜索能搜到合并后的词
+
+
+class TimelineWaitingWordTest(TimelineCase):
+    """卡住的任务写卡住的原因，不写「等你操作」（那是写给成员自己的词，管理员看的线上「你」指错了人）。"""
+
+    def _node(self, **extra):
+        res = self._run([_done_run(state="waiting", **extra)])
+        self.assertEqual(len(res["nodes"]), 1, res["html"])
+        return res["nodes"][0]
+
+    def test_word_is_the_reason_before_the_first_comma(self):
+        for summary, word in (
+            ("智慧树要求验证码，请到网页完成验证后重试", "智慧树要求验证码"),
+            ("学习时长已达平台上限", "学习时长已达平台上限"),
+            ("需要人脸验证；请到网页完成人脸后重试", "需要人脸验证"),
+            ("平台要求验证", "平台要求验证"),
+        ):
+            with self.subTest(summary=summary):
+                self.assertIn(f"<em>{word}</em>", self._node(summary=summary)["label"])
+
+    def test_a_long_reason_is_cut_after_twelve_characters(self):
+        node = self._node(summary="智慧树要求先完成人脸识别和定位扫码，再回来重试")
+        self.assertIn("<em>智慧树要求先完成人脸识别…</em>", node["label"])
+
+    def test_word_never_says_you(self):
+        res = self._run([_done_run(state="waiting", summary="智慧树要求验证码，请到网页完成验证后重试")])
+        self.assertNotIn("等你操作", res["html"])
+
+    def test_empty_summary_says_the_member_has_to_act(self):
+        self.assertIn("<em>等成员处理</em>", self._node(summary="")["label"])
+        self.assertIn("<em>等成员处理</em>", self._node()["label"])  # 根本没有 summary
+        self.assertIn("<em>等成员处理</em>", self._node(summary="，请重试")["label"])  # 第一段是空的
+
+    def test_tip_carries_the_whole_sentence(self):
+        summary = "智慧树要求验证码，请到网页完成验证后重试"
+        self.assertIn(summary, self._node(summary=summary)["tip"])
+
+    def test_waiting_node_keeps_its_colour(self):
+        node = self._node(summary="智慧树要求验证码，请到网页完成验证后重试")
+        self.assertIn("ok", node["cls"])
+        self.assertNotIn("err", node["cls"])
+        self.assertNotIn("warn", node["cls"])
 
 
 class TimelineSourceTest(unittest.TestCase):
