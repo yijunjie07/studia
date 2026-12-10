@@ -387,5 +387,253 @@ class CxCourseActionsTest(unittest.TestCase):
         self.assertIn(">答题<", result["supported"])
 
 
+# --- 平台切换菜单打开时的键盘归属（真实 input.js + sidebar.js） --------------------------------
+
+KEY_DOM = r"""
+// input.js and sidebar.js touch a handful of browser globals while they load and while a key is handled.
+const calls = [];
+globalThis.calls = calls;
+const listeners = [];
+globalThis.__listeners = listeners;
+globalThis.requestAnimationFrame = (fn) => fn;
+const mk = () => ({
+  className: "", dataset: {}, style: { setProperty() {} }, innerHTML: "", value: "", hidden: false,
+  offsetTop: 0, offsetHeight: 0, offsetWidth: 0,
+  classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+  addEventListener() {}, appendChild(c) { return c; }, focus() {}, setAttribute() {}, getAttribute: () => null,
+  getAnimations: () => [], querySelector: () => mk(), querySelectorAll: () => [],
+});
+globalThis.document = { createElement: mk, documentElement: { dataset: {} },
+  body: { appendChild: (node) => node, classList: { contains: () => false } },
+  addEventListener: (type, fn) => listeners.push([type, fn]),
+  querySelector: () => mk(), querySelectorAll: () => [] };
+globalThis.addEventListener = (type, fn) => listeners.push([type, fn]);
+globalThis.window = globalThis;
+globalThis.innerWidth = 1280;
+globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+globalThis.location = { search: "", hash: "", pathname: "/" };
+globalThis.history = { replaceState() {} };
+globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+"""
+
+KEY_STUBS = {
+    "api.js": (
+        "export const api = async () => ({});\n"
+        "export const courseOf = () => null;\n"
+        "export const focusedJob = () => state.jobs[0];\n"
+        "export const go = () => {};\n"
+        'export const key = (...parts) => parts.join(":");\n'
+        "export const platformOf = (pid) => state.platforms.find((p) => p.id === pid);\n"
+        "export const session = {};\n"
+        "export const state = { platforms: [], courses: {}, jobs: [], history: [], view: \"#/home\","
+        " platOpen: false, meOpen: false, current: \"cx\" };\n"
+        'export const toggleTheme = () => { globalThis.calls.push("theme"); };\n'
+    ),
+    "motion.js": (
+        'export const EASE_IO = "ease";\n'
+        "export const moves = () => null;\n"
+        "export const patch = () => {};\n"
+        "export const scanned = () => [];\n"
+        "export const page = { querySelector: (selector) => ({ click: () => globalThis.calls.push(`click:${selector}`) }),"
+        " querySelectorAll: () => [] };\n"
+    ),
+    "units.js": "export const loadUnits = () => {};\n",
+    "board.js": (
+        "export const siteCount = () => 0;\n"
+        "export const jobMenu = { hidden: true, dataset: {} };\n"
+        "export const closeJobMenu = () => { jobMenu.hidden = true; };\n"
+        "export const openJobMenu = () => { jobMenu.hidden = false; };\n"
+        "export const jobAct = () => {};\n"
+    ),
+    "adapt.js": "export const adaptVisible = () => false;\nexport const unseenFixed = () => [];\n",
+    "course.js": "export const STAMP = {};\nexport const loadEarned = () => {};\nexport const loadPapers = () => {};\n",
+    "player.js": (
+        "export const sheet = { classList: { contains: () => false } };\n"
+        'export const closeSheet = () => { globalThis.calls.push("closeSheet"); };\n'
+        'export const openSheet = () => { globalThis.calls.push("openSheet"); };\n'
+        "export const renderFocus = () => {};\nexport const renderPlayer = () => {};\n"
+    ),
+    "jobs.js": (
+        "export const repaint = () => {};\n"
+        'export const stopJob = () => { globalThis.calls.push("stopJob"); };\n'
+    ),
+    "router.js": "export const signOut = () => {};\n",
+}
+
+KEY_HARNESS = r"""
+import "./dom.mjs";
+import { state } from "./api.js";
+import "./input.js";
+
+const out = { error: null };
+try {
+  state.platforms = [
+    { id: "mooc", name: "MOOC", short: "MOOC", login: "browser", logged_in: true },
+    { id: "zhs", name: "智慧树", short: "智慧树", login: "qr", logged_in: true },
+    { id: "cx", name: "学习通", short: "学习通", login: "qr", logged_in: true },
+  ];
+  state.jobs = [{ id: "j1", platform: "cx", course: "1", state: "running" }];
+  const keydown = globalThis.__listeners.find(([type]) => type === "keydown")[1];
+  const press = (key, extra = {}) => keydown({ key, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false,
+    target: { closest: () => null }, preventDefault() { this.prevented = true; }, ...extra });
+  const run = (open, events) => {
+    state.platOpen = open;
+    globalThis.calls.length = 0;
+    events.forEach(([key, extra]) => press(key, extra));
+    return { calls: [...globalThis.calls], open: state.platOpen };
+  };
+  out.closed = run(false, [["s"], ["f"], ["S", { shiftKey: true }]]);
+  out.open = run(true, [["s"], ["f"], ["S", { shiftKey: true }], ["Enter"]]);
+  out.openArrows = run(true, [["ArrowDown"], ["ArrowUp"]]);
+  out.openEscape = run(true, [["Escape"]]);
+} catch (e) { out.error = String((e && e.stack) || e); }
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class CxMenuKeysTest(unittest.TestCase):
+    """While the platform list is open the keyboard belongs to the list, not to the page."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._dir = tempfile.TemporaryDirectory()
+        root = Path(cls._dir.name)
+        (root / "package.json").write_text(json.dumps({"type": "module"}), encoding="utf-8")
+        for name, source in KEY_STUBS.items():
+            (root / name).write_text(source, encoding="utf-8")
+        for name in ("base.js", "sidebar.js", "input.js"):
+            shutil.copyfile(APP / name, root / name)
+        (root / "dom.mjs").write_text(KEY_DOM, encoding="utf-8")
+        (root / "harness.mjs").write_text(KEY_HARNESS, encoding="utf-8")
+        out = subprocess.run(["node", str(root / "harness.mjs")], capture_output=True, text=True, encoding="utf-8", timeout=60)
+        assert out.returncode == 0, out.stderr
+        cls.res = json.loads(out.stdout)
+        assert cls.res["error"] is None, cls.res["error"]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._dir.cleanup()
+
+    def test_single_keys_still_work_with_the_list_closed(self):
+        calls = self.res["closed"]["calls"]
+        self.assertTrue(any(c.startswith("click:") for c in calls), calls)  # s 启动学习
+        self.assertIn("openSheet", calls)  # f 打开任务面板
+        self.assertIn("stopJob", calls)  # ⇧S 停止任务
+
+    def test_single_keys_do_not_leak_while_the_list_is_open(self):
+        opened = self.res["open"]
+        self.assertEqual(opened["calls"], [], "平台菜单打开时页面级快捷键被触发了")
+        self.assertTrue(opened["open"], "无关按键不该关掉平台菜单")
+
+    def test_arrows_stay_in_the_list(self):
+        arrows = self.res["openArrows"]
+        self.assertEqual(arrows["calls"], [])
+        self.assertTrue(arrows["open"])
+
+    def test_escape_closes_the_list_and_nothing_else(self):
+        escaped = self.res["openEscape"]
+        self.assertFalse(escaped["open"])
+        self.assertNotIn("closeSheet", escaped["calls"])
+
+
+# --- 学习通任务点类型的中文叫法（真实 units.js） ----------------------------------------------
+
+UNITS_DOM = r"""
+const listeners = [];
+globalThis.__listeners = listeners;
+const tip = { innerHTML: "", style: {}, classList: { add() {}, remove() {} } };
+globalThis.document = { addEventListener: (type, fn) => listeners.push([type, fn]), querySelector: () => tip,
+  querySelectorAll: () => [] };
+globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+globalThis.innerWidth = 1280;
+"""
+
+UNITS_STUBS = {
+    "base.js": 'export const $ = (selector, root = document) => root.querySelector(selector);\n'
+               'export const esc = (value) => String(value ?? "");\n',
+    "api.js": 'export const api = async () => ({});\nexport const key = (...parts) => parts.join(":");\n'
+              "export const runOf = () => ({});\nexport const state = { units: {}, jobs: [] };\n",
+    "jobs.js": "export const repaint = () => {};\n",
+}
+
+UNITS_HARNESS = r"""
+import "./dom.mjs";
+import { state } from "./api.js";
+import "./units.js";
+
+const out = { error: null };
+try {
+  const kinds = ["video", "audio", "document", "read", "book", "work", "live", "unknown", "skipped",
+    "mp4", "MP4", "DOCX", "xlsx", "ppt", "wav", "jpg", "link", "URL", "swf", "FLASH", "m3u8",
+    "资源", "知识点讲解", "网页", "studytask"];
+  state.units["cx:1"] = { chapters: [{ name: "第一章",
+    units: kinds.map((kind, i) => ({ id: `u${i}`, name: `任务${i}`, kind, state: "queued" })) }] };
+  const tip = document.querySelector(".tip");
+  const mouseover = globalThis.__listeners.find(([type]) => type === "mouseover")[1];
+  out.kinds = kinds;
+  out.tips = kinds.map((kind, i) => {
+    const cell = { dataset: { u: `0:${i}` }, getBoundingClientRect: () => ({ left: 0, bottom: 0 }) };
+    cell.closest = (selector) => (selector === ".cell[data-u]" ? cell : selector === "[data-k]" ? { dataset: { k: "cx:1" } } : null);
+    mouseover({ target: cell });
+    return tip.innerHTML;
+  });
+} catch (e) { out.error = String((e && e.stack) || e); }
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class CxUnitKindWordsTest(unittest.TestCase):
+    """The tip over a cell names the task point's type in Chinese, never in the platform's own English."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._dir = tempfile.TemporaryDirectory()
+        root = Path(cls._dir.name)
+        (root / "package.json").write_text(json.dumps({"type": "module"}), encoding="utf-8")
+        for name, source in UNITS_STUBS.items():
+            (root / name).write_text(source, encoding="utf-8")
+        shutil.copyfile(APP / "units.js", root / "units.js")
+        (root / "dom.mjs").write_text(UNITS_DOM, encoding="utf-8")
+        (root / "harness.mjs").write_text(UNITS_HARNESS, encoding="utf-8")
+        out = subprocess.run(["node", str(root / "harness.mjs")], capture_output=True, text=True, encoding="utf-8", timeout=60)
+        assert out.returncode == 0, out.stderr
+        cls.res = json.loads(out.stdout)
+        assert cls.res["error"] is None, cls.res["error"]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._dir.cleanup()
+
+    def test_cx_kinds_are_named_in_chinese(self):
+        tips = dict(zip(self.res["kinds"], self.res["tips"]))
+        for kind, word in (("video", "视频"), ("audio", "音频"), ("document", "文档"), ("read", "阅读"),
+                           ("book", "图书"), ("work", "章节测验"), ("live", "直播")):
+            self.assertIn(word, tips[kind], f"{kind} 没有显示「{word}」：{tips[kind]}")
+            self.assertNotIn(kind, tips[kind], f"{kind} 的英文类型名漏到了提示里：{tips[kind]}")
+
+    def test_unknown_kinds_read_as_other(self):
+        tips = dict(zip(self.res["kinds"], self.res["tips"]))
+        for kind in ("unknown", "skipped", "studytask"):
+            self.assertIn("其他", tips[kind], tips[kind])
+            self.assertNotIn(kind, tips[kind], f"{kind} 的英文类型名漏到了提示里：{tips[kind]}")
+
+    def test_common_file_types_are_named_in_chinese(self):
+        tips = dict(zip(self.res["kinds"], self.res["tips"]))
+        for kind, word in (("mp4", "视频"), ("MP4", "视频"), ("m3u8", "视频"), ("wav", "音频"),
+                           ("DOCX", "文档"), ("xlsx", "文档"), ("ppt", "文档"), ("jpg", "图片"),
+                           ("link", "链接"), ("URL", "链接"), ("swf", "动画"), ("FLASH", "动画")):
+            self.assertIn(word, tips[kind], f"{kind} 没有显示「{word}」：{tips[kind]}")
+            self.assertNotIn(kind, tips[kind], f"{kind} 的英文类型名漏到了提示里：{tips[kind]}")
+
+    def test_chinese_kinds_are_kept(self):
+        tips = dict(zip(self.res["kinds"], self.res["tips"]))
+        self.assertIn("资源", tips["资源"])
+        self.assertIn("知识点讲解", tips["知识点讲解"])
+        self.assertIn("链接", tips["网页"])  # 「网页」是链接类
+
+
 if __name__ == "__main__":
     unittest.main()

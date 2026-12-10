@@ -95,7 +95,9 @@ function pageClick(event) {
 window.addEventListener("keydown", (event) => {
   const mod = event.metaKey || event.ctrlKey;
   if (event.key === "Escape" && !jobMenu.hidden) { closeJobMenu(); return; }
-  if (platKey(event)) return;
+  // While the platform list is open the keyboard belongs to the list: arrows, Enter and Esc only, and no
+  // page-wide shortcut (s / f / ⇧S …) may fire through it.
+  if (state.platOpen) { platKey(event); return; }
   if (overlay.classList.contains("open")) {
     if (event.key === "Escape" || (mod && event.key.toLowerCase() === "k")) { event.preventDefault(); closeFinder(); }
     else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
