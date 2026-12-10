@@ -3,6 +3,8 @@ import base64
 import re
 import threading
 
+from cx.api import CxApi
+from cx.main import CxHandler
 from mooc.api import AIMoocApi
 from mooc.main import AIMoocHandler, course_units as mooc_units
 from zhs.api import ZHSApi, course_offers
@@ -23,6 +25,9 @@ PLATFORMS = {
             "handler": ZHSHandler, "units": zhs_units, "answer": True, "review": True, "qa": True, "needs_ai": False},
     "zyk": {"name": "资源库", "short": "资源库", "login": "browser", "api": ZykApi,
             "handler": ZykHandler, "units": zyk_units, "answer": True, "review": False, "needs_ai": False},
+    "cx": {"name": "学习通", "short": "学习通", "login": "qr", "api": CxApi,
+           "units": lambda client, row: CxHandler(client).course_units(row),
+           "answer": False, "review": False, "needs_ai": False},
 }
 
 
@@ -60,6 +65,8 @@ class Platform:
 
 
 def _course_id(pid, row):
+    if pid == "cx":
+        return "%s:%s" % (row.get("courseId"), row.get("clazzId"))
     if pid == "zhs":
         z = row.get("zhs") or {}
         return "%s-%s" % (z.get("kind"), z.get("courseId") or z.get("secret"))

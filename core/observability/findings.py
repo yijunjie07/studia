@@ -27,7 +27,7 @@ FINDING_META = {
     "job_error": ("任务执行异常", "failed"),
 }
 
-PLATFORM_NAMES = {"mooc": "MOOC", "zhs": "智慧树", "zyk": "资源库"}
+PLATFORM_NAMES = {"mooc": "MOOC", "zhs": "智慧树", "zyk": "资源库", "cx": "学习通"}
 MAX_FINDINGS = 30
 MAX_LOGS = 25
 

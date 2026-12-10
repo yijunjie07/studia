@@ -24,7 +24,7 @@ logger = core.log.Logger(__name__).get_log()
 
 
 def _task_id(pid, item, category):
-    if pid == "zhs":
+    if pid in ("zhs", "cx"):
         return str(item["id"])
     return "%s-%s" % (category, re.sub(r"[^\w-]", "_", paper_exam_id(item)))
 
@@ -73,10 +73,10 @@ class Courses:
         platform = self.app.platform(pid)
         client = self.app.client(platform)
         try:
-            result = client.my_course_list(page_size=9999, strict=True) if pid != "zhs" else client.my_course_list()
+            result = client.my_course_list() if pid in ("zhs", "cx") else client.my_course_list(page_size=9999, strict=True)
         except AuthenticationExpired:
             raise self.app.expire(platform)
-        rows = result.get("rows") if isinstance(result, dict) else None
+        rows = result if pid == "cx" and isinstance(result, list) else result.get("rows") if isinstance(result, dict) else None
         if not isinstance(rows, list):
             raise PlatformUnavailable("课程列表读取失败，请稍后重试")
         shares = self._score_shares(platform, client, rows)

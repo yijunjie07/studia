@@ -1,0 +1,81 @@
+import unittest
+from pathlib import Path
+
+from cx.api import CxApi
+from cx.decode import course_id
+from cx.main import CxHandler
+
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "cx"
+
+
+class Client:
+    def __init__(self):
+        self.chapter = {"id": "course", "chapterList": [{
+            "id": "8001", "name": "视频任务", "jobCount": 1,
+        }, {
+            "id": "8002", "name": "未知任务", "jobCount": 1,
+        }, {
+            "id": "8003", "name": "已锁定", "available": False,
+        }]}
+        self.cards = {
+            "8001": ({"knowledgeid": "8001", "clazzId": "202", "cpi": "303", "courseid": "101"},
+                     [{"type": "video", "jobid": "v1", "job": True,
+                       "property": {"name": "视频任务"}, "isPassed": True}]),
+            "8002": ({"knowledgeid": "8002", "clazzId": "202", "cpi": "303", "courseid": "101"},
+                     [{"type": "experiment", "jobid": "x1", "job": True,
+                       "property": {"name": "未知任务"}, "isPassed": False}]),
+            "8003": ({"knowledgeid": "8003", "clazzId": "202", "cpi": "303", "courseid": "101"},
+                     [{"type": "video", "jobid": "v3", "job": True,
+                       "property": {"name": "已锁定"}, "isPassed": False}]),
+        }
+
+    def chapters(self, course):
+        return [{"name": "章节", "chapters": self.chapter["chapterList"]}]
+
+    def cards_for(self, course, chapter):
+        return self.cards[chapter["id"]]
+
+
+class UnitsTest(unittest.TestCase):
+    def test_units_keep_the_contract_and_unknown_type_records_finding(self):
+        handler = CxHandler(Client())
+        groups = handler.course_units({"courseId": "101", "clazzId": "202"})
+        units = groups[0]["units"]
+        self.assertEqual([(u["id"], u["kind"], u["state"]) for u in units],
+                         [("v1", "video", "done"), ("x1", "unknown", "skipped"),
+                          ("v3", "video", "skipped")])
+        self.assertEqual(units[0]["name"], "视频任务")
+        self.assertEqual(len(handler.findings), 1)
+        finding = handler.findings[0]
+        self.assertEqual(finding["evidence"]["unit"]["parser"], "cx.unit")
+        self.assertEqual(finding["evidence"]["unit"]["data"]["type"], "experiment")
+        self.assertEqual(finding["bucket"], "failed")
+
+    def test_display_only_jobs_and_passed_states(self):
+        client = Client()
+        client.cards["8001"] = ({"knowledgeid": "8001"}, [
+            {"type": "video", "jobid": "same", "job": False, "property": {"name": "仅展示"}},
+            {"type": "workid", "property": {"_jobid": "w1", "name": "未提交"}, "isPassed": False},
+            {"type": "document", "jobid": "d1", "property": {"name": "已读"}, "isPassed": True},
+        ])
+        units = CxHandler(client).course_units({"courseId": "1", "clazzId": "2"})[0]["units"]
+        self.assertEqual(units[0], {"id": "w1", "name": "未提交", "kind": "work", "state": "queued"})
+        self.assertEqual(units[1]["state"], "done")
+
+    def test_course_id_needs_both_parts(self):
+        self.assertEqual(course_id({"courseId": 1, "clazzId": 2}), "1:2")
+        self.assertEqual(course_id({"courseId": "1"}), "1")
+
+    def test_missing_jobid_is_not_silently_completed(self):
+        client = Client()
+        client.cards["8001"] = ({"knowledgeid": "8001"},
+                                [{"type": "video", "job": True, "property": {"name": "坏任务"}}])
+        handler = CxHandler(client)
+        units = handler.course_units({"courseId": "1", "clazzId": "2"})[0]["units"]
+        self.assertNotIn("坏任务", [u["name"] for u in units])
+        self.assertTrue(any(f["evidence"]["snapshot"]["property"]["name"] == "坏任务" for f in handler.findings))
+
+
+if __name__ == "__main__":
+    unittest.main()

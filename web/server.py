@@ -247,6 +247,8 @@ class Studia:
             with platform.cache_lock:
                 platform.client, platform.rows, platform.entries, platform.cache = None, [], {}, {}
                 platform.score_reads = {}
+                if platform.id == "cx":
+                    platform.epoch += 1
                 platform.lapsed = False
 
     def passport(self, platform):
@@ -1192,7 +1194,7 @@ class Studia:
 class _EventLogHandler(logging.Handler):
     """Forward course and answer log lines (already redacted at the source) to the page."""
 
-    PREFIXES = ("zhs.", "mooc.", "zyk.", "core.log", "core.answer_memory", "ai.")
+    PREFIXES = ("zhs.", "mooc.", "zyk.", "cx.", "core.log", "core.answer_memory", "ai.")
 
     def __init__(self, app=None):
         super().__init__(logging.INFO)

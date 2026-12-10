@@ -10,6 +10,7 @@
 | `web/` | 网页版：`server.py` 接口、任务队列和事件推送（`Studia`）；`platforms.py` 平台登记表和每个平台账号的状态（`PLATFORMS`、`Platform`）；`courses.py` 课程、试卷、学习单元和得分的读取与缓存（`app.courses`）；`login.py` 登录和退出（`app.login`）；`exam_entry.py` 智慧树考试入场：验证码、定位扫码（`app.exam_entry`）；`qa.py` 智慧树问答区（`app.qa`）；`preferences.py` 设置页：模型、并发、答题节奏（`app.preferences`）；`errors.py` 两边共用的错误类型；`hosting.py` 服务器模式（多用户、加密存储、管理接口）；`replay.py` 适配上报存下的题目和资源节点用现在的代码离线解析；`sandbox.py` 回放任务的假平台：真实的答题、学习代码在上面跑，答案和学习记录只记在内存里，不发请求；`accounts.py` 账号和邀请码（SQLite）；`static/` 前端，原生 JS/CSS，没有构建步骤：`studia.js` 是入口，页面的各部分是 `static/app/` 里的 ES module（`api.js` 请求和状态、`motion.js` 换页和动效、`views.js` 各页面、`admin.js` 管理后台……） |
 | `mooc/` | 智慧职教 MOOC / AI 优课：接口、学习、交卷协议、试卷解析（`paper.py`）、浏览器登录（`oauth_login.py`）、AI 答题流程（`answer.py`）、题目整理（`questions.py`）、并发答题（`parallel.py`）、答案记忆的题目识别（`memory.py`） |
 | `zhs/` | 智慧树：扫码登录、接口加密、学习、答题、答案记忆的题目识别（`memory.py`）、滑块验证、问答区（`qa.py`） |
+| `cx/` | 超星学习通：扫码登录、Cookie 会话、只读课程 / 章节 / 任务卡片目录；M0 不学习、不答题 |
 | `ai/` | 调模型的客户端（`client.py`），两个平台的 AI 答题都用它 |
 | `core/` | 公共代码：日志（`log.py`）、本机设置（`settings.py`）、模型配置和内置供应商（`ai_config.py`）、答案记忆的存取（`answer_memory.py`）、HTML 转纯文本（`text.py`）、请求客户端、进度事件、任务开放时间和成绩字段 |
 | `tools/` | 排查用的小脚本 |
@@ -30,7 +31,7 @@ CI 在 Python 3.9 和 3.12 上跑测试，再构建 Docker 镜像做一次首次
 
 ## 约定
 
-- **依赖只往下走**：`core` ← `ai` ← `mooc` / `zhs` ← `web` ← `tools`。两个平台目录互不引用，下层不引用网页；两个平台都要用的东西放进 `core/`。`tests/test_layering.py` 会检查。
+- **依赖只往下走**：`core` ← `ai` ← `mooc` / `zhs` / `zyk` / `cx` ← `web` ← `tools`。平台目录互不引用，下层不引用网页；多个平台都要用的东西放进 `core/`。`tests/test_layering.py` 会检查。
 - **登录只走平台已有的入口**：智慧职教用 `mooc/oauth_login.py`，智慧树用 `web/login.py` 扫码。新功能从 `store.session(平台)` 取登录，不要另开浏览器抓 Cookie。
 - **平台写入不自动重发**：交卷、学习记录、发帖的结果不确定时，停下来让人去平台核对，不重试。
 - **401/403 不等于掉线**：删登录前先用 `signed_in()` 问一次平台。
