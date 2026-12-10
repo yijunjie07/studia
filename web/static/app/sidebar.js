@@ -1,7 +1,7 @@
 // The sidebar, and the phone's top bar and tab bar.
 import { $, ICON, esc, inkOf, ring, store } from "./base.js";
 import { go, platformOf, session, state } from "./api.js";
-import { EASE_IO, moves, patch } from "./motion.js";
+import { EASE_IO, moves, patch, scanned } from "./motion.js";
 import { siteCount } from "./board.js";
 import { adaptVisible, unseenFixed } from "./adapt.js";
 
@@ -136,9 +136,73 @@ function homeOf(p) {
 }
 function switchPlatform(pid, navigate = true) {
   state.current = pid;
+  state.platOpen = false;  // a shortcut or a picked row leaves the list closed
   store.set("studia-platform", pid);
   if (navigate) go(homeOf(platformOf(pid)));
   else renderSidebar();
+}
+
+/* ------------------------------------------------------- platform switcher */
+
+// One row for the platform in use (icon, name, ⌄); the list of platforms drops below it. Nothing is spelled out:
+// the icon's dot says whether it is signed in, the list's right column counts courses, the current row is lit.
+// `where` keeps the sidebar's copy and the phone top bar's copy from sharing ids.
+let platAt = 0;
+const platLogin = (p) => (p.logged_in ? "已登录" : p.lapsed ? "登录已过期" : "未登录");
+const platCount = (p) => (p.logged_in && state.courses[p.id] ? String(state.courses[p.id].length) : "");
+// The dot on the icon's corner: filled when signed in, a thin ring when not.
+const platIcon = (p) => `<span class="plat ${esc(p.id)}">${esc(INITIAL[p.id] || p.name.slice(0, 1))}<i class="plat_dot${p.logged_in ? " on" : ""}"></i></span>`;
+// What a screen reader says instead of the layout.
+const platSay = (p, count = true) => [p.name, platLogin(p), count && platCount(p) ? `${platCount(p)} 门课` : ""].filter(Boolean).join("，");
+function platSwitcher(where = "side") {
+  const p = currentPlatform();
+  if (!p) return "";
+  const open = Boolean(state.platOpen);
+  const rows = state.platforms.map((x) => `<button class="menu_row plat_row${x.logged_in ? "" : " off"}" role="option" tabindex="-1" data-plat-pick="${esc(x.id)}"
+      aria-selected="${x.id === p.id}" aria-label="${esc(platSay(x))}">${platIcon(x)}<span class="grow">${esc(x.name)}</span><span class="plat_n">${esc(platCount(x))}</span></button>`).join("");
+  return `<div class="plat_switch">
+    <button class="plat_btn" data-plat-switch aria-haspopup="listbox" aria-expanded="${open}" aria-controls="plat_list_${where}"
+      aria-label="${esc(platSay(p, false))}">${platIcon(p)}<b>${esc(p.name)}</b><span class="chev">${ICON.down}</span></button>
+    ${open ? `<div class="menu plat_pop" role="listbox" id="plat_list_${where}" aria-label="平台">${rows}</div>` : ""}
+  </div>`;
+}
+// Both copies are in the page at once (the sidebar is hidden on phones, the top bar on desktops): use the one on screen.
+const shown = (selector) => [...document.querySelectorAll(selector)].find((el) => el.getClientRects().length) || null;
+function platFocus() { shown(".plat_pop")?.querySelectorAll('[role="option"]')[platAt]?.focus(); }
+function openPlat() {
+  state.platOpen = true;
+  platAt = Math.max(0, state.platforms.indexOf(currentPlatform()));
+  renderSidebar();
+  const pop = shown(".plat_pop");
+  // The list opens by being scanned down from its top edge; drop the sweep the repaint gave it.
+  pop?.getAnimations({ subtree: true }).forEach((a) => a.cancel());
+  if (pop) moves(pop, scanned(4), { duration: 260, easing: EASE_IO });
+  platFocus();
+}
+// The list is wiped away upwards; a second close while it fades does nothing.
+function closePlat(back = false) {
+  if (!state.platOpen) return;
+  const pop = shown(".plat_pop");
+  if (pop?.getAnimations().some((a) => a.id === "out")) return;
+  const done = () => { state.platOpen = false; renderSidebar(); if (back) shown(".plat_btn")?.focus(); };
+  const out = pop && moves(pop, [{ clipPath: "inset(-30px)" }, { clipPath: "inset(-30px -30px calc(100% + 30px) -30px)", transform: "translateY(-4px)" }],
+    { duration: 240, easing: EASE_IO, id: "out", fill: "forwards" });
+  if (out) out.onfinish = done; else done();
+}
+// Keys while the list is open: the arrows walk it, Esc closes it and goes back to the button. Enter and Space are the
+// browser's own click on the focused row.
+function platKey(event) {
+  if (!state.platOpen) return false;
+  const n = state.platforms.length;
+  if (event.key === "Escape") { event.preventDefault(); closePlat(true); return true; }
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    platAt = (platAt + (event.key === "ArrowDown" ? 1 : -1) + n) % Math.max(1, n);
+    platFocus();
+    return true;
+  }
+  if (event.key === "Tab") closePlat();
+  return false;
 }
 
 function jobPill() {
@@ -156,10 +220,7 @@ function renderSidebar() {
   const view = state.view;
   const item = (hash, icon, label, extra = "", cls = "") =>
     `<button class="nav_item ${cls}" data-go="${hash}" aria-current="${view === hash || view.startsWith(`${hash}/`)}">${icon}<span class="label">${esc(label)}</span>${extra}</button>`;
-  const platforms = `<div class="plat_seg" role="tablist" style="--n:${state.platforms.length};--i:${Math.max(0, state.platforms.indexOf(p))}">${state.platforms.map((x, i) =>
-    `<button role="tab" aria-selected="${x.id === p.id}" data-switch="${x.id}" title="${esc(platformStatus(x))} · ⌘${i + 1}">${esc(x.short)}${
-      state.jobs.some((j) => j.platform === x.id) ? '<i class="busy"></i>' : ""}</button>`).join("")}</div>`;
-  patch($(".switcher_wrap"), platforms);
+  patch($(".switcher_wrap"), platSwitcher("side"));
 
   const courses = [];
   if (!p.logged_in) {
@@ -204,7 +265,7 @@ function renderSidebar() {
   // button in the top bar instead of the logo. The platform switch only sits on the overview.
   const back = under("#/course") ? ["#/home", "课程"] : under("#/profile", "#/settings", "#/admin", "#/adapt") ? ["#/me", "我的"] : null;
   patch($(".mbar"), back ? `<button class="mback" data-go="${back[0]}">${ICON.back}<span>${back[1]}</span></button><span class="grow"></span>`
-    : `<img class="mark" src="icon.svg" alt=""><b>Studia</b><span class="grow"></span>${under("#/home", "#/login") ? platforms : ""}`);
+    : `<img class="mark" src="icon.svg" alt=""><b>Studia</b><span class="grow"></span>${under("#/home", "#/login") ? platSwitcher("mbar") : ""}`);
   const jobsBadge = state.jobs.length + (admin ? siteCount() : 0);
   patch($(".mtabs"), `
     <button class="mtab" data-go="#/home" aria-current="${under("#/home", "#/course", "#/login")}">${ICON.cells}<span>课程</span></button>
@@ -238,6 +299,6 @@ function placeInk() {
 }
 
 export {
-  INITIAL, PHONE, QA_RING_C, QA_SOON, accountGroups, closeMe, currentPlatform, homeOf, hoursLeft, learnt, platformStatus, qaClock,
-  qaClockParts, qaLeft, qaSoon, renderSidebar, rescanLink, rescannable, switchPlatform,
+  INITIAL, PHONE, QA_RING_C, QA_SOON, accountGroups, closeMe, closePlat, currentPlatform, homeOf, hoursLeft, learnt, openPlat, platKey,
+  platSwitcher, platformStatus, qaClock, qaClockParts, qaLeft, qaSoon, renderSidebar, rescanLink, rescannable, switchPlatform,
 };

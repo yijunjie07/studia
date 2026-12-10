@@ -122,6 +122,30 @@ process.stdout.write(JSON.stringify(out));
 """
 
 
+# The platform switcher (one row, a list below it) drawn by sidebar.js for a known state.
+SWITCHER_HARNESS = r"""
+import "./dom.mjs";
+import { platSwitcher } from "./sidebar.js";
+import { state } from "./api.js";
+
+const out = { error: null };
+try {
+  state.platforms = [
+    { id: "mooc", name: "MOOC", short: "MOOC", login: "browser", logged_in: true },
+    { id: "zhs", name: "智慧树", short: "智慧树", login: "qr", logged_in: false },
+    { id: "zyk", name: "资源库", short: "资源库", login: "browser", logged_in: true },
+    { id: "cx", name: "学习通", short: "学习通", login: "qr", logged_in: true },
+  ];
+  state.courses = { mooc: [1, 2, 3], zyk: [1], cx: [1, 2] };
+  state.current = "cx";
+  out.closed = platSwitcher("side");
+  state.platOpen = true;
+  out.open = platSwitcher("side");
+} catch (e) { out.error = String((e && e.stack) || e); }
+process.stdout.write(JSON.stringify(out));
+"""
+
+
 def _luminance(hex_color):
     channels = [int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
     linear = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
@@ -186,6 +210,86 @@ class CxRegistrationTest(unittest.TestCase):
     def test_scan_login_names_the_platform_app(self):
         self.assertEqual(self.res["scanApp"].get("cx"), {"scan": "学习通 App", "album": "学习通 App"})
         self.assertEqual(self.res["scanApp"].get("zhs"), {"scan": "智慧树 App", "album": "知到 App"})
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class CxSwitcherTest(unittest.TestCase):
+    """The platform switch is one row that opens a list, not a row of four segments."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._dir = tempfile.TemporaryDirectory()
+        root = Path(cls._dir.name)
+        (root / "package.json").write_text(json.dumps({"type": "module"}), encoding="utf-8")
+        for name, source in STUBS.items():
+            (root / name).write_text(source, encoding="utf-8")
+        for name in ("base.js", "sidebar.js"):
+            shutil.copyfile(APP / name, root / name)
+        (root / "dom.mjs").write_text(DOM, encoding="utf-8")
+        (root / "switcher.mjs").write_text(SWITCHER_HARNESS, encoding="utf-8")
+        out = subprocess.run(["node", str(root / "switcher.mjs")], capture_output=True, text=True, encoding="utf-8", timeout=60)
+        assert out.returncode == 0, out.stderr
+        cls.res = json.loads(out.stdout)
+        assert cls.res["error"] is None, cls.res["error"]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._dir.cleanup()
+
+    def test_closed_row_is_one_platform(self):
+        closed = self.res["closed"]
+        self.assertIn('aria-haspopup="listbox"', closed)
+        self.assertIn('aria-expanded="false"', closed)
+        self.assertIn("data-plat-switch", closed)
+        self.assertIn("学习通", closed)  # 当前平台
+        # 收起的那一行不写登录状态：只有图标右下角的小圆点（已登录实心）。
+        self.assertIn('class="plat_dot on"', closed)
+        self.assertNotIn(">已登录<", closed)
+        self.assertNotIn(">未登录<", closed)
+        # 读屏仍然说清楚。
+        self.assertIn('aria-label="学习通，已登录"', closed)
+        self.assertNotIn('role="listbox"', closed)
+        self.assertNotIn("plat_seg", closed)
+
+    def test_open_list_has_one_row_per_platform(self):
+        opened = self.res["open"]
+        self.assertIn('role="listbox"', opened)
+        self.assertEqual(opened.count('role="option"'), 4)
+        self.assertEqual(opened.count('data-plat-pick="'), 4)
+        # 只有当前平台那一行被选中；它靠底色高亮，不打 ✓、不写「当前」。
+        self.assertEqual(opened.count('aria-selected="true"'), 1)
+        selected = opened.split('aria-selected="true"')[1].split("</button>")[0]
+        self.assertNotIn("<svg", selected)
+        self.assertNotIn("plat_tick", opened)
+        self.assertNotIn("当前", opened)
+        # 右边一列数字：只有已登录的平台有课程数，没登录的那行不写任何字。
+        self.assertIn('class="plat_n">3<', opened)
+        self.assertIn('class="plat_n">2<', opened)
+        self.assertIn('class="plat_n">1<', opened)
+        self.assertEqual(opened.count('class="plat_n"></span>'), 1)
+        self.assertNotIn(">未登录<", opened)
+        self.assertNotIn(">已登录<", opened)
+        # 没登录的那行整体变淡。
+        self.assertEqual(opened.count('class="menu_row plat_row off"'), 1)
+        # 读屏说清楚每行是什么。
+        self.assertIn('aria-label="智慧树，未登录"', opened)
+        self.assertIn('aria-label="学习通，已登录，2 门课"', opened)
+
+    def test_switcher_replaces_the_segments(self):
+        css = (ROOT / "web" / "static" / "studia.css").read_text(encoding="utf-8")
+        self.assertNotIn("plat_seg", css)
+        self.assertIn(".plat_switch", css)
+        self.assertIn(".plat_pop", css)
+        source = (APP / "sidebar.js").read_text(encoding="utf-8")
+        self.assertNotIn("plat_seg", source)
+        self.assertNotIn('data-switch="', source)
+
+    def test_clicks_and_keys_reach_the_switcher(self):
+        source = (APP / "input.js").read_text(encoding="utf-8")
+        self.assertIn("[data-plat-switch]", source)
+        self.assertIn("[data-plat-pick]", source)
+        self.assertIn("platKey", source)  # 上下键 / Esc
+        self.assertNotIn("[data-switch]", source)
 
 
 class CxSourceTest(unittest.TestCase):
