@@ -12,6 +12,7 @@ from core.task_metrics import completion_with_score, score_text
 from mooc.exam_api import ExamAPI, ExamError
 from mooc.paper import paper_display_name, paper_exam_id
 from zyk.exam_api import ZykExamAPI
+from cx.exam_api import CxExamAPI
 from zhs.answer import catalog
 from zhs.api import CaptchaRequired
 from web.errors import HttpError
@@ -49,6 +50,23 @@ def _mooc_catalog(client, row, api_cls=ExamAPI):
     # Papers not checked (closed, attempts used up) still count as handed in when they carry a score.
     return [(course, dict(item, _completion_status=completion_with_score(item, statuses.get(paper_exam_id(item), "unknown"))), category)
             for course, item, category in listed]
+
+
+def _cx_catalog(client, row):
+    """Chapter task-point work cards only, with their platform completion state."""
+    api = CxExamAPI(client)
+    items = api.catalog(row)
+
+    def status(item):
+        try:
+            return api.completion_status(item)
+        except ExamError:
+            return "read_failed"
+
+    with ThreadPoolExecutor(INTERACTIVE_WORKERS) as pool:
+        statuses = dict(zip((str(i["id"]) for i in items), pool.map(status, items)))
+    return [(row, dict(item, _completion_status=statuses.get(str(item["id"]), "unknown")), None)
+            for item in items]
 
 
 def _course(pid, row, shares=None):
@@ -184,6 +202,7 @@ class Courses:
             entries = (
                 catalog(client, row) if pid == "zhs"
                 else _mooc_catalog(client, row, api_cls=ZykExamAPI) if pid == "zyk"
+                else _cx_catalog(client, row) if pid == "cx"
                 else _mooc_catalog(client, row)
             )
         except AuthenticationExpired:
@@ -211,8 +230,9 @@ class Courses:
             else:
                 score = score_text(item)
                 score = None if score in ("?", "--") else score
-            name = (item.get("name") if pid == "zhs" else paper_display_name(item)) or "未命名试卷"
-            kind_label = "作业" if pid == "zhs" and category == 1 else "考试" if pid == "zhs" else task_type_label(item, category)
+            name = (item.get("name") if pid in ("zhs", "cx") else paper_display_name(item)) or "未命名试卷"
+            kind_label = "作业" if pid == "zhs" and category == 1 else "考试" if pid == "zhs" else (
+                "章节测验" if pid == "cx" else task_type_label(item, category))
             status_label = ("已提交" if done else availability.label or ("未开考" if item.get("_start") else None)
                             or STATUS_LABEL.get(item.get("_completion_status"), "未作答"))
             unknown_mooc_type = pid in ("mooc", "zyk") and item.get("typeId") not in (None, "", 1, "1", 3, "3", 4, "4")

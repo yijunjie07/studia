@@ -135,7 +135,7 @@ class EndToEndFakeCxTest(unittest.TestCase):
             self.assertEqual(app.login.status("cx", started["id"])["status"], "done")
         listed = app.courses.list("cx")
         self.assertEqual(listed["courses"][0]["id"], "101:202")
-        self.assertFalse(listed["courses"][0]["features"]["answer"])
+        self.assertTrue(listed["courses"][0]["features"]["answer"])  # M2 chapter work only
         units = app.courses.units("cx", "101:202")
         self.assertEqual(units["chapters"][0]["units"][0],
                          {"id": "v1", "name": "视频任务", "kind": "video", "state": "queued"})

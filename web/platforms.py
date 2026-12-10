@@ -29,7 +29,7 @@ PLATFORMS = {
     "cx": {"name": "学习通", "short": "学习通", "login": "qr", "api": CxApi,
            "handler": CxHandler,
            "units": lambda client, row: CxHandler(client).course_units(row),
-           "answer": False, "review": False, "needs_ai": False},
+           "answer": True, "review": False, "needs_ai": False},
 }
 
 

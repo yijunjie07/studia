@@ -46,7 +46,7 @@ EVIDENCE_KEYS = (
 )
 # Which parser replays evidence["fixture"] (tests/test_adaptation_fixtures.py): 智慧树共享课题目,
 # 智慧树考试/作业的单题, and one MOOC question (with its questionSubList, if any).
-FIXTURE_PARSERS = ("zhs.shared", "zhs.exam", "mooc")
+FIXTURE_PARSERS = ("zhs.shared", "zhs.exam", "mooc", "cx.work")
 MAX_FIXTURES = 5  # per issue check: each may be several KB
 _EVIDENCE_INT_KEYS = frozenset({"type_id", "http_status", "biz_code"})
 _CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
