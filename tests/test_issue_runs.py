@@ -339,6 +339,20 @@ class HostedRunTest(unittest.TestCase):
         self.assertEqual([e["event"] for e in lines], ["replay_passed", "found"])
         self.assertEqual(lines[0]["note"], "虚拟仿真实验")
 
+    def test_run_event_has_the_reports_current_status(self):
+        self.hub.record_run(self.alice, answer_check(), run())
+        report_id = self.get("/api/admin/reports")["reports"][0]["id"]
+
+        def run_event():
+            return next(event for event in self.get("/api/admin/timeline")["events"] if event["type"] == "run")
+
+        self.assertEqual(run_event()["report_status"], "open")
+        self.access.private(self.req, "POST", "/api/admin/reports/%s/status" % report_id, {},
+                            {"status": "fixing"}, self.ctx_admin)
+        self.assertEqual(run_event()["report_status"], "fixing")
+        self.access.private(self.req, "POST", "/api/admin/reports/%s/delete" % report_id, {}, {}, self.ctx_admin)
+        self.assertEqual(run_event()["report_status"], "")
+
     def test_status_changes_show_who_made_them(self):
         self.hub.record_run(self.alice, answer_check(), run())
         report_id = self.get("/api/admin/reports")["reports"][0]["id"]

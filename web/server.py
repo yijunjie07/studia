@@ -106,7 +106,7 @@ class Studia:
 
     def __init__(self, store=None, oauth=oauth_login, *, reports_dir="ai_results", oauth_url=None, memory=None, mooc_memory=None,
                  job_limit=None, zhs_parallel=None, answer_pace=None, issue_report=None, on_run=None, peers=None, on_job=None,
-                 on_replay=None):
+                 on_replay=None, on_event=None):
         self.store = store or SettingsStore()
         self.token = secrets.token_urlsafe(24)
         self.lock = threading.RLock()
@@ -129,6 +129,8 @@ class Studia:
         # Hosted mode: every finished job goes to the site's 时间线 (on_run(check, run)), and its adaptation findings,
         # if any (check), into「适配上报」; it returns whether the check was filed.
         self.on_run = on_run
+        # Hosted mode: every member/administrator/timer action on the administrator-only 时间线.
+        self.on_event = on_event
         # Hosted mode: how a 回放 went, for its report's timeline (on_replay(report_id, ok, note)); never on_run.
         self.on_replay = on_replay
         # ("platform", course id) -> the stand-in course of a study 回放, so the task page can draw its units.
@@ -358,6 +360,21 @@ class Studia:
 
     # ------------------------------------------------------------ jobs
 
+    def _event(self, kind, job=None, *, by="", note="", platform=None):
+        """Best-effort structured action record; a broken timeline must not break the action."""
+        callback = getattr(self, "on_event", None)
+        if not callable(callback):
+            return
+        job = job or {}
+        event = {"kind": kind, "by": by, "platform": platform if platform is not None else job.get("platform", ""),
+                 "course_id": job.get("course", ""), "course_name": job.get("course_name", ""),
+                 "job_id": job.get("id", ""), "job_kind": job.get("kind", ""), "job_title": job.get("title", ""),
+                 "note": note}
+        try:
+            callback(event)
+        except Exception:
+            logger.exception("时间线事件记录失败")
+
     def start_job(self, body, *, minutes=None, resumes=0, paused=False, pause_at=None):
         platform = self.platform(str(body.get("platform", "")))
         kind = body.get("type")
@@ -401,7 +418,9 @@ class Studia:
                 job["minutes"] = (REVIEW_MINUTES if minutes is None else minutes) if kind == "review" else 0
                 target = lambda: self._study(platform, row, job["minutes"], job)
             self._enter(job, paused=paused, pause_at=pause_at)
-        return self._go(job, target, platform)
+        result = self._go(job, target, platform)
+        self._event("restart_resume" if resumes else "start", job, by="系统" if resumes else "")
+        return result
 
     def start_replay(self, replay):
         """回放 for an administrator: answer the papers (kind "answer") or study the units ("study") a「适配上报」
@@ -431,7 +450,9 @@ class Studia:
                     self.sandboxes.pop(stale, None)
                 target = lambda: self._study_replay(course, job)
             self._enter(job)
-        return self._go(job, target, None)
+        result = self._go(job, target, None)
+        self._event("start", job, by="管理员")
+        return result
 
     def _enter(self, job, *, paused=False, pause_at=None):
         """Put a new job in this person's line. Call with self.lock held."""
@@ -467,13 +488,17 @@ class Studia:
                 raise HttpError(409, "智慧树同一账号同时只能播放一个视频，请等「%s」的%s结束"
                                 % (other["course_name"], other["title"]))
 
-    def stop_job(self, job_id=None):
+    def stop_job(self, job_id=None, who=""):
         """Stop one job, or every running job when no id is given."""
         with self.lock:
+            stopped = []
             for job in list(self.jobs.values()):
                 if job_id in (None, job["id"]):
                     job["hold"] = None  # a stop outranks a pause or a step aside on its way
                     job["cancel"].set()
+                    stopped.append(job)
+        for job in stopped:
+            self._event("stop", job, by=who)
         return {}
 
     # ------------------------------------------------------------ this person's line of jobs
@@ -503,6 +528,7 @@ class Studia:
                 job["hold"] = "pause"
                 job["cancel"].set()
         self._announce(job, note or "%s暂停了这个任务" % who)
+        self._event("pause", job, by=who)
         return {}
 
     def time_job(self, job_id, at, who=""):
@@ -526,6 +552,8 @@ class Studia:
                 text = "%s定时 %s 暂停" % (who, _hhmm(at))
             self._save()
         self._announce(job, text)
+        self._event("timer_off" if at is None else "timer", job, by=who,
+                    note="" if at is None else _hhmm(at))
         return {}
 
     def _arm(self, job, at):
@@ -557,7 +585,7 @@ class Studia:
                 return
             self._disarm(job)
         try:
-            self.pause_job(job_id, note="定时暂停（%s）" % _hhmm(at))
+            self.pause_job(job_id, who="定时", note="定时暂停（%s）" % _hhmm(at))
         except HttpError:  # it ended in the meantime
             pass
 
@@ -575,6 +603,7 @@ class Studia:
             self._take_turn(job)
             self._save()
         self._announce(job, "%s让这个任务继续，排在最后" % who)
+        self._event("continue", job, by=who)
         return {}
 
     def move_job(self, job_id, to=None, swap=None, who=""):
@@ -625,6 +654,7 @@ class Studia:
         for j in line:  # every place in line may have moved
             if other is None or j not in (job, other):
                 self.publish(dict(_job_public(j), type="job"))
+        self._event("move", job, by=who)
         return {}
 
     def _line(self):
@@ -877,7 +907,7 @@ class Studia:
         with self.lock:
             self._save(stopped_at=time.time())
             self.closing = True
-        self.stop_job()
+        self.stop_job(who="系统")
 
     def resume(self):
         """Start again the jobs a restart interrupted. Learning continues from the progress the platform

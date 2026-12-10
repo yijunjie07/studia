@@ -347,6 +347,7 @@ class Hub:
                              issue_report=self.issue_report,
                              on_run=lambda check, run, uid=uid: self.record_run(uid, check, run),
                              on_replay=lambda report_id, ok, note, uid=uid: self.record_replay(uid, report_id, ok, note),
+                             on_event=lambda event, uid=uid: self.record_event(uid, event),
                              peers=lambda course_id, recruit_id, uid=uid: self.peer_questions(uid, course_id, recruit_id),
                              on_job=self.notify_site_jobs)
                 app.owner = (self.accounts.user(uid) or {}).get("username", uid)
@@ -557,6 +558,7 @@ class Hub:
             return 400, "无法登录", str(exc), home, None
         user = self.accounts.user(uid)
         self.audit("linuxdo_register" if created else "linuxdo_login", actor=user["username"], target=uname or ext_id, ip=ip, ok=True)
+        self.record_event(uid, {"kind": "linuxdo", "by": "管理员" if user.get("role") == "admin" else ""})
         return 302, "", "", home, uid
 
     # ------------------------------------------------------------ admin helpers
@@ -834,6 +836,11 @@ class Hub:
             raise HttpError(400, "回放只能是答题或学习")
         return self.app(uid).start_replay(replay)
 
+    def record_event(self, uid, event):
+        """An action on the administrator-only 时间线, never returned to a member."""
+        username = (self.accounts.user(uid) or {}).get("username") or uid
+        self.accounts.add_event(uid, event, username=username)
+
     def record_replay(self, uid, report_id, ok, note):
         """How an administrator's 回放 went, as a line in the report's timeline that members don't see."""
         username = (self.accounts.user(uid) or {}).get("username") or uid
@@ -844,8 +851,12 @@ class Hub:
         and each report's lines (found, status changes and who made them, again, replay passed)."""
         self.check_replays()
         since = time.time() - RUN_DAYS * 86400
-        events = [dict(run, type="run") for run in self.accounts.timeline_runs(since)]
-        for report in self.accounts.issue_reports():
+        reports = self.accounts.issue_reports()
+        statuses = {report["id"]: report["status"] for report in reports}
+        events = [dict(run, type="run", report_status=statuses.get(run.get("report_id"), ""))
+                  for run in self.accounts.timeline_runs(since)]
+        events.extend(dict(event, type="action") for event in self.accounts.timeline_events(since))
+        for report in reports:
             for index, entry in enumerate(report["timeline"]):
                 if entry["at"] < since:
                     continue
@@ -1166,7 +1177,7 @@ class Hub:
         self.sessions.drop_user(uid)
         app = self.apps.get(uid)
         if app:
-            app.stop_job()
+            app.stop_job(who="管理员")
 
 
 def _page(title, message, ok, back):
@@ -1311,6 +1322,7 @@ class HostedAccess:
             hub.throttle.clear(*keys)
             hub.user_throttle.clear(account)
             hub.audit("login", actor=user["username"], ip=ip)
+            hub.record_event(user["id"], {"kind": "password", "by": "管理员" if user.get("role") == "admin" else ""})
             return self._signed_in(user["id"])
         if method == "POST" and path == "/api/auth/register/code":
             rules = hub.registration()
@@ -1589,7 +1601,7 @@ class HostedAccess:
             app = hub.apps.get(match[1])
             if app is None or match[2] not in app.jobs:
                 raise HttpError(404, "任务已经结束")
-            return app.stop_job(match[2]) if match[3] == "stop" else app.act_job(match[3], match[2], body, who="管理员")
+            return app.stop_job(match[2], who="管理员") if match[3] == "stop" else app.act_job(match[3], match[2], body, who="管理员")
         if method == "POST" and path == "/api/admin/invites":
             days = min(max(int(body.get("days") or 7), 1), 30)
             return {"code": hub.accounts.create_invite(me["id"], ttl=days * 86400)}
@@ -1618,7 +1630,7 @@ class HostedAccess:
             else:
                 app = hub.apps.get(uid)
                 if app:
-                    app.stop_job()
+                    app.stop_job(who="管理员")
             return {}
         raise HttpError(404, "not found")
 

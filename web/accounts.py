@@ -141,6 +141,12 @@ class Accounts:
             checks_json TEXT NOT NULL DEFAULT 'null',
             trail_json TEXT NOT NULL DEFAULT '[]',
             papers_json TEXT NOT NULL DEFAULT '[]');
+        CREATE TABLE IF NOT EXISTS events (
+            id TEXT PRIMARY KEY, at REAL NOT NULL, uid TEXT NOT NULL DEFAULT '',
+            username TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, platform TEXT NOT NULL DEFAULT '',
+            course_id TEXT NOT NULL DEFAULT '', course_name TEXT NOT NULL DEFAULT '',
+            job_id TEXT NOT NULL DEFAULT '', data_json TEXT NOT NULL DEFAULT '{}');
+        CREATE INDEX IF NOT EXISTS events_at ON events (at);
         CREATE INDEX IF NOT EXISTS runs_at ON runs (at);
         CREATE INDEX IF NOT EXISTS runs_report ON runs (report_id, at);
     """
@@ -885,6 +891,41 @@ class Accounts:
             return {"id": existing["id"], "fingerprint": fingerprint, "already_reported": same_job,
                     "report_count": report_count, "reporter_count": max(1, len(reporters)),
                     "status": status, "source": "auto"}
+
+    # ------------------------------------------------------------ actions (the site's 时间线)
+
+    def add_event(self, uid, event, *, username="", at=None):
+        """One member, administrator, timer or system action; failures never reach the caller's task."""
+        if not isinstance(event, dict) or not event.get("kind"):
+            return None
+        at = time.time() if at is None else at
+        event_id = secrets.token_hex(8)
+        data = {key: str(event.get(key) or "") for key in ("by", "job_kind", "job_title", "note")}
+        with self.transaction():
+            self.db.execute(
+                "INSERT INTO events (id, at, uid, username, kind, platform, course_id, course_name, job_id, data_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (event_id, at, str(uid or ""), str(username or "成员")[:64], str(event["kind"])[:32],
+                 str(event.get("platform") or "")[:32], str(event.get("course_id") or "")[:128],
+                 str(event.get("course_name") or "")[:160], str(event.get("job_id") or "")[:32],
+                 json.dumps(data, ensure_ascii=False)),
+            )
+            self.db.execute("DELETE FROM events WHERE at < ?", (at - RUN_DAYS * 86400,))
+        return event_id
+
+    def timeline_events(self, since, limit=MAX_TIMELINE):
+        """Actions since a time, newest first, in the administrator timeline's field names."""
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM events WHERE at >= ? ORDER BY at DESC, rowid DESC LIMIT ?",
+                                   (since, limit)).fetchall()
+        events = []
+        for row in rows:
+            data = self._parse_json(row["data_json"], {})
+            events.append({"id": row["id"], "at": row["at"], "username": row["username"] or "成员",
+                           "kind": row["kind"], "platform": row["platform"], "course_id": row["course_id"],
+                           "course_name": row["course_name"], "job_id": row["job_id"],
+                           **{key: str(data.get(key) or "") for key in ("by", "job_kind", "job_title", "note")}})
+        return events
 
     # ------------------------------------------------------------ runs (the site's 时间线)
 

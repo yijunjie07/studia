@@ -20,6 +20,16 @@ PASSPORT_LAPSED = "zhs_passport_lapsed"
 logger = core.log.Logger(__name__).get_log()
 
 
+def _record(app, kind, platform="", note="", by=""):
+    """登录动作也进全站时间线；审计存储不可用时仍让登录完成。"""
+    try:
+        event = getattr(app, "_event", None)
+        if callable(event):
+            event(kind, platform=platform, note=note, by=by)
+    except Exception:
+        logger.warning("记录登录事件失败", exc_info=True)
+
+
 class Login:
     """Sign-ins of one Studia's person. The platforms' login state is guarded by that Studia's lock, and a finished
     login hands its client to that Studia."""
@@ -104,6 +114,7 @@ class Login:
             except Exception as exc:
                 logger.warning("%s%s 联动登录失败：%s", self.app.who(), other.spec["name"], exc)
         self.app.publish({"type": "account"})
+        _record(self.app, "login", platform.id)
 
     def status(self, pid, qid=""):
         platform = self.app.platform(pid)
@@ -171,6 +182,7 @@ class Login:
                 self.app.store.set("zhs_signed_in_at", time.time())
                 self.app.store.set(PASSPORT_LAPSED, None)
             self.app.publish({"type": "account"})  # other tabs and devices pick up the login
+            _record(self.app, "login", pid)
             # The exam session is set up while the fresh ticket still works, but after the page is told: its
             # redirects took a second or more that people sat watching the code.
             threading.Thread(target=self._exam_sso, args=(platform, client), name="exam-sso", daemon=True).start()
@@ -212,4 +224,5 @@ class Login:
                     self.app.store.set("zhs_signed_in_at", None)
         logger.info("%s%s 退出登录", self.app.who(), "职教云" if platform.spec["login"] == "browser" else platform.spec["name"])
         self.app.publish({"type": "account"})
+        _record(self.app, "logout", platform.id)
         return {}
