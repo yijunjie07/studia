@@ -41,14 +41,14 @@ class CxQuestionTest(unittest.TestCase):
         raw[0]["typeId"] = 2
         with self.assertRaisesRegex(ValueError, "暂不支持题型 2"):
             prepare_question(raw[0])
-        self.assertEqual(runner_questions([raw[0]])[0]["typeId"], "cx-2")
+        self.assertEqual(runner_questions([raw[0]])[0]["typeId"], 99)
 
     def test_font_secret_is_explicit(self):
         html = WORK_HTML.replace("<form", '<style id="cxSecretStyle"></style><form')
         html = html.replace("最高处是？", '<span class="font-cxsecret"></span>')
         _, raw = decode_work_page(html)
         self.assertTrue(all(q["error"] == FONT_ERROR for q in raw))
-        self.assertTrue(all(q["typeId"] == "cxsecret" for q in runner_questions(raw)))
+        self.assertTrue(all(q["typeId"] == 99 for q in runner_questions(raw)))
 
 
 if __name__ == "__main__":

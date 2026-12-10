@@ -6,18 +6,16 @@ accepted.  The raw dictionaries are also the fixture format (parser cx.work).
 from __future__ import annotations
 
 import re
-from html import unescape
+from html import escape, unescape
 from typing import Any
 
 from core.text import clean_html_text
 from cx.decode import _Node, _tree
-from mooc.questions import answer_record as mooc_answer_record
-from mooc.questions import prepare_question as mooc_prepare_question
 
 FONT_ERROR = "字体加密，暂无法读题"
 TYPE_IDS = {0: 1, 1: 2, 3: 3}
 TYPE_NAMES = {0: "单选", 1: "多选", 3: "判断"}
-_ANSWER_NAME = re.compile(r"answer", re.I)
+_ANSWER_NAME = re.compile(r"answer")
 
 
 def _children(node: _Node, tag="", cls=""):
@@ -32,7 +30,7 @@ def _children(node: _Node, tag="", cls=""):
 def _option(node: _Node, index: int):
     aria = unescape(node.attrs.get("aria-label", "")).strip()
     text = clean_html_text(aria or node.text())
-    match = re.match(r"^([A-Za-z])\s*[.、．]?\s*", text)
+    match = re.match(r"^([A-Za-z])\s*[.、．]\s*", text)
     label = match.group(1).upper() if match else chr(65 + index)
     body = text[match.end():].strip() if match else text
     value = ""
@@ -41,6 +39,12 @@ def _option(node: _Node, index: int):
         if value:
             break
     return {"label": label, "value": value or label, "text": body or aria}
+
+
+def _html(node):
+    attrs = "".join(' %s="%s"' % (key, escape(str(value), quote=True)) for key, value in node.attrs.items())
+    content = "".join(escape(child) if isinstance(child, str) else _html(child) for child in node.children)
+    return "<%s%s>%s</%s>" % (node.tag, attrs, content, node.tag)
 
 
 def decode_work_page(page: str):
@@ -65,9 +69,10 @@ def decode_work_page(page: str):
             type_id = str(raw_type).strip()
         title_node = next(_children(timu, "div", "Zy_TItle"), None)
         title = clean_html_text(title_node.text() if title_node is not None else timu.text())
+        raw_html = _html(title_node) if title_node is not None else _html(timu)
         options = [_option(li, i) for i, li in enumerate(_children(node, "li"))]
         questions.append({"id": qid, "cxQuestionId": qid, "typeId": type_id,
-                          "title": title, "options": options,
+                          "title": title, "raw_html": raw_html, "options": options,
                           "error": FONT_ERROR if encrypted else ""})
     return fields, questions
 
@@ -98,12 +103,12 @@ def runner_questions(raw_questions):
     result = []
     for raw in raw_questions:
         type_id = raw.get("typeId")
-        converted = ("cxsecret" if raw.get("error") == FONT_ERROR
-                     else TYPE_IDS.get(type_id, "cx-%s" % type_id))
+        converted = (99 if raw.get("error") == FONT_ERROR
+                     else TYPE_IDS.get(type_id, 99))
         options = raw.get("options") or []
         result.append({"id": str(raw["id"]), "typeId": converted,
                        "typeName": TYPE_NAMES.get(type_id, str(type_id)),
-                       "title": raw.get("title") or "",
+                       "title": raw.get("title") or "", "raw_html": raw.get("raw_html") or "",
                        "dataJson": [{"SortOrder": i, "Content": o.get("text", "")}
                                     for i, o in enumerate(options)],
                        "cxOptions": options, "cxError": raw.get("error", ""),
@@ -126,8 +131,3 @@ def answer_record(question: dict[str, Any], answer, ordered_ids=None):
         truth = answer if isinstance(answer, bool) else str(answer).strip().lower() in ("1", "true", "对", "正确")
         encoded = "1" if truth else "0"
     return {"paperId": str(question["id"]), "answer": encoded}
-
-
-def prepare_for_ai(raw):
-    """The existing AnswerRunner prepares this converted shape (including subquestions)."""
-    return mooc_prepare_question(raw)

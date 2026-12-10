@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 import core.log
 from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, TaskUnavailableError
 from zyk.exam_api import ZykExamAPI
-from cx.exam_api import CxAnswerRunner
+from cx.exam_api import CxExamAPI
 from mooc.paper import paper_display_name
 from ai.client import AIClient, AIError, AIServiceError
 from mooc.answer import AnswerRunner
@@ -1065,7 +1065,7 @@ class Studia:
             else:
                 runner = AnswerRunner(exams, ai, output_dir=scratch / "reports", auto_submit=True,
                                       on_progress=on_progress, max_workers=workers, cancel_event=cancel,
-                                      memory=MoocAnswerMemory(scratch / "mooc-answers.json"))
+                                      memory=None if platform.id == "cx" else MoocAnswerMemory(scratch / "mooc-answers.json"))
             return self._answer_papers(platform, runner, exams.entries(), ai, job)
         finally:
             ai.session.close()
@@ -1081,18 +1081,16 @@ class Studia:
                     self.client(platform), ai, auto_submit=auto_submit, on_progress=on_progress,
                     cancel_event=cancel, max_workers=workers, fast=self.answer_pace() == "fast",
                     memory=self.memory or ZhsAnswerMemory(Path(self.store.path).parent / "zhs-answers.json"))
-            if platform.id == "cx":
-                # Chapter-work only; cx keeps no MOOC answer memory (docs/CHAOXING.md §5.10).
-                runner = CxAnswerRunner(self.client(platform), ai, output_dir=self.reports_dir,
-                                        auto_submit=auto_submit, on_progress=on_progress, max_workers=workers,
-                                        cancel_event=cancel)
-            else:
+            elif platform.id in ("cx", "zyk", "mooc"):
                 # No manual-answer or confirm callbacks: unanswerable papers stay unsubmitted.
-                exam_api = ZykExamAPI(self.client(platform)) if platform.id == "zyk" else ExamAPI(self.client(platform))
+                exam_api = (CxExamAPI(self.client(platform)) if platform.id == "cx"
+                            else ZykExamAPI(self.client(platform)) if platform.id == "zyk"
+                            else ExamAPI(self.client(platform)))
                 runner = AnswerRunner(exam_api, ai, output_dir=self.reports_dir,
                                       auto_submit=auto_submit, on_progress=on_progress, max_workers=workers,
                                       cancel_event=cancel,
-                                      memory=self.mooc_memory or MoocAnswerMemory(Path(self.store.path).parent / "mooc-answers.json"))
+                                      memory=None if platform.id == "cx" else (
+                                          self.mooc_memory or MoocAnswerMemory(Path(self.store.path).parent / "mooc-answers.json")))
             return self._answer_papers(platform, runner, selected, ai, job)
         finally:
             ai.session.close()
@@ -1114,9 +1112,35 @@ class Studia:
             if platform.id == "zyk":
                 # The shared runner takes course["id"] as courseInfoId; a 资源库 row's id may be the enrollment.
                 course = dict(course, id=course.get("courseInfoId") or course.get("id"))
+            elif platform.id == "cx":
+                identity = course.get("id") or "%s:%s" % (course.get("courseId"), course.get("clazzId"))
+                course = dict(course, id=identity)
             runner.capture = None
             try:
+                if platform.id == "cx":
+                    runner.api.register(item)
                 result = runner.run_paper(course, item, category)
+                if platform.id == "cx":
+                    raw = (runner.api._papers.get(str(item["id"]), {}).get("raw") or []
+                           if isinstance(runner.api, CxExamAPI) else [])
+                    encrypted = [question for question in raw if question.get("error") == "字体加密，暂无法读题"]
+                    if encrypted:
+                        by_id = {str(question["id"]): question for question in encrypted}
+                        for finding in result.get("findings") or []:
+                            evidence = finding.get("evidence") or {}
+                            qid = str((evidence.get("snapshot") or {}).get("id", ""))
+                            finding.update(code="paper_error", detail="字体加密，暂无法读题",
+                                           reason_key="font_decrypt_failed")
+                            if qid in by_id:
+                                evidence["fixture"] = {"parser": "cx.work", "question": by_id[qid]}
+                        result.update(status="needs_review", message="字体加密，暂无法读题",
+                                      failure_class="adaptation", answers=None)
+                if platform.id == "cx" and result.get("status") == "preview":
+                    runner.api.submit({"examId": item["id"],
+                                       "taskExamProblemRecordList": [row["record"] for row in result["answers"]
+                                                                     if row.get("record", {}).get("answer") != ""]},
+                                      save_only=True)
+                    result.update(status="saved", message="答案已保存到学习通草稿，未自动交卷")
             except (CaptchaRequired, StudyTimeLimit) as exc:
                 logger.warning("答题受阻 · %s · 课程「%s」· 试卷「%s」· %s", pname, course_name, name, exc)
                 self.progress_event(job, "result", name, status="waiting")
@@ -1142,7 +1166,8 @@ class Studia:
                     code = ("paper_skipped" if status == "skipped"
                             else "paper_unknown" if status == "submission_unknown"
                             else "paper_error")
-                    kind_label = ("作业" if category == 1 else "考试") if platform.id == "zhs" else task_type_label(item, category)
+                    kind_label = (("作业" if category == 1 else "考试") if platform.id == "zhs"
+                                  else "章节测验" if platform.id == "cx" else task_type_label(item, category))
                     field_keys = (
                         ("id", "examId", "categoryId", "typeId", "questionSettingMethod", "status", "answerCount",
                          "minSubmitDuration")
@@ -1153,13 +1178,25 @@ class Studia:
                     capture = getattr(runner, "capture", None)
                     if isinstance(capture, dict) and capture.get("questions"):
                         # The whole paper goes with the report, so a fix can be replayed against all of it.
+                        if platform.id == "cx":
+                            paper = runner.api._papers.get(str(item["id"]), {}) if isinstance(runner.api, CxExamAPI) else {}
+                            capture = dict(capture, parser="cx.work", questions=paper.get("raw") or capture["questions"])
                         job.setdefault("captures", []).append(dict(capture, name=name, kind=kind_label, status=status))
                     runner_findings = [f for f in result.get("findings") or () if isinstance(f, dict)]
                     if runner_findings:
                         # The runner already split the paper by cause, each with its snapshot.
+                        if platform.id == "cx" and isinstance(runner.api, CxExamAPI):
+                            raw = runner.api._papers.get(str(item["id"]), {}).get("raw") or []
+                            by_id = {str(question["id"]): question for question in raw}
+                            for finding in runner_findings:
+                                fixture = (finding.get("evidence") or {}).get("fixture") or {}
+                                question = fixture.get("question") or {}
+                                if str(question.get("id")) in by_id:
+                                    fixture.update(parser="cx.work", question=by_id[str(question["id"])])
                         job.setdefault("findings", []).extend(
                             dict(f, code=f.get("code") or code, name=f.get("name") or name,
-                                 kind=f.get("kind") or kind_label, fields=f.get("fields") or fields)
+                                 kind=kind_label if platform.id == "cx" else f.get("kind") or kind_label,
+                                 fields=f.get("fields") or fields)
                             for f in runner_findings)
                     else:
                         job.setdefault("findings", []).append(make_finding(

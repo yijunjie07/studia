@@ -42,8 +42,11 @@ class Session:
         if url.endswith("/work/record-list"):
             if self.posts and self.posts[-1].get("pyFlag") == "":
                 self.attempt = 1
-            label = "暂存" if self.posts and not self.attempt else ("第%s次" % self.attempt if self.attempt else "")
-            return Response(label)
+            if self.attempt:
+                return Response("第1次作答 <input name='workAnswerId' value='88'> 已提交")
+            if self.posts:
+                return Response("<input name='workAnswerId' value='88'> 未提交 草稿")
+            return Response("作答记录 暂无记录")
         if url.endswith("/work/record-detail"):
             if not self.attempt:
                 raise PlatformRefusal("这一轮仍是草稿")

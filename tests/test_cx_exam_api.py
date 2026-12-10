@@ -5,7 +5,8 @@ from unittest.mock import Mock
 
 import requests
 
-from cx.exam_api import CxAnswerRunner, CxExamAPI
+from cx.exam_api import CxExamAPI
+from mooc.answer import AnswerRunner
 from tests.test_cx_questions import WORK_HTML
 
 
@@ -19,7 +20,7 @@ class Response:
 class FakeSession:
     def __init__(self):
         self.writes = []
-        self.records = ""
+        self.records = "作答记录 暂无记录"
         self.detail = "第1次作答 我的答案 正确答案"
         self.timeout_writes = 0
 
@@ -72,25 +73,21 @@ class CxExamTest(unittest.TestCase):
     def setUp(self):
         self.client = Client()
         self.api = CxExamAPI(self.client)
+        self.api.register(ITEM)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
 
     def run_paper(self, auto):
-        runner = CxAnswerRunner(self.api, AI(), output_dir=self.temp.name, auto_submit=auto, max_workers=1)
-        return runner.run_paper(COURSE, ITEM)
+        runner = AnswerRunner(self.api, AI(), output_dir=self.temp.name, auto_submit=auto, max_workers=1)
+        return runner.run_paper(COURSE, ITEM, 1)
 
-    def test_preview_saves_platform_draft_without_submitting(self):
+    def test_preview_generates_without_writing(self):
         report = self.run_paper(False)
-        self.assertEqual(report["status"], "saved")
-        self.assertEqual(len(self.client.session.writes), 1)
-        self.assertEqual(self.client.session.writes[0]["pyFlag"], "1")
-        self.assertEqual(self.client.session.writes[0]["answer100"], "A")
-        self.assertEqual(self.client.session.writes[0]["answer200"], "C,A")
-        self.assertEqual(self.client.session.writes[0]["answer300"], "TRUE")
-        self.assertEqual(self.client.session.writes[0]["answerwqbid"], "100,200,300,")
+        self.assertEqual(report["status"], "preview")
+        self.assertEqual(len(self.client.session.writes), 0)
 
     def test_auto_submit_saves_then_submits_once(self):
-        self.client.session.records = ["", "第1次作答 成绩 90"]
+        self.client.session.records = ["作答记录 暂无记录", "草稿", "第1次作答 成绩 90 <input name='workAnswerId' value='cx-work-work-1'> 已提交"]
         report = self.run_paper(True)
         self.assertEqual(report["status"], "submitted")
         self.assertEqual([w["pyFlag"] for w in self.client.session.writes], ["1", ""])
@@ -111,14 +108,14 @@ class CxExamTest(unittest.TestCase):
 
     def test_three_completion_states(self):
         self.assertEqual(self.api.completion_status(ITEM), "not_started")
-        self.client.session.records = "第1次作答 成绩 80"
+        self.client.session.records = "第1次作答 成绩 80 <input name='workAnswerId' value='cx-work-work-1'> 已提交"
         self.assertEqual(self.api.completion_status(ITEM), "submitted")
-        self.client.session.records = ""
-        self.api._papers["work-1"] = {"draft": True}
+        self.client.session.records = "作答记录 暂无记录"
+        self.api._papers["work-1"] = {"draft": True, "task_id": "cx-work-work-1"}
         self.assertEqual(self.api.completion_status(ITEM), "draft")
 
     def test_missing_record_detail_never_reports_submitted(self):
-        self.client.session.records = ["", "第1次作答"]
+        self.client.session.records = ["作答记录 暂无记录", "草稿", "第1次作答 <input name='workAnswerId' value='cx-work-work-1'> 已提交"]
         self.client.session.detail = "网络错误"
         report = self.run_paper(True)
         self.assertEqual(report["status"], "submission_unknown")

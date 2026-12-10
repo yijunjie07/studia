@@ -1,7 +1,6 @@
-"""Chaoxing chapter-work adapter for mooc.answer.AnswerRunner.
+"""ExamAPI-shaped Chaoxing chapter-work adapter.
 
-No code here shares the homework/exam endpoints.  A final submit is attempted
-once; a read timeout is deliberately indistinguishable from a late submission.
+A final submit is attempted once; a read timeout is deliberately indistinguishable from a late submission.
 """
 from __future__ import annotations
 
@@ -13,11 +12,11 @@ from urllib.parse import urlencode
 
 import requests
 
+from core.auth import AuthenticationExpired
 from core.exam_errors import ExamError, ExamServiceError, PlatformRefusal, TaskUnavailableError
 from core.issue_check import make_finding
 from core.text import clean_html_text
 from cx.questions import FONT_ERROR, answer_record, decode_work_page, runner_questions
-from mooc.answer import AnswerRunner
 
 logger = logging.getLogger(__name__)
 ROOT = "https://mooc1.chaoxing.com"
@@ -78,6 +77,10 @@ class CxExamAPI:
                         items.append(item)
         return items
 
+    def register(self, item):
+        """Bind a catalog card before the shared runner opens it."""
+        self._papers.setdefault(str(item["id"]), {"item": dict(item), "draft": False})
+
     def _item(self, exam_id):
         try:
             return self._papers[str(exam_id)]["item"]
@@ -96,8 +99,13 @@ class CxExamAPI:
                 last = exc
         else:
             raise ExamServiceError("学习通连接失败：%s" % (last or "未知网络错误"))
-        if response.status_code in (401, 403):
-            raise ExamServiceError("学习通登录已失效，请重新登录")
+        body = getattr(response, "text", "") or ""
+        url = getattr(response, "url", "") or ""
+        if (response.status_code in (401, 403) or "passport2.chaoxing.com" in body
+                or "fanyalogin" in body or "fanyalogin" in url or url.rstrip("/").endswith("/login")):
+            error = AuthenticationExpired("学习通登录已失效，请重新扫码登录")
+            error.confirmed = True
+            raise error
         if response.status_code >= 400:
             raise ExamServiceError("学习通接口不可用（HTTP %d）" % response.status_code)
         return response
@@ -109,21 +117,38 @@ class CxExamAPI:
         response = self._request("GET", ROOT + "/mooc-ans/work/record-list", params=params)
         text = response.text
         times = [int(n) for n in re.findall(r"第\s*(\d+)\s*次", text)]
-        rows = [{"id": str(n), "taskExamRecordId": str(n), "status": 1,
+        rows = [{"id": str(n), "taskExamRecordId": str(n), "status": 2,
                  "totalScore": 0.0, "name": "第%d次作答" % n} for n in sorted(set(times), reverse=True)]
+        answer_ids = []
+        for tag in re.findall(r"<input\b[^>]*>", text, re.I):
+            name = re.search(r'\bname=["\']([^"\']+)', tag, re.I)
+            value = re.search(r'\bvalue=["\']([^"\']*)', tag, re.I)
+            if name and value and name.group(1) == "workAnswerId":
+                answer_ids.append((value.group(1), tag))
+        for value, tag in answer_ids:
+            nearby = text[max(0, text.find(tag) - 1000):text.find(tag) + len(tag) + 1000]
+            if any(marker in nearby for marker in ("未提交", "草稿", "暂存")):
+                status = 0
+            elif "已提交" in nearby:
+                status = 2
+            else:
+                raise ExamError("作答记录状态无法识别，停止交卷")
+            rows.append({"id": value, "workAnswerId": value, "taskExamRecordId": value,
+                         "status": status, "totalScore": 0.0, "name": "本轮作答"})
+        if not rows and not any(marker in text for marker in ("作答记录", "record-list", "暂无记录", "暂无作答", "暂存", "草稿")):
+            raise ExamError("作答记录页面结构未知，无法确认交卷状态")
         self._last_records[str(item["id"])] = rows
         return rows
 
     def records(self, exam_id):
         item = self._item(exam_id)
         submitted = self._records(item)
-        if submitted:
-            return submitted
         paper = self._papers.get(str(exam_id), {})
-        if paper.get("draft"):
-            return [{"id": paper["task_id"], "taskExamRecordId": paper["task_id"],
-                     "status": 0, "totalScore": 0.0, "name": "已保存草稿"}]
-        return []
+        if paper.get("draft") and not any(str(row.get("workAnswerId")) == str(paper["task_id"]) for row in submitted):
+            submitted.append({"id": paper["task_id"], "workAnswerId": str(paper["task_id"]),
+                              "taskExamRecordId": paper["task_id"], "status": 0,
+                              "totalScore": 0.0, "name": "已保存草稿"})
+        return submitted
 
     def paper(self, exam_id):
         exam_id = str(exam_id)
@@ -149,7 +174,7 @@ class CxExamAPI:
         task_id = fields.get("workAnswerId") or "cx-work-" + exam_id
         self._papers[exam_id].update(item=dict(item, **fields), fields=fields, raw=raw,
                                      task_id=task_id, draft=not submitted,
-                                     known_attempts=max((int(r["id"]) for r in submitted), default=0))
+                                     known_attempts=max((int(r["id"]) for r in submitted if str(r.get("id", "")).isdigit()), default=0))
         return {"taskExamRecord": {"id": task_id, "status": 1 if submitted else 0,
                                     "totalScore": 0.0},
                 "questions": runner_questions(raw)}
@@ -167,11 +192,12 @@ class CxExamAPI:
             options = raw.get("options") or []
             if raw.get("typeId") in (0, 1):
                 try:
-                    answer = ",".join(str(options[int(p)]["value"]) for p in positions)
+                    values = [str(options[int(p)]["value"]) for p in positions]
                 except (ValueError, IndexError):
                     raise ExamError("答案选项超出题目范围")
+                answer = "".join(sorted(set(values))) if raw.get("typeId") == 1 else values[0]
             else:
-                answer = "TRUE" if str(record.get("answer")) == "1" else "FALSE"
+                answer = "true" if str(record.get("answer")) == "1" else "false"
             data["answer" + qid] = answer
             data["answertype" + qid] = str(raw["typeId"])
         data["answerwqbid"] = "".join(str(q["id"]) + "," for q in paper["raw"])
@@ -214,8 +240,12 @@ class CxExamAPI:
         """Require a new record-list attempt and a readable record-detail page."""
         before = self._papers[str(exam_id)].get("known_attempts", 0)
         rows = self._records(self._item(exam_id))
-        latest = max((int(r["id"]) for r in rows), default=0)
-        if not rows or latest <= before:
+        current = [row for row in rows if str(row.get("workAnswerId")) == str(result)]
+        if not current or str(current[-1].get("status")) != "2":
+            return False
+        numbered = [int(row["id"]) for row in rows if str(row.get("id", "")).isdigit()]
+        latest = max(numbered, default=0)
+        if latest <= before:
             return False
         current = self._item(exam_id)
         params = {"courseId": current.get("courseId", ""), "classId": _value(current, "clazzId", "classId"),
@@ -232,60 +262,8 @@ class CxExamAPI:
         if item is None:
             raise ExamError("未知章节测验")
         rows = self._records(item)
-        if rows:
+        if any(str(row.get("status")) == "2" for row in rows):
             return "submitted"
-        if self._papers.get(str(item["id"]), {}).get("draft"):
+        if any(str(row.get("status")) == "0" for row in rows) or self._papers.get(str(item["id"]), {}).get("draft"):
             return "draft"
         return "not_started"
-
-
-class CxAnswerRunner(AnswerRunner):
-    """Reuse the proven runner while keeping cx.work captures and preview saves."""
-
-    def __init__(self, client, ai, output_dir=None, **kwargs):
-        super().__init__(client if isinstance(client, CxExamAPI) else CxExamAPI(client), ai,
-                         output_dir=output_dir, **kwargs)
-
-    def run_paper(self, course, item, category=None):
-        course = dict(course)
-        course.setdefault("id", "%s:%s" % (course.get("courseId", ""), _value(course, "clazzId", "classId")))
-        self.api._papers.setdefault(str(item["id"]), {"item": dict(item), "draft": False})
-        report = super().run_paper(course, item, category)
-        paper = self.api._papers.get(str(item["id"]), {})
-        raw = paper.get("raw") or []
-        if self.capture:
-            self.capture.update(parser="cx.work", questions=raw)
-        encrypted = [q for q in raw if q.get("error") == FONT_ERROR]
-        if encrypted:
-            findings = report.get("findings") or []
-            for index, finding in enumerate(findings):
-                raw_question = encrypted[min(index, len(encrypted) - 1)]
-                finding.update(code="paper_error", detail=FONT_ERROR, reason_key="font_decrypt_failed")
-                fixture = (finding.get("evidence") or {}).get("fixture")
-                if fixture:
-                    fixture.update(parser="cx.work", questions=[raw_question])
-            report.update(status="needs_review", message=FONT_ERROR, failure_class="adaptation",
-                          findings=findings, answers=None)
-            return report
-        for finding in report.get("findings") or []:
-            fixture = (finding.get("evidence") or {}).get("fixture")
-            if fixture:
-                fixture["parser"] = "cx.work"
-                qid = str(finding.get("question_id") or "")
-                match = next((q for q in raw if str(q["id"]) == qid), None)
-                if match is not None:
-                    fixture["questions"] = [match]
-                if finding.get("reason_key", "").startswith("ValueError") and match is not None:
-                    finding["reason_key"] = "qtype:%s" % match.get("typeId")
-                    finding["detail"] = "暂不支持题型 %s" % match.get("typeId")
-        if report.get("status") == "preview":
-            try:
-                self.api.submit({"examId": item["id"],
-                                 "taskExamProblemRecordList": [r["record"] for r in report["answers"]
-                                                               if r.get("record", {}).get("answer") != ""]},
-                                save_only=True)
-            except ExamError as exc:
-                report.update(status="error", message=str(exc), failure_class="eligibility")
-            else:
-                report.update(status="saved", message="答案已保存到学习通草稿，未自动交卷")
-        return report

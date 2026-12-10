@@ -778,12 +778,13 @@ C 的补充：作业页非预览模式有多个干扰的 `type` input，取名�
 **M2 章节测验（代码与离线测试已实现，真实账号协议仍待验证）**
 
 - 新增 `cx/exam_api.py`（§7.5 的 `AnswerRunner` 适配）、`cx/questions.py`（题型映射 `0/1/3`、选项原始顺序、字体解密硬失败、判断题多形态归一化）。
-- 修改：`web/platforms.py`（`answer: True`）、`web/courses.py`（仅发现章节卡片 `type=workid`）、`web/server.py::_answer()`（使用 `CxAnswerRunner`）。独立作业、考试、自测仍未接入，不能从其他入口打开。
+- 修改：`web/platforms.py`（`answer: True`）、`web/courses.py`（仅发现章节卡片 `type=workid`）、`web/server.py::_answer()`（`CxExamAPI` 接入共享 `AnswerRunner`；ZHS 仍使用 `ZHSAnswerRunner`）。独立作业、考试、自测仍未接入，不能从其他入口打开。
 - 接口约定：`paper()` 读 `/mooc-ans/api/work`；保存与提交分别使用 `pyFlag="1"` / `""`，每次只发一个写入 POST；保存成功后自动提交才允许最终交卷；最终写入超时后只读回查，绝不自动重发。
-- 保存返回 `saved`，不表示任务点完成；提交须经 `record-list` 的新作答次数和 `record-detail` 的「我的答案 / 正确答案」共同确认。回查区分 `submitted` / `draft` / 无法确认；无法确认保持 `submission_unknown`。
+- `workAnswerId` 是本轮表单身份，必须保留并用于回查匹配；多选按选项提交值去重排序后无分隔拼接，判断题写小写 `true` / `false`。原始题干 HTML 与纯文本同时保留，供媒体检测、上报和回放使用。
+- 保存返回 `saved`，不表示任务点完成；提交须由 `record-list` 中本轮 `workAnswerId` 的已提交状态、新作答次数和 `record-detail` 的「我的答案 / 正确答案」共同确认。回查区分 `submitted` / `draft` / 无法确认；登录页、未知记录页和缺少本轮记录都不能当成已交或空记录，无法确认保持 `submission_unknown`。
 - 非自动交卷也会把 AI 答案保存为学习通草稿；检测到 `.font-cxsecret` 时整卷在 AI 和任何写入之前停止，finding 为 `font_decrypt_failed`，本期没有字体还原实现。
 - 原始整卷捕获 parser 为 `cx.work`；`web/replay.py` 和 `core/observability/findings.py::FIXTURE_PARSERS` 已接入，未知题型、选项结构异常只上报，不猜答。首期不启用 MOOC 答案记忆。
-- 离线测试：`tests/test_cx_questions.py`、`tests/test_cx_exam_api.py`、`tests/test_cx_font_replay.py`、`tests/test_cx_answer_web.py`；脱敏 fixture 位于 `tests/fixtures/adaptation/cx-work-*.json`。假客户端与假 AI 经真实 `Studia._answer` 验证保存 / 自动交卷路径，全程不联网。
+- 离线测试：`tests/test_cx_questions.py`、`tests/test_cx_exam_api.py`、`tests/test_cx_font_replay.py`、`tests/test_cx_answer_web.py`、`tests/test_cx_m2_fixes.py`；脱敏 fixture 位于 `tests/fixtures/adaptation/cx-work-*.json`。假客户端与假 AI 经真实 `Studia._answer` 验证保存 / 自动交卷路径，全程不联网。
 - **未验证假设**：当前真实页面的题型编号、选项值 / 字母、隐藏表单字段、保存与提交响应、记录页文案、草稿回查和可重做语义均须真实账号核对；离线通过不代表平台已确认这些协议。独立作业 / 考试、字体还原、答案记忆仍不属于本期交付。
 
 **M3 考试与回放**
