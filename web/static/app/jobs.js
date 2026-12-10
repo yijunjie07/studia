@@ -12,13 +12,13 @@ import { courseTab, renderCourse, rereadPapers, stalePapers } from "./course.js"
 import { isAnswer, renderPlayer } from "./player.js";
 import { loadCourses, refreshState } from "./login.js";
 import { parseHash } from "./router.js";
-import { reportCount } from "./admin.js";
+import { adminCache, reportCount } from "./admin.js";
 
 /* ---------------------------------------------------------------- jobs */
 
-async function startJob(body) {
+async function startJob(body, url = "/api/jobs") {
   try {
-    const started = await api("/api/jobs", { method: "POST", body });
+    const started = await api(url, { method: "POST", body });
     if (started.id) state.focus = started.id;
     // Show it now; the stream's copy may come later (or already came, or the job already ended).
     const job = started.job;
@@ -259,11 +259,14 @@ function handleEvent(event) {
       state.lastDone = Object.assign({}, event, { shownAt: Date.now(), run });
       toast(`${event.title} · ${event.summary || STATE_WORD[event.state] || "结束"}`);
       finishUnits(event);
-      stalePapers(event.platform, event.course);
-      delete state.earned[key(event.platform, event.course)];
-      delete state.qaPosts[key(event.platform, event.course)];
-      delete state.qaRoom[key(event.platform, event.course)];
-      loadCourses(event.platform);
+      if (event.replay_of) delete adminCache.reports;  // a 回放 touched no course of this person's; its report says how it went
+      else {
+        stalePapers(event.platform, event.course);
+        delete state.earned[key(event.platform, event.course)];
+        delete state.qaPosts[key(event.platform, event.course)];
+        delete state.qaRoom[key(event.platform, event.course)];
+        loadCourses(event.platform);
+      }
       if (state.issueReport && event.issue_check?.items?.length
           && (session.mode !== "hosted" || event.issue_check.filed)) {
         queueIssueModal(event.issue_check);

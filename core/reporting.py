@@ -14,6 +14,8 @@ class ProgressEvent:
     unit: str = "项"
     completed: Optional[int] = None
     key: str = ""
+    failed: Optional[int] = None  # activity: how many failed / were skipped (completed: how many went through)
+    skipped: Optional[int] = None
 
 
 class Reporter:
@@ -49,6 +51,14 @@ class Reporter:
     def unit(self, key, name, state):
         """One learning unit changed state: running, done, skipped or failed."""
         self.emit("unit", name, status=state, key=key)
+
+    def activity(self, key, name, status, *, done=None, failed=None, skipped=None):
+        """How a course activity ended (key: discussion / evaluation), for the site's 时间线 and rerun checks."""
+        if self.callback is not None:
+            try:
+                self.callback(ProgressEvent("activity", str(name), None, status, "项", done, str(key), failed, skipped))
+            except Exception:
+                logging.getLogger(__name__).debug("Progress observer failed", exc_info=True)
 
 
 def child_thread_name(kind):

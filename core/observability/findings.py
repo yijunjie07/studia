@@ -42,6 +42,7 @@ EVIDENCE_KEYS = (
     "biz_code",
     "snapshot",
     "fixture",
+    "unit",
 )
 # Which parser replays evidence["fixture"] (tests/test_adaptation_fixtures.py): 智慧树共享课题目,
 # 智慧树考试/作业的单题, and one MOOC question (with its questionSubList, if any).
@@ -118,6 +119,12 @@ def normalize_evidence(raw: Any) -> Optional[dict]:
                 fx = normalize_fixture(val)
                 if fx:
                     clean["fixture"] = fx
+                continue
+            if key == "unit":
+                from core.observability.runs import normalize_unit_capture  # runs imports this module
+                unit = normalize_unit_capture(val)
+                if unit:
+                    clean["unit"] = unit
                 continue
             if key == "snapshot":
                 if val in ({}, []):
@@ -284,14 +291,21 @@ def build_issue_check(job: Any, *, findings: Any, course_meta: Optional[dict] = 
         items = _dedupe_findings(findings)
         if not items:
             return None
-        kept = 0
+        kept = {"fixture": 0, "unit": set()}
         for item in items:
             evidence = item.get("evidence")
             if isinstance(evidence, dict) and "fixture" in evidence:
-                if kept >= MAX_FIXTURES:
+                if kept["fixture"] >= MAX_FIXTURES:
                     del evidence["fixture"]
                 else:
-                    kept += 1
+                    kept["fixture"] += 1
+            if isinstance(evidence, dict) and "unit" in evidence:
+                # One node per kind of unit is enough to replay all of that kind (web/replay.py).
+                kind = (item.get("code"), item.get("kind"))
+                if kind in kept["unit"] or len(kept["unit"]) >= MAX_FIXTURES:
+                    del evidence["unit"]
+                else:
+                    kept["unit"].add(kind)
         job_dict = job if isinstance(job, dict) else {}
         meta = course_meta if isinstance(course_meta, dict) else {}
         platform = str(job_dict.get("platform") or "")

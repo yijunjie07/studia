@@ -10,6 +10,8 @@ import os
 import queue
 import re
 import secrets
+import shutil
+import tempfile
 import threading
 import time
 import webbrowser
@@ -28,6 +30,7 @@ from mooc.answer import AnswerRunner
 from core.api_client import RequestRateLimited
 from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.issue_check import build_issue_check, make_finding, should_report_failure
+from core.observability.runs import PAPER_DONE, build_run, trail_add, unit_add
 from mooc.oauth_login import oauth_login
 from core.settings import SettingsStore
 from core.task_capabilities import task_type_label
@@ -41,6 +44,7 @@ from web.login import PASSPORT_LAPSED, Login
 from web.platforms import PLATFORMS, Platform, course_features
 from web.preferences import Preferences
 from web.qa import Qa, answer_options, ask_texts
+from web import sandbox
 from mooc.memory import MoocAnswerMemory
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -54,6 +58,9 @@ LABEL = {"study": "自动学习", "review": "每日复习", "answer": "AI 答题
 # Jobs that play course content conflict with each other; answering is separate.
 # Answering the board and asking on it are separate lines, so drafting questions never waits out an answering run.
 GROUP = {"study": "learn", "review": "learn", "answer": "answer", "qa": "qa", "ask": "ask"}
+# 回放: an administrator's task that answers or studies what a「适配上报」kept, on a stand-in platform (web/sandbox.py).
+REPLAY_TITLE = {"answer": "回放 · AI 答题", "study": "回放 · 自动学习"}
+REPLAY_KEEP = 8  # finished study replays whose units the task page may still draw
 # How often the Zhihuishu sign-in centre is touched for everyone signed in (Studia.keep_passport). Its ticket
 # lapses two hours after last use, taking the Q&A board with it; touching it inside that window keeps it.
 KEEPALIVE = 50 * 60
@@ -98,7 +105,8 @@ class Studia:
     """All state behind the web UI; one running job at a time across platforms."""
 
     def __init__(self, store=None, oauth=oauth_login, *, reports_dir="ai_results", oauth_url=None, memory=None, mooc_memory=None,
-                 job_limit=None, zhs_parallel=None, answer_pace=None, issue_report=None, on_issue_check=None, peers=None, on_job=None):
+                 job_limit=None, zhs_parallel=None, answer_pace=None, issue_report=None, on_run=None, peers=None, on_job=None,
+                 on_replay=None, on_event=None):
         self.store = store or SettingsStore()
         self.token = secrets.token_urlsafe(24)
         self.lock = threading.RLock()
@@ -118,8 +126,15 @@ class Studia:
         # Hosted mode: the admin controls post-task issue checks & reporting site-wide; locally it is in 偏好.
         self.issue_report = issue_report or self.store.issue_report
         self.issue_report_locked = issue_report is not None
-        # Hosted mode: silently feed post-task adaptation findings into the site-wide radar.
-        self.on_issue_check = on_issue_check
+        # Hosted mode: every finished job goes to the site's 时间线 (on_run(check, run)), and its adaptation findings,
+        # if any (check), into「适配上报」; it returns whether the check was filed.
+        self.on_run = on_run
+        # Hosted mode: every member/administrator/timer action on the administrator-only 时间线.
+        self.on_event = on_event
+        # Hosted mode: how a 回放 went, for its report's timeline (on_replay(report_id, job_id, ok, note)); never on_run.
+        self.on_replay = on_replay
+        # ("platform", course id) -> the stand-in course of a study 回放, so the task page can draw its units.
+        self.sandboxes = {}
         # Hosted mode: questions other people on this site asked in the same class, answered first (Hub.peer_questions).
         self.peers = peers or (lambda course_id, recruit_id: [])
         self.on_job = on_job
@@ -157,10 +172,17 @@ class Studia:
             if line:
                 job["lines"].insert(0, line)
                 del job["lines"][60:]
+                # The whole run, in order, for a 适配上报 (the page's lines above keep only the latest 60).
+                trail_add(job, {"t": time.time(), "level": line.get("level", ""), "text": line.get("text", "")})
         if job is not None and event.get("type") == "progress":
             _track(job.setdefault("progress", {}), event)
             if event.get("kind") == "unit" and event.get("status") != "running":
                 self._mark_unit(job, event.get("key"), event.get("status"))
+                unit_add(job, event.get("name"), event.get("status"))  # for the site's 时间线
+            elif event.get("kind") == "activity":
+                job.setdefault("activities", []).append({
+                    "key": event.get("key"), "name": event.get("name"), "status": event.get("status"),
+                    "done": event.get("completed"), "failed": event.get("failed"), "skipped": event.get("skipped")})
         for subscriber in list(self.subscribers):
             try:
                 subscriber.put_nowait(event)
@@ -338,6 +360,21 @@ class Studia:
 
     # ------------------------------------------------------------ jobs
 
+    def _event(self, kind, job=None, *, by="", note="", platform=None):
+        """Best-effort structured action record; a broken timeline must not break the action."""
+        callback = getattr(self, "on_event", None)
+        if not callable(callback):
+            return
+        job = job or {}
+        event = {"kind": kind, "by": by, "platform": platform if platform is not None else job.get("platform", ""),
+                 "course_id": job.get("course", ""), "course_name": job.get("course_name", ""),
+                 "job_id": job.get("id", ""), "job_kind": job.get("kind", ""), "job_title": job.get("title", ""),
+                 "note": note}
+        try:
+            callback(event)
+        except Exception:
+            logger.exception("时间线事件记录失败")
+
     def start_job(self, body, *, minutes=None, resumes=0, paused=False, pause_at=None):
         platform = self.platform(str(body.get("platform", "")))
         kind = body.get("type")
@@ -357,11 +394,8 @@ class Studia:
                     ("学习习惯分", "每日复习") if kind == "review" else ("问答互动分", "刷问答区")))
         with self.lock:
             self._check_conflicts(platform.id, course_id, kind)
-            job = {"id": secrets.token_hex(4), "kind": kind, "title": LABEL[kind], "course": course_id,
-                   "platform": platform.id, "course_name": row.get("courseName") or "课程",
-                   "cancel": threading.Event(),
-                   "state": "queued", "summary": "", "started": time.time(), "ended": None, "lines": [], "progress": {},
-                   "resumes": resumes, "findings": [], "_course_meta": _course(platform.id, row, shares)}
+            job = _new_job(kind, LABEL[kind], platform.id, course_id, row.get("courseName") or "课程",
+                           resumes=resumes, _course_meta=_course(platform.id, row, shares))
             if resumes:
                 job["lines"].append({"text": "服务更新后自动继续", "level": "", "time": time.strftime("%H:%M")})
             if kind == "answer":
@@ -383,14 +417,59 @@ class Studia:
             else:
                 job["minutes"] = (REVIEW_MINUTES if minutes is None else minutes) if kind == "review" else 0
                 target = lambda: self._study(platform, row, job["minutes"], job)
-            self.jobs[job["id"]] = job
-            JOBS[job["id"]] = self
-            if paused:  # an administrator's pause, carried over a restart
-                job["state"] = "paused"
-            elif pause_at:  # a 定时暂停 set before a restart
-                self._arm(job, pause_at)
-            self._take_turn(job)
-            self._save()
+            self._enter(job, paused=paused, pause_at=pause_at)
+        result = self._go(job, target, platform)
+        if resumes or paused:
+            self._event("restart_resume", job, by="系统", note="paused" if paused else "")
+        elif not paused:
+            self._event("start", job)
+        return result
+
+    def start_replay(self, replay):
+        """回放 for an administrator: answer the papers (kind "answer") or study the units ("study") a「适配上报」
+        kept, as a task of their own, with the real runner on a stand-in platform (web/sandbox.py). replay:
+        {"report_id", "kind", "platform", "course_name", "papers" | "nodes"}. The task lines up and shows like any
+        other; how it went goes to the report (on_replay), never to the 时间线 or another report."""
+        kind, report_id = replay.get("kind"), str(replay.get("report_id") or "")
+        if kind not in REPLAY_TITLE or not report_id:
+            raise HttpError(400, "回放只能是答题或学习")
+        platform = self.platform(str(replay.get("platform") or ""))
+        course_id, course_name = "replay-%s" % report_id, replay.get("course_name") or "课程"
+        with self.lock:
+            self._check_conflicts(platform.id, course_id, kind)
+            job = _new_job(kind, REPLAY_TITLE[kind], platform.id, course_id, course_name, replay_of=report_id)
+            if kind == "answer":
+                exams = (sandbox.ZhsExams if platform.id == "zhs" else sandbox.MoocExams)(replay["papers"], course_name)
+                job["papers"] = [item["name"] for _, item, _ in exams.entries()]
+                target = lambda: self._answer_replay(platform, exams, job)
+            else:
+                course = sandbox.MoocCourse(replay["nodes"], course_name)
+                job.update(minutes=0, replay_units=len(course.nodes))
+                key = (platform.id, course_id)
+                self.sandboxes[key] = course
+                active = {key} | {(job["platform"], job["course"]) for job in self.jobs.values() if job.get("replay_of")}
+                finished = [saved for saved in self.sandboxes if saved not in active]
+                for stale in finished[:max(0, len(finished) - REPLAY_KEEP)]:
+                    self.sandboxes.pop(stale, None)
+                target = lambda: self._study_replay(course, job)
+            self._enter(job)
+        result = self._go(job, target, None)
+        self._event("start", job)
+        return result
+
+    def _enter(self, job, *, paused=False, pause_at=None):
+        """Put a new job in this person's line. Call with self.lock held."""
+        self.jobs[job["id"]] = job
+        JOBS[job["id"]] = self
+        if paused:  # an administrator's pause, carried over a restart
+            job["state"] = "paused"
+        elif pause_at:  # a 定时暂停 set before a restart
+            self._arm(job, pause_at)
+        self._take_turn(job)
+        self._save()
+
+    def _go(self, job, target, platform):
+        """Announce a job that just entered the line and start its thread."""
         public = _job_public(job)
         self.publish(dict(public, type="job"))
         threading.Thread(target=self._run_job, args=(job, target, platform), daemon=True,
@@ -412,13 +491,18 @@ class Studia:
                 raise HttpError(409, "智慧树同一账号同时只能播放一个视频，请等「%s」的%s结束"
                                 % (other["course_name"], other["title"]))
 
-    def stop_job(self, job_id=None):
+    def stop_job(self, job_id=None, who=""):
         """Stop one job, or every running job when no id is given."""
         with self.lock:
+            stopped = []
             for job in list(self.jobs.values()):
-                if job_id in (None, job["id"]):
+                if job_id in (None, job["id"]) and (not job["cancel"].is_set()
+                                                     or job.get("hold") in ("pause", "queue")):
                     job["hold"] = None  # a stop outranks a pause or a step aside on its way
                     job["cancel"].set()
+                    stopped.append(job)
+        for job in stopped:
+            self._event("stop", job, by=who)
         return {}
 
     # ------------------------------------------------------------ this person's line of jobs
@@ -448,6 +532,7 @@ class Studia:
                 job["hold"] = "pause"
                 job["cancel"].set()
         self._announce(job, note or "%s暂停了这个任务" % who)
+        self._event("pause", job, by=who)
         return {}
 
     def time_job(self, job_id, at, who=""):
@@ -471,6 +556,8 @@ class Studia:
                 text = "%s定时 %s 暂停" % (who, _hhmm(at))
             self._save()
         self._announce(job, text)
+        self._event("timer_off" if at is None else "timer", job, by=who,
+                    note="" if at is None else _hhmm(at))
         return {}
 
     def _arm(self, job, at):
@@ -502,7 +589,7 @@ class Studia:
                 return
             self._disarm(job)
         try:
-            self.pause_job(job_id, note="定时暂停（%s）" % _hhmm(at))
+            self.pause_job(job_id, who="定时", note="定时暂停（%s）" % _hhmm(at))
         except HttpError:  # it ended in the meantime
             pass
 
@@ -520,6 +607,7 @@ class Studia:
             self._take_turn(job)
             self._save()
         self._announce(job, "%s让这个任务继续，排在最后" % who)
+        self._event("continue", job, by=who)
         return {}
 
     def move_job(self, job_id, to=None, swap=None, who=""):
@@ -570,6 +658,7 @@ class Studia:
         for j in line:  # every place in line may have moved
             if other is None or j not in (job, other):
                 self.publish(dict(_job_public(j), type="job"))
+        self._event("move", job, by=who)
         return {}
 
     def _line(self):
@@ -700,16 +789,30 @@ class Studia:
                 self.courses.forget(platform, job["course"])
                 self.save_sessions(platform)
             check_enabled = self.issue_report() if callable(getattr(self, "issue_report", None)) else False
-            issue_check = None
-            if check_enabled and state not in ("stopped", "waiting"):
-                findings = list(job.get("findings") or ())
-                if state == "error" and not findings and not non_adaptation_error:
-                    findings.append(make_finding("job_error", name=title, kind=job.get("kind") or "", detail=summary))
-                issue_check = build_issue_check(
-                    dict(job, state=state, summary=summary),
-                    findings=findings,
-                    course_meta=job.get("_course_meta"),
-                )
+            issue_check = run = outcome = None
+            findings = list(job.get("findings") or ())
+            if state == "error" and not findings and not non_adaptation_error:
+                findings.append(make_finding("job_error", name=title, kind=job.get("kind") or "", detail=summary))
+            replay_of = job.get("replay_of")
+            on_run = getattr(self, "on_run", None)  # never let the run record keep a job from ending
+            if replay_of:
+                # A 回放 is the administrator trying a report's own data: it files nothing and is no member's run.
+                # It ends as how it went, so the task page says it too: done when it got through, else failed.
+                outcome = _replay_outcome(job, state, summary, findings)
+                if outcome is not None:
+                    summary = outcome[1]
+                    if state == "done" and not outcome[0]:
+                        state = "error"
+            else:
+                if check_enabled and state not in ("stopped", "waiting"):
+                    issue_check = build_issue_check(
+                        dict(job, state=state, summary=summary),
+                        findings=findings,
+                        course_meta=job.get("_course_meta"),
+                    )
+                if callable(on_run):
+                    run = build_run(dict(job, state=state, summary=summary, ended=time.time(),
+                                         findings=issue_check["items"] if issue_check else findings))
             with self.lock:
                 if self.closing and state == "stopped":
                     summary = INTERRUPTED
@@ -719,12 +822,21 @@ class Studia:
                     job["issue_check"] = issue_check
                 self._remember(job)
                 self.jobs.pop(job["id"], None)
+                # The history keeps the job; what was collected for the 时间线 and the report goes with the run.
+                for key in ("trail", "trail_cut", "captures", "unit_counts", "unit_states", "activities", "unfinished"):
+                    job.pop(key, None)
                 self._save()
-            if issue_check is not None and callable(self.on_issue_check):
+            on_replay = getattr(self, "on_replay", None)
+            if outcome is not None and callable(on_replay):
                 try:
-                    filed = bool(self.on_issue_check(dict(issue_check)))
+                    on_replay(replay_of, job["id"], *outcome)
                 except Exception:
-                    logger.debug("自动记录适配检查结果失败", exc_info=True)
+                    logger.warning("回放结果没有记下", exc_info=True)
+            if run is not None:
+                try:
+                    filed = bool(on_run(dict(issue_check) if issue_check is not None else None, run))
+                except Exception:
+                    logger.warning("任务记录或适配检查结果没有存下", exc_info=True)
                 else:
                     if filed:
                         with self.lock:
@@ -763,7 +875,9 @@ class Studia:
                    "minutes": max(0, j.get("minutes", 0) - (now - j["running_since"]) / 60 if j.get("running_since") else j.get("minutes", 0)),
                    "paused": j["state"] == "paused" or j.get("hold") == "pause", "pause_at": j.get("pause_at")}
                   # In queue order, so a restart starts them again in the order an administrator left them.
-                  for j in sorted(self.jobs.values(), key=lambda j: (j["state"] != "running", _order(j)))]
+                  # A 回放's stand-in platform lives in memory only: it is not started again.
+                  for j in sorted(self.jobs.values(), key=lambda j: (j["state"] != "running", _order(j)))
+                  if not j.get("replay_of")]
         data = {"stopped_at": stopped_at, "saved_at": now, "active": active,
                 "history": [_job_public(j) for j in self.history], "last": self.last}
         path = self._jobs_path()
@@ -797,7 +911,7 @@ class Studia:
         with self.lock:
             self._save(stopped_at=time.time())
             self.closing = True
-        self.stop_job()
+        self.stop_job(who="系统")
 
     def resume(self):
         """Start again the jobs a restart interrupted. Learning continues from the progress the platform
@@ -858,7 +972,8 @@ class Studia:
         """Put an ended job at the top of the history and note when its course last ran. Call with self.lock held."""
         self.history.insert(0, job)
         del self.history[HISTORY:]
-        self.last["%s:%s" % (job["platform"], job["course"])] = job["ended"]
+        if not job.get("replay_of"):  # a 回放's course is a stand-in, not one of this person's
+            self.last["%s:%s" % (job["platform"], job["course"])] = job["ended"]
 
     def _ai(self, cancel_message, timeout=0):
         """An AI client for the configured model. With a timeout, each call may take at least that long
@@ -893,7 +1008,19 @@ class Studia:
                 captcha_ai = kwargs["captcha_ai"] = AIClient(config)
         if minutes:
             kwargs["review_minutes"] = minutes
-        handler_type = spec["handler"]
+        try:
+            self._run_handler(spec["handler"], kwargs, job)
+        finally:
+            if ai is not None:
+                ai.session.close()
+            if captcha_ai is not None:
+                captcha_ai.session.close()
+        return "今日复习完成" if minutes else "学习完成"
+
+    @staticmethod
+    def _run_handler(handler_type, kwargs, job):
+        """Run one study handler (its constructor does the studying); what it found goes with the job, also when it
+        raises."""
         # Keep the partially initialized handler: constructors run the study and may raise.
         handler = handler_type.__new__(handler_type) if isinstance(handler_type, type) else None
         try:
@@ -908,11 +1035,35 @@ class Studia:
             findings = getattr(handler, "findings", None)
             if isinstance(findings, (list, tuple)) and findings:
                 job.setdefault("findings", []).extend(findings)
-            if ai is not None:
-                ai.session.close()
-            if captcha_ai is not None:
-                captcha_ai.session.close()
-        return "今日复习完成" if minutes else "学习完成"
+
+    def _study_replay(self, course, job):
+        """A study 回放: the real MOOC study code on the kept units. Discussions and the course rating are left out."""
+        self._run_handler(PLATFORMS["mooc"]["handler"], {
+            "client": course, "course_rows": [course.row], "on_progress": self.progress_of(job),
+            "cancel_event": job["cancel"], "max_workers": self.store.concurrency()["study"],
+            "mp3_duration": sandbox.no_download}, job)
+        return "学习完成"
+
+    def _answer_replay(self, platform, exams, job):
+        """An answering 回放: the real runner hands in every kept paper on the stand-in platform, answered by this
+        person's own model. Its reports and answer memory live in a scratch folder that goes with the task."""
+        cancel, on_progress = job["cancel"], self.progress_of(job)
+        ai = self._ai("请先在设置里添加 AI 模型")
+        scratch = Path(tempfile.mkdtemp(prefix="studia-replay-"))
+        try:
+            workers = self.store.concurrency()["ai"]
+            if platform.id == "zhs":
+                runner = ZHSAnswerRunner(exams, ai, auto_submit=True, on_progress=on_progress, cancel_event=cancel,
+                                         max_workers=workers, fast=True, sleep=sandbox.no_wait,
+                                         fetch_images=sandbox.no_images, memory=ZhsAnswerMemory(scratch / "zhs-answers.json"))
+            else:
+                runner = AnswerRunner(exams, ai, output_dir=scratch / "reports", auto_submit=True,
+                                      on_progress=on_progress, max_workers=workers, cancel_event=cancel,
+                                      memory=MoocAnswerMemory(scratch / "mooc-answers.json"))
+            return self._answer_papers(platform, runner, exams.entries(), ai, job)
+        finally:
+            ai.session.close()
+            shutil.rmtree(scratch, ignore_errors=True)
 
     def _answer(self, platform, selected, auto_submit, job):
         cancel, on_progress = job["cancel"], self.progress_of(job)
@@ -931,86 +1082,100 @@ class Studia:
                                       auto_submit=auto_submit, on_progress=on_progress, max_workers=workers,
                                       cancel_event=cancel,
                                       memory=self.mooc_memory or MoocAnswerMemory(Path(self.store.path).parent / "mooc-answers.json"))
-            names = [(item.get("name") if platform.id == "zhs" else paper_display_name(item)) or "试卷" for _, item, _ in selected]
-            # The papers up front, so the page can draw the whole answer sheet before the first one is done.
-            self.progress_event(job, "begin", "AI 答题", total=len(selected), unit="份试卷",
-                                papers=[{"id": _task_id(platform.id, item, category), "name": name}
-                                        for (_, item, category), name in zip(selected, names)])
-            done = 0
-            pname = platform.spec["name"]
-            course_name = job.get("course_name") or "未知课程"
-            for (course, item, category), name in zip(selected, names):
-                if cancel.is_set():
-                    break
-                if platform.id == "zyk":
-                    # The shared runner takes course["id"] as courseInfoId; a 资源库 row's id may be the enrollment.
-                    course = dict(course, id=course.get("courseInfoId") or course.get("id"))
-                try:
-                    result = runner.run_paper(course, item, category)
-                except (CaptchaRequired, StudyTimeLimit) as exc:
-                    logger.warning("答题受阻 · %s · 课程「%s」· 试卷「%s」· %s", pname, course_name, name, exc)
-                    self.progress_event(job, "result", name, status="waiting")
-                    raise
-                except TaskUnavailableError as exc:
-                    result = {"status": "skipped", "message": str(exc),
-                              "failure_class": getattr(exc, "failure_class", "") or "eligibility"}
-                except AIServiceError as exc:
-                    result = {"status": "ai_error", "message": str(exc), "stop_queue": True, "failure_class": "ai"}
-                except ExamError as exc:
-                    result = {"status": "error", "message": str(exc), "stop_queue": isinstance(exc, ExamServiceError)}
-                    if isinstance(exc, ExamServiceError):
-                        result["failure_class"] = "transient"
-                status = result["status"]
-                if status not in ("submitted", "saved", "preview"):
-                    log_paper = logger.error if status in ("error", "ai_error") else logger.warning
-                    log_paper("答题未完成 · %s · 课程「%s」· 试卷「%s」· 状态：%s · %s%s",
-                              pname, course_name, name, status, result.get("message") or "无详情",
-                              " · 类别：%s" % result["failure_class"] if result.get("failure_class") else "")
-                    # Only real gaps reach「适配上报」: deadlines, 503s, captchas and AI
-                    # trouble stay in the run log. A result without a class is a gap.
-                    if status not in ("ai_error", "waiting") and should_report_failure(result.get("failure_class")):
-                        code = ("paper_skipped" if status == "skipped"
-                                else "paper_unknown" if status == "submission_unknown"
-                                else "paper_error")
-                        kind_label = ("作业" if category == 1 else "考试") if platform.id == "zhs" else task_type_label(item, category)
-                        field_keys = (
-                            ("id", "examId", "categoryId", "typeId", "questionSettingMethod", "status", "answerCount",
-                             "minSubmitDuration")
-                            if platform.id in ("mooc", "zyk")
-                            else ("id", "answerCount", "frequency", "zhs")
-                        )
-                        fields = core.log.summarize_fields(item, keys=field_keys)
-                        runner_findings = [f for f in result.get("findings") or () if isinstance(f, dict)]
-                        if runner_findings:
-                            # The runner already split the paper by cause, each with its snapshot.
-                            job.setdefault("findings", []).extend(
-                                dict(f, code=f.get("code") or code, name=f.get("name") or name,
-                                     kind=f.get("kind") or kind_label, fields=f.get("fields") or fields)
-                                for f in runner_findings)
-                        else:
-                            job.setdefault("findings", []).append(make_finding(
-                                code,
-                                name=name,
-                                kind=kind_label,
-                                detail=result.get("message") or status,
-                                fields=fields,
-                            ))
-                if status == "ai_error":
-                    self.store.save_ai_health(ai.config, "error", result.get("message", "AI 服务失败"))
-                # Before the event: the page reads the papers again on a handed-in one, and must get its new score.
-                self.courses.forget(platform, job["course"])
-                self.progress_event(job, "result", name, status=status)
-                if result.get("message"):
-                    self.publish({"type": "log", "text": f"{name}：{result['message']}", "job": job["id"],
-                                  "level": "error" if status in ("error", "ai_error") else ""})
-                done += status in ("submitted", "saved", "preview")
-                # A paper skipped over an old unconfirmed submission sent nothing new: the rest still run.
-                if result.get("stop_queue") or (status in ("ai_error", "submission_unknown", "submitting", "paused")
-                                                and not result.get("reused")):
-                    break
-            return f"处理完成 {done}/{len(selected)} 份试卷"
+            return self._answer_papers(platform, runner, selected, ai, job)
         finally:
             ai.session.close()
+
+    def _answer_papers(self, platform, runner, selected, ai, job):
+        """Answer the selected papers one by one with runner, telling the page how each one went."""
+        cancel = job["cancel"]
+        names = [(item.get("name") if platform.id == "zhs" else paper_display_name(item)) or "试卷" for _, item, _ in selected]
+        # The papers up front, so the page can draw the whole answer sheet before the first one is done.
+        self.progress_event(job, "begin", "AI 答题", total=len(selected), unit="份试卷",
+                            papers=[{"id": _task_id(platform.id, item, category), "name": name}
+                                    for (_, item, category), name in zip(selected, names)])
+        done = 0
+        pname = platform.spec["name"]
+        course_name = job.get("course_name") or "未知课程"
+        for (course, item, category), name in zip(selected, names):
+            if cancel.is_set():
+                break
+            if platform.id == "zyk":
+                # The shared runner takes course["id"] as courseInfoId; a 资源库 row's id may be the enrollment.
+                course = dict(course, id=course.get("courseInfoId") or course.get("id"))
+            runner.capture = None
+            try:
+                result = runner.run_paper(course, item, category)
+            except (CaptchaRequired, StudyTimeLimit) as exc:
+                logger.warning("答题受阻 · %s · 课程「%s」· 试卷「%s」· %s", pname, course_name, name, exc)
+                self.progress_event(job, "result", name, status="waiting")
+                raise
+            except TaskUnavailableError as exc:
+                result = {"status": "skipped", "message": str(exc),
+                          "failure_class": getattr(exc, "failure_class", "") or "eligibility"}
+            except AIServiceError as exc:
+                result = {"status": "ai_error", "message": str(exc), "stop_queue": True, "failure_class": "ai"}
+            except ExamError as exc:
+                result = {"status": "error", "message": str(exc), "stop_queue": isinstance(exc, ExamServiceError)}
+                if isinstance(exc, ExamServiceError):
+                    result["failure_class"] = "transient"
+            status = result["status"]
+            if status not in ("submitted", "saved", "preview"):
+                log_paper = logger.error if status in ("error", "ai_error") else logger.warning
+                log_paper("答题未完成 · %s · 课程「%s」· 试卷「%s」· 状态：%s · %s%s",
+                          pname, course_name, name, status, result.get("message") or "无详情",
+                          " · 类别：%s" % result["failure_class"] if result.get("failure_class") else "")
+                # Only real gaps reach「适配上报」: deadlines, 503s, captchas and AI
+                # trouble stay in the run log. A result without a class is a gap.
+                if status not in ("ai_error", "waiting") and should_report_failure(result.get("failure_class")):
+                    code = ("paper_skipped" if status == "skipped"
+                            else "paper_unknown" if status == "submission_unknown"
+                            else "paper_error")
+                    kind_label = ("作业" if category == 1 else "考试") if platform.id == "zhs" else task_type_label(item, category)
+                    field_keys = (
+                        ("id", "examId", "categoryId", "typeId", "questionSettingMethod", "status", "answerCount",
+                         "minSubmitDuration")
+                        if platform.id in ("mooc", "zyk")
+                        else ("id", "answerCount", "frequency", "zhs")
+                    )
+                    fields = core.log.summarize_fields(item, keys=field_keys)
+                    capture = getattr(runner, "capture", None)
+                    if isinstance(capture, dict) and capture.get("questions"):
+                        # The whole paper goes with the report, so a fix can be replayed against all of it.
+                        job.setdefault("captures", []).append(dict(capture, name=name, kind=kind_label, status=status))
+                    runner_findings = [f for f in result.get("findings") or () if isinstance(f, dict)]
+                    if runner_findings:
+                        # The runner already split the paper by cause, each with its snapshot.
+                        job.setdefault("findings", []).extend(
+                            dict(f, code=f.get("code") or code, name=f.get("name") or name,
+                                 kind=f.get("kind") or kind_label, fields=f.get("fields") or fields)
+                            for f in runner_findings)
+                    else:
+                        job.setdefault("findings", []).append(make_finding(
+                            code,
+                            name=name,
+                            kind=kind_label,
+                            detail=result.get("message") or status,
+                            fields=fields,
+                        ))
+            if status == "ai_error":
+                self.store.save_ai_health(ai.config, "error", result.get("message", "AI 服务失败"))
+            if job.get("replay_of"):
+                if status not in PAPER_DONE:  # why it didn't get through, for the 回放's note
+                    job.setdefault("unfinished", []).append("「%s」%s" % (name, result.get("message") or status))
+            else:
+                # Before the event: the page reads the papers again on a handed-in one, and must get its new score.
+                self.courses.forget(platform, job["course"])
+            self.progress_event(job, "result", name, status=status)
+            if result.get("message"):
+                self.publish({"type": "log", "text": f"{name}：{result['message']}", "job": job["id"],
+                              "level": "error" if status in ("error", "ai_error") else ""})
+            done += status in ("submitted", "saved", "preview")
+            # A paper skipped over an old unconfirmed submission sent nothing new: the rest still run.
+            if result.get("stop_queue") or (status in ("ai_error", "submission_unknown", "submitting", "paused")
+                                            and not result.get("reused")):
+                break
+        return f"处理完成 {done}/{len(selected)} 份试卷"
 
     def issue_check_for(self, job_id):
         """Return the server-built sanitized post-task check for a recent job, or None."""
@@ -1097,6 +1262,8 @@ def _job_public(job):
     data = {key: job.get(key) for key in ("id", "kind", "title", "course", "course_name", "platform", "state",
                                       "summary", "started", "ended", "running_since", "lines", "progress", "hold",
                                       "pause_at")} | {"order": _order(job)}
+    if job.get("replay_of"):
+        data["replay_of"] = job["replay_of"]
     if job.get("issue_check") is not None:
         data["issue_check"] = job["issue_check"]
     return data
@@ -1104,6 +1271,47 @@ def _job_public(job):
 
 def _hhmm(at):
     return time.strftime("%H:%M", time.localtime(at))
+
+
+def _new_job(kind, title, pid, course_id, course_name, **extra):
+    return {"id": secrets.token_hex(4), "kind": kind, "title": title, "course": course_id, "platform": pid,
+            "course_name": course_name, "cancel": threading.Event(), "state": "queued", "summary": "",
+            "started": time.time(), "ended": None, "lines": [], "progress": {}, "resumes": 0, "findings": [], **extra}
+
+
+def _replay_outcome(job, state, summary, findings):
+    """How a finished 回放 went, for its report: (ok, one plain sentence), or None when it was stopped. It got
+    through when every kept paper was handed in (every kept unit handled) and the code found nothing it couldn't
+    read on the way: a stand-in platform takes anything, so a finding is what tells."""
+    if state == "stopped":
+        return None
+    failed = 0
+    if job.get("kind") == "answer":
+        results = ((job.get("progress") or {}).get("overall") or {}).get("results") or ()
+        total = len(job.get("papers") or ())
+        done = sum(1 for r in results if isinstance(r, dict) and r.get("status") in PAPER_DONE)
+        tally = "%d/%d 份试卷答完" % (done, total)
+    else:
+        total = job.get("replay_units") or 0
+        counts = job.get("unit_counts") or {}
+        done = (counts.get("done") or 0) + (counts.get("skipped") or 0)
+        failed = counts.get("failed") or 0
+        tally = "%d/%d 个资源处理完" % (done, total)
+    if state == "done" and not findings and not failed and total and done >= total:
+        return True, tally
+    found = [f for f in findings if isinstance(f, dict) and f.get("code") != "job_error"]
+    if state != "done":
+        note = summary or tally
+    elif found:
+        first = found[0]
+        # One paper: its finding already says which question; a unit or one of several papers needs its name.
+        named = job.get("kind") != "answer" or total > 1
+        note = ("「%s」" % first.get("name") if named and first.get("name") else "") + (first.get("detail") or first.get("label") or "")
+        if len(found) > 1:
+            note += " 等 %d 个问题" % len(found)
+    else:
+        note = next(iter(job.get("unfinished") or ()), "") or tally
+    return False, " ".join(str(note).split())[:120]
 
 
 def _order(job):

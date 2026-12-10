@@ -173,6 +173,7 @@ class ZHSHandler:
                                 "type_name": kind_label,
                                 "title": name,
                                 "snapshot": snapshot(row),
+                                "unit": {"parser": "zhs.course", "data": {"kind": kind_label}},
                             },
                         )
                     status = "skipped"
@@ -675,7 +676,8 @@ class ZHSHandler:
                     detail=rule.label or "该资源类型暂不支持自动完成",
                     fields=fields,
                     reason_key="resource:%s" % type_label,
-                    evidence=self._ai_resource_evidence(meta, rt, type_label, name),
+                    evidence=dict(self._ai_resource_evidence(meta, rt, type_label, name),
+                                  unit={"parser": "zhs.ai_unit", "data": {"detail": detail, "item": item}}),
                 )
             else:
                 self.progress.unit(key, name, "running")

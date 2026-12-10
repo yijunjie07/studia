@@ -224,7 +224,8 @@ class WorkflowTests(unittest.TestCase):
         self.ai.answer.return_value = {"answer": "A", "confidence": 0.95, "explanation": "说明"}
 
     def run_paper(self, submit=True):
-        runner = AnswerRunner(self.api, self.ai, self.temp.name, auto_submit=submit, output=Mock(), clock_factory=FakeClock)
+        runner = self.runner = AnswerRunner(self.api, self.ai, self.temp.name, auto_submit=submit, output=Mock(),
+                                            clock_factory=FakeClock)
         return runner.run_paper(self.course, self.item, 3)
 
     def test_complete_answers_submit_once_and_verify(self):
@@ -375,6 +376,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(ev["snapshot"]["typeId"], 12)
         self.assertEqual(ev["snapshot"]["token"], "[hidden]")
         self.assertNotIn("secret-tok-123", json.dumps(report, ensure_ascii=False))
+        # The whole paper stays with the runner for the report (redacted when it is filed), not in the report file.
+        self.assertEqual(self.runner.capture["parser"], "mooc")
+        self.assertEqual([q["id"] for q in self.runner.capture["questions"]][-1], "file-q")
+        self.assertNotIn("questions", report)
 
     def test_duplicate_reason_keys_deduplicate_and_ai_needs_review_not_adaptation(self):
         self.api.paper.return_value["questions"] = [

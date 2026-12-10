@@ -69,7 +69,7 @@ def course_units(client, course):
 
 
 class AIMoocHandler:
-    def __init__(self, jump_content: str = "", token: str = None, username: str = None, password: str = None, *, client=None, course_rows=None, on_progress=None, max_workers=1, cancel_event=None, activity_ai=None):
+    def __init__(self, jump_content: str = "", token: str = None, username: str = None, password: str = None, *, client=None, course_rows=None, on_progress=None, max_workers=1, cancel_event=None, activity_ai=None, mp3_duration=None):
         """初始化 API 客户端和日志"""
         # 跳过课程列表
         self.max_workers = validate_workers(max_workers)
@@ -83,6 +83,8 @@ class AIMoocHandler:
         # 根据是否提供token选择不同的初始化方式
         self.client = client if client is not None else AIMoocApi(token=token, username=username, password=password)
         self.course_rows = course_rows
+        # How long an audio unit plays (downloads the file); a 回放 (web/sandbox.py) passes one that doesn't.
+        self.mp3_duration = mp3_duration
 
         self.logging = Logger(__name__).get_log()
         self._current_course_name = "未知课程"
@@ -150,13 +152,17 @@ class AIMoocHandler:
             findings.append(item)
 
     @staticmethod
-    def _study_unit_evidence(file_type, resource_name, node):
-        return {
+    def _study_unit_evidence(file_type, resource_name, node, *, replay=False):
+        evidence = {
             "stage": "study_unit",
             "type_name": file_type,
             "title": resource_name,
             "snapshot": snapshot(node),
         }
+        if replay and isinstance(node, dict):
+            # A type the rules don't handle: the whole node, so the code running later can read it again.
+            evidence["unit"] = {"parser": "mooc.unit", "data": node}
+        return evidence
 
     def process_course(self, course: Dict[str, Any]) -> None:
         """处理单个课程"""
@@ -266,6 +272,7 @@ class AIMoocHandler:
         except Exception as error:
             self._course_failed = True
             self.logging.error("课程讨论/评价处理失败: %s", error)
+            self.progress.activity("discussion", "课程讨论", "failed")
             self._record_finding(
                 "activity_error",
                 name="课程讨论/评价",
@@ -287,6 +294,10 @@ class AIMoocHandler:
             course_name, summary["discussion_posted"], summary["discussion_skipped"],
             summary["discussion_failed"], label,
         )
+        self.progress.activity("discussion", "课程讨论", "failed" if summary["discussion_failed"] else "ok",
+                               done=summary["discussion_posted"], failed=summary["discussion_failed"],
+                               skipped=summary["discussion_skipped"])
+        self.progress.activity("evaluation", "课程评价", summary["evaluation"])
         if summary["discussion_failed"] > 0:
             self._record_finding(
                 "activity_error",
@@ -365,7 +376,7 @@ class AIMoocHandler:
                     detail=rule.label or "该节点类型暂无法展开或自动完成",
                     fields=node_fields,
                     reason_key="resource:%s" % (file_type or "unknown"),
-                    evidence=self._study_unit_evidence(file_type, resource_name, node),
+                    evidence=self._study_unit_evidence(file_type, resource_name, node, replay=True),
                 )
             return "skipped"
 
@@ -382,14 +393,14 @@ class AIMoocHandler:
                 detail=rule.label,
                 fields=node_fields,
                 reason_key="resource:%s" % (file_type or "unknown"),
-                evidence=self._study_unit_evidence(file_type, resource_name, node),
+                evidence=self._study_unit_evidence(file_type, resource_name, node, replay=True),
             )
 
         try:
             total_num = compute_study_total(
                 rule,
                 node,
-                mp3_duration=get_mp3_duration,
+                mp3_duration=getattr(self, "mp3_duration", None) or get_mp3_duration,
                 duration_parser=parse_duration,
             )
 

@@ -1,20 +1,413 @@
 // 管理后台: its lists (paged, filtered, searched) and the console page.
 import { $, ICON, esc, store } from "./base.js";
-import { ago, api, session, state, toast } from "./api.js";
+import { ago, api, go, session, state, toast } from "./api.js";
 import { INITIAL } from "./sidebar.js";
-import { EASE_IO, LABEL, applySpeed, demoSpeed, moves, page, scanned, setPage, setQuiet } from "./motion.js";
+import { EASE_IO, LABEL, STATE_WORD, applySpeed, demoSpeed, filled, moves, page, scanned, setPage, setQuiet } from "./motion.js";
 import { TOUCH } from "./units.js";
 import { VIEWS } from "./views.js";
 import { ISSUE_PILL, SHARE_LABEL } from "./account.js";
 import { formatIssueMarkdown, issueEvidenceHtml, issueEvidenceLine, snapshotJson } from "./issues.js";
 import { ADAPT_STATUS, shortTime } from "./adapt.js";
+import { startJob } from "./jobs.js";
 import {
   HEALTH, openDefaultModelModal, openLinuxdoModal, openSmtpModal, openUserLimitModal, openUserPasswordModal,
 } from "./settings.js";
 
 /* ---------------------------------------------------------------- views */
 
-const ADMIN_TABS = [["people", "用户"], ["invites", "邀请码"], ["reports", "适配上报"], ["oauth", "OAuth"], ["site", "站点"], ["logs", "日志"]];
+/* 适配上报: the runs kept with a report, each with its whole log, read when its card opens (they can be long).
+   A report's newest run is part of the key, so a run filed since is read again. */
+const reportRuns = new Map();  // report id -> { key, runs } | { key, promise } | { key, error }
+const runsKey = (r) => `${r.id}:${r.runs?.[0]?.id || ""}`;
+function loadRuns(r) {
+  const key = runsKey(r), have = reportRuns.get(r.id);
+  if (!r.runs?.length) return Promise.resolve([]);
+  if (have?.key === key && !have.error) return have.promise || Promise.resolve(have.runs);
+  const promise = api(`/api/admin/reports/${encodeURIComponent(r.id)}/runs`).then(
+    (data) => { reportRuns.set(r.id, { key, runs: data.runs || [] }); return data.runs || []; },
+    (error) => { reportRuns.set(r.id, { key, error: error.message }); return []; });
+  reportRuns.set(r.id, { key, promise });
+  return promise;
+}
+// How a report item is being checked (web/hosting.py report_checks), in the words used everywhere.
+const CHECK_WORD = {
+  "replay:pass": ["blue", "回放通过"], "replay:fail": ["wait", "回放未过"], "replay:again": ["red", "又出现"],
+  "rerun:pass": ["blue", "重跑通过"], "rerun:again": ["red", "又出现"], "rerun:wait": ["", "等重跑"],
+};
+const checkPill = (check) => {
+  const [cls, word] = CHECK_WORD[`${check?.how}:${check?.state}`] || [];
+  return word ? `<span class="pill ${cls}">${word}</span>` : "";
+};
+/* 时间线: one line through time, oldest on the left and 现在 at its right end. Evenly spaced, not to scale (a quiet
+   week would be all line). Everything that happened is a node: a dot on a stem with its time, who and what, and one
+   word, above and below the line by turns. Only what needs a look is coloured; the rest is plain graphite. */
+const TL_RANGES = [[1, "今天"], [7, "7 天"], [30, "30 天"]];
+// What an event comes to, as a colour (the legend and the 结果 filter use the same words).
+const TONE_WORD = { ok: "正常", warn: "有问题", err: "失败", pass: "通过", status: "状态变化" };
+const REPORT_EVENT = { found: ["warn", "发现问题"], regressed: ["err", "又出现"], replay_passed: ["pass", "回放通过"],
+  replay_ok: ["pass", "回放跑完了"], replay_failed: ["err", "回放没跑完"] };
+function toneOf(e) {
+  if (e.type === "action") return "ok";
+  if (e.type === "report") return REPORT_EVENT[e.event]?.[0] || "status";
+  if (e.state === "error" || e.checks?.fail?.length) return "err";
+  if (e.problems > 0) return "warn";
+  return e.checks?.pass?.length ? "pass" : "ok";
+}
+// The node's one word: what really happened (a run's is how it ended; a report's is its own event).
+function outcomeOf(e) {
+  if (e.type === "action") return actionWord(e);
+  if (e.type === "report") return REPORT_EVENT[e.event]?.[1] || `设为${ADAPT_STATUS[e.status]?.[1] || e.status}`;
+  return STATE_WORD[e.state] || e.state;
+}
+// What a person did, in a word or two; who did it for them leads the word.
+const ACTION_PLATFORM = { mooc: "职教云", zhs: "智慧树", zyk: "资源库" };
+const ACTION_WORD = { pause: "暂停", continue: "继续", timer_off: "取消定时暂停", move: "调整顺序", stop: "停止",
+  restart_resume: "服务重启后接着跑", signin: "登录 Studia" };
+function actionWord(e) {
+  const platform = ACTION_PLATFORM[e.platform] || "";
+  const title = e.kind === "start" ? e.job_title || LABEL[e.job_kind] || "任务" : "";
+  // 中英文之间留一个空格：开始 AI 答题, not 开始AI 答题.
+  const word = e.kind === "start" ? `开始${/^[A-Za-z0-9]/.test(title) ? " " : ""}${title}`
+    : e.kind === "timer" ? `定时 ${e.note || ""} 暂停`.replace(/\s+/g, " ")
+    : e.kind === "platform_login" ? `登录${platform}` : e.kind === "platform_logout" ? `退出${platform}`
+    // 带回时还暂停着的任务：note 是 "paused"，词要说清楚它现在是停着的。
+    : e.kind === "restart_resume" && e.note === "paused" ? "服务重启后带回（暂停中）"
+    : ACTION_WORD[e.kind] || "操作";
+  // 服务重启后接着跑 already says the service did it, so 系统 is not put in front of it.
+  const system = e.by === "系统" && e.kind === "restart_resume";
+  const by = system ? "" : e.by === "定时" || e.by === "系统" ? e.by : e.by ? "管理员" : "";
+  return `${by}${word}`;
+}
+// Who it belongs to: the member of a run or an action; the site itself for what it noticed; whoever moved a report by hand.
+const whoOf = (e) => (e.type === "run" || e.type === "action" ? e.username : REPORT_EVENT[e.event] ? "系统" : e.by || "管理员");
+// The label's second line: 成员 · 课程名 (a report is the site's own, so it keeps the course alone).
+const subjectOf = (e) => (e.type === "report" ? e.course_name || "" : [whoOf(e), e.course_name].filter(Boolean).join(" · "));
+// The line shown on hover: 成员 · 课程 · 任务 · 时间 · 结果 (a run adds what it found and how its checks went).
+function tipOf(e) {
+  const word = outcomeOf(e), run = e.type === "run";
+  const what = run ? e.job_title || LABEL[e.job_kind] || "任务" : e.type === "action" ? e.job_title : "适配上报";
+  const more = run ? [e.problems > 0 ? `${e.problems} 个问题` : "", e.checks?.fail?.length ? "又出现" : e.checks?.pass?.length ? "重跑通过" : ""] : [];
+  // The result word is said once: with a note it becomes 词：note.
+  const result = e.note && e.type !== "action" ? `${word}：${e.note}` : word;
+  return [whoOf(e), e.course_name, what, shortTime(e.at), result, ...more].filter(Boolean).join(" · ");
+}
+// What the search looks through: who, the course, the task, what it said, the node's word.
+const timelineText = (e) => [whoOf(e), e.course_name, e.job_title, e.summary, e.note, outcomeOf(e),
+  ...((e.story?.problems) || []).map((p) => `${p.label} ${p.name}`), ...((e.story?.papers) || []).map((p) => p.name)].join(" ").toLowerCase();
+// The filters: 结果 (what it came to; 操作 is everything a person did), 成员, 平台, 任务.
+function timelineFacets(events) {
+  return [
+    ["result", "结果", [...Object.entries(TONE_WORD).map(([k, name]) => [k, name, (e) => e.type !== "action" && toneOf(e) === k]),
+      ["action", "操作", (e) => e.type === "action"]]],
+    ["who", "成员", [...new Set(events.map(whoOf))].map((name) => [name, name, (e) => whoOf(e) === name])],
+    ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"], ["zyk", "资源库"]].map(([k, name]) => [k, name, (e) => e.platform === k])],
+    ["job", "任务", [["study", "自动学习", (e) => e.job_kind === "study"], ["answer", "AI 答题", (e) => e.job_kind === "answer"],
+      ["other", "其他", (e) => e.type === "run" && e.job_kind !== "study" && e.job_kind !== "answer"]]],
+  ];
+}
+const dayOf = (t) => new Date(t * 1000).toDateString();
+// Where a report stands now, read off the newest event about it (for a run that does not say so itself).
+function newestReportStatus(events) {
+  const newest = new Map();
+  for (const e of events) if (e.type === "report" && e.report_id && (!newest.has(e.report_id) || e.at >= newest.get(e.report_id).at)) newest.set(e.report_id, e);
+  return (id) => { const r = newest.get(id); return r ? (r.event === "found" ? "open" : r.status || "") : ""; };
+}
+// 适配进度 as a tiny state machine: 待处理 → 处理中 → 已修好, the steps reached inked; 不支持 is one plain capsule.
+const FSM_STEPS = ["open", "fixing", "resolved"];
+function fsmHtml(status) {
+  if (!ADAPT_STATUS[status]) return "";
+  const word = esc(ADAPT_STATUS[status][1]);
+  if (status === "ignored") return `<span class="tl_fsm off"><small>${word}</small></span>`;
+  const at = FSM_STEPS.indexOf(status);
+  return `<span class="tl_fsm" aria-label="适配进度：${word}">${FSM_STEPS.map((s, i) => `<i class="st-${s}${i <= at ? " on" : ""}"></i>`).join("")}<small>${word}</small></span>`;
+}
+/* 任务带: under the line, one thin bracket per task, from the node where it started to the node where it ended (or to
+   现在 while it is still going), with how long it took in the middle. Nodes are evenly spaced, so a bracket is as wide
+   as the nodes it spans; its x is read off the page once the nodes are laid out (layoutBands). */
+const BAND_ROWS = 6;
+const REPLAY_END = ["replay_ok", "replay_failed"];
+const jobOf = (e) => (e?.job_id ? String(e.job_id) : "");
+// Only a task's own moments carry its id: what a person did to it, its run, and a replay's end.
+const nodeJob = (e) => (e.type === "action" || e.type === "run" || (e.type === "report" && REPLAY_END.includes(e.event)) ? jobOf(e) : "");
+const hm = (t) => {
+  const d = new Date(t * 1000), two = (n) => String(n).padStart(2, "0");
+  return `${two(d.getHours())}:${two(d.getMinutes())}`;
+};
+// 不到 1 分钟 / N 分钟 / N 小时 M 分钟（整小时就只写「N 小时」）
+function spanWord(seconds) {
+  const s = Math.max(0, Math.floor(seconds)), m = Math.floor(s / 60);
+  if (s < 60) return "不到 1 分钟";
+  if (m < 60) return `${m} 分钟`;
+  const hours = Math.floor(m / 60), rest = m % 60;
+  return rest ? `${hours} 小时 ${rest} 分钟` : `${hours} 小时`;
+}
+/* rows: what is on the line. active: the tasks that have not ended yet. all: everything loaded for the range, so a
+   start node hidden by the search is told apart from one that began before the range. since: where the range on
+   screen begins (seconds), so a task with no start node can be told apart from one whose start event is simply
+   missing. Returns one band per task: where it runs (node index, "edge" for the left end, "now" for 现在), its
+   paused stretches, its word and its tip. */
+const secOf = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+function timelineBands(rows, { active = [], all = rows, now = Date.now() / 1000, since = null } = {}) {
+  const asc = [...rows].sort((a, b) => a.at - b.at);
+  const started = new Set();  // tasks whose start is among the events loaded, even if a filter hid it
+  for (const e of all || []) if (e.type === "action" && (e.kind === "start" || e.kind === "restart_resume") && jobOf(e)) started.add(jobOf(e));
+  const live = new Map((active || []).map((a) => [String(a.job_id), a]));
+  const jobs = new Map();
+  asc.forEach((e, i) => {
+    const id = nodeJob(e);
+    if (!id) return;
+    const job = jobs.get(id) || { id, from: -1, to: -1, startAt: null, endAt: null, end: null, head: null, acts: [] };
+    if (e.type === "action") {
+      job.acts.push({ kind: e.kind, at: e.at, i, e });
+      if ((e.kind === "start" || e.kind === "restart_resume") && job.from < 0) { job.from = i; job.startAt = e.at; job.head = e; }
+    } else if (job.to < 0) { job.to = i; job.endAt = e.at; job.end = e; }
+    jobs.set(id, job);
+  });
+  // A task still going may have no node on the line at all (it began before the range): it still gets a bracket.
+  for (const id of live.keys()) if (!jobs.has(id)) jobs.set(id, { id, from: -1, to: -1, startAt: null, endAt: null, end: null, head: null, acts: [] });
+  const bands = [];
+  for (const job of jobs.values()) {
+    const running = job.end ? null : live.get(job.id);
+    if (!job.end && !running) {
+      // A task that was stopped leaves nothing behind (a replay stopped midway: no run, no replay_ok/replay_failed).
+      // If its last action was the 停止, that is how it ended; otherwise nothing says how it did — draw nothing.
+      const last = job.acts[job.acts.length - 1];
+      if (last?.kind !== "stop") continue;
+      job.to = last.i; job.endAt = last.at; job.end = last.e;
+    }
+    if (job.from < 0 && started.has(job.id)) continue;  // its start node is only filtered out
+    // No start node on the line: only a task that really began before the range may be drawn from the left edge,
+    // and only when its run says when it began. Otherwise (it began inside the range, or nobody says when) nothing
+    // is drawn: a bracket from the edge would say it ran through the whole range. A task still going is left alone.
+    const began = job.from >= 0 || running ? null : secOf(job.end?.started);
+    if (job.from < 0 && !running && (began === null || since === null || !(began < since))) continue;
+    // A bracket drawn from the edge is timed by the run's own started/ended; one that starts at a node keeps its
+    // node's time.
+    const stopAt = job.end ? (job.from < 0 ? secOf(job.end.ended) ?? job.endAt : job.endAt) : now;
+    const startAt = job.from >= 0 ? job.startAt : began;
+    // Paused time: each pause up to the next continue, the last one up to the end.
+    const gaps = [];
+    let paused = 0, pausedSince = null;
+    for (const a of job.acts) {
+      if (a.kind === "pause" && pausedSince === null) pausedSince = a;
+      else if (a.kind === "continue" && pausedSince) { paused += a.at - pausedSince.at; gaps.push([pausedSince.i, a.i]); pausedSince = null; }
+    }
+    if (pausedSince) { paused += stopAt - pausedSince.at; gaps.push([pausedSince.i, job.to >= 0 ? job.to : "now"]); }
+    const took = startAt === null ? "" : spanWord(stopAt - startAt);
+    const state = running ? running.state : "";
+    const text = !running ? (took ? `${took}${paused > 0 ? `（暂停 ${spanWord(paused)}）` : ""}` : "")
+      : state === "queued" ? "排队中" : `${state === "paused" ? "已暂停" : "正在跑"}${took ? ` · ${took}` : ""}`;
+    const head = job.head || job.end || running;
+    const span = startAt === null ? "" : `${hm(startAt)}–${job.end ? hm(stopAt) : "现在"}`;
+    bands.push({
+      id: job.id, tone: job.end ? toneOf(job.end) : "ok", from: job.from < 0 ? "edge" : job.from, to: job.to < 0 ? "now" : job.to,
+      gaps, text, row: 0, tip: [head?.username || "", head?.course_name || "", span, text].filter(Boolean).join(" · "),
+    });
+  }
+  // Greedy rows: a band goes on the first row whose last band ended before it starts; past BAND_ROWS rows the rest
+  // keep their nodes and lose their bracket.
+  const last = asc.length, key = (v) => (v === "edge" ? -1 : v === "now" ? last : v);
+  bands.sort((a, b) => key(a.from) - key(b.from) || key(b.to) - key(a.to));
+  const ends = [];
+  for (const band of bands) {
+    const row = ends.findIndex((end) => end < key(band.from));
+    if (row >= 0) { band.row = row; ends[row] = key(band.to); }
+    else if (ends.length < BAND_ROWS) { band.row = ends.length; ends.push(key(band.to)); }
+    else band.drop = true;
+  }
+  return bands.filter((b) => !b.drop);
+}
+const bandHtml = (bands) => bands.map((b) => `<div class="tl_band ${b.tone}" style="--r:${b.row}" data-tl-job="${esc(b.id)}" data-from="${b.from}" data-to="${b.to}" tabindex="0" role="img" data-tl-tip="${esc(b.tip)}" aria-label="${esc(b.tip)}"><i class="tl_bar"></i>${b.from === "edge" ? "" : '<i class="tl_cap l"></i>'}<i class="tl_cap r"></i>${b.gaps.map(([g1, g2]) => `<i class="tl_gap" data-from="${g1}" data-to="${g2}"></i>`).join("")}<small>${esc(b.text)}</small></div>`).join("");
+/* rows: what the search and filters leave, newest first. reportOf: a course's report, for a run that checked it
+   without filing anything itself (a run carries report_id only when it filed). statusOf: a report's status, for a
+   run that does not carry report_status. opts: { active, all, now } for the task bands. */
+function timelineHtml(rows, reportOf, statusOf = newestReportStatus(rows), opts = {}) {
+  const asc = [...rows].sort((a, b) => a.at - b.at), last = asc[asc.length - 1], today = dayOf(Date.now() / 1000);
+  const bands = timelineBands(asc, opts), bandRows = bands.reduce((n, b) => Math.max(n, b.row + 1), 0);
+  const parts = [];
+  let day = "", turn = 0, i = -1;
+  for (const e of asc) {
+    i++;
+    if (dayOf(e.at) !== day) {
+      day = dayOf(e.at);
+      parts.push(`<span class="tl_day"><i></i><small>${day === today ? "今天" : shortTime(e.at).slice(0, 5)}</small></span>`);
+    }
+    const tone = toneOf(e), tip = tipOf(e), job = nodeJob(e);
+    // Anything about a report opens it; a plain run and an action just show their line.
+    const report = e.type === "action" ? "" : e.type === "report" ? e.report_id || "" : e.report_id || (e.checks ? reportOf(e) : "");
+    const fsm = e.type === "run" && e.report_id ? fsmHtml(typeof e.report_status === "string" ? e.report_status : statusOf(e.report_id)) : "";
+    parts.push(`<button type="button" class="tl_ms ${turn++ % 2 ? "down" : "up"} ${tone}${e === last ? " latest" : ""}" data-tl-tip="${esc(tip)}" aria-label="${esc(tip)}" data-tl-i="${i}"${job ? ` data-tl-job="${esc(job)}"` : ""}${
+      report ? ` data-timeline-report="${esc(report)}" data-course="${esc(e.course_name)}"` : ""}>
+      <span class="tl_label"><small>${shortTime(e.at)}</small><b>${esc(subjectOf(e))}</b><span class="tl_out"><em>${esc(outcomeOf(e))}</em>${fsm}</span></span><i class="tl_stem"></i><i class="tl_dot"></i></button>`);
+  }
+  return `<div class="tl" style="--rows:${bandRows}"><div class="tl_scroll"><div class="tl_track"><i class="tl_line"></i>${parts.join("")}<span class="tl_now"><i></i><small>现在</small></span><div class="tl_bands">${bandHtml(bands)}</div></div></div>
+    <div class="legend tl_legend">${["ok", "warn", "err", "pass"].map((k) => `<span><i class="tl_key ${k}"></i>${TONE_WORD[k]}</span>`).join("")}</div></div>`;
+}
+/* The brackets are placed once the nodes are on the page: x comes from where the nodes really sit. Every x the
+   brackets and their gaps point at is read once into a map first, then all the styles are written, so a long line
+   costs one layout instead of one per bracket. */
+function layoutBands(scroller) {
+  const track = $(".tl_track", scroller);
+  if (!track) return;
+  clearLit(scroller.closest?.(".tl") || scroller);  // the line was drawn anew: nothing is lit on it, nor dimmed
+  const base = track.getBoundingClientRect().left;
+  const middle = (el) => { const r = ($(".tl_dot", el) || el).getBoundingClientRect(); return r.left - base + r.width / 2; };
+  const nodes = new Map([...track.querySelectorAll("[data-tl-i]")].map((el) => [el.dataset.tlI, el]));
+  const nowDot = $(".tl_now i", track);
+  const bands = [...track.querySelectorAll(".tl_band")];
+  const keys = new Set(["edge", "now"]);
+  for (const band of bands) {
+    keys.add(band.dataset.from); keys.add(band.dataset.to);
+    for (const gap of band.querySelectorAll(".tl_gap")) { keys.add(gap.dataset.from); keys.add(gap.dataset.to); }
+  }
+  // Reads only from here to the end of this statement.
+  const x = new Map([...keys].map((key) => [key, key === "edge" ? 0 : key === "now" ? (nowDot ? middle(nowDot) : track.scrollWidth)
+    : (nodes.has(key) ? middle(nodes.get(key)) : null)]));
+  for (const band of bands) {
+    const a = x.get(band.dataset.from), b = x.get(band.dataset.to);
+    if (a === null || b === null || b <= a) { band.hidden = true; continue; }
+    band.hidden = false;
+    band.style.left = `${a}px`;
+    band.style.width = `${b - a}px`;
+    for (const gap of band.querySelectorAll(".tl_gap")) {
+      const g1 = x.get(gap.dataset.from), g2 = x.get(gap.dataset.to);
+      if (g1 === null || g2 === null || g2 <= g1) { gap.hidden = true; continue; }
+      gap.hidden = false;
+      gap.style.left = `${g1 - a}px`;
+      gap.style.width = `${g2 - g1}px`;
+    }
+  }
+  placeBandWords(scroller);
+}
+/* 括号上的字跟着可视区域走: the word sits in the middle of the part of its bracket that is on screen, so a long
+   bracket still says what it is while it is scrolled; when that part is too narrow for the word, the word hugs the
+   left end of it. Reads first, then writes, as in layoutBands. */
+function placeBandWords(scroller) {
+  const track = $(".tl_track", scroller);
+  if (!track) return;
+  const view = scroller.getBoundingClientRect(), reads = [];
+  for (const band of track.querySelectorAll(".tl_band")) {
+    const word = $("small", band);
+    if (band.hidden || !word) continue;
+    const r = band.getBoundingClientRect();
+    reads.push([word, r.left, r.right, word.getBoundingClientRect().width]);
+  }
+  for (const [word, left, right, width] of reads) {
+    const from = Math.max(left, view.left), to = Math.min(right, view.right);
+    if (to <= from) continue;  // off screen: it will be placed when it scrolls in
+    const x = Math.max(from, Math.min(to - width, (from + to) / 2 - width / 2));
+    word.style.left = `${x - left}px`;
+  }
+}
+// Lighting one task: all of its nodes and its bracket together, the rest of the line a little dimmer.
+let tlLit = "";
+function lightTimeline(jobId, root = $(".tl")) {
+  if (!root || jobId === tlLit) return;
+  tlLit = jobId;
+  root.classList.toggle("has_job", Boolean(jobId));
+  for (const el of root.querySelectorAll("[data-tl-job]")) el.classList.toggle("tl_on", Boolean(jobId) && el.dataset.tlJob === jobId);
+}
+// The line was drawn anew: nothing is lit on it yet, so the dimming goes too (lightTimeline("") alone would be
+// turned away as "already lit nothing").
+function clearLit(root = $(".tl")) {
+  tlLit = "";
+  if (!root) return;
+  root.classList.remove("has_job");
+  for (const el of root.querySelectorAll("[data-tl-job]")) el.classList.remove("tl_on");
+}
+// A burst of resizes or scrolls costs one layout: they wait for the next frame.
+let tlFrame = 0;
+function nextFrame(fn) {
+  if (tlFrame) return;
+  tlFrame = requestAnimationFrame(() => { tlFrame = 0; fn(); });
+}
+addEventListener("resize", () => nextFrame(() => { const scroller = $(".tl_scroll"); if (scroller) layoutBands(scroller); }));
+document.addEventListener("scroll", (event) => {
+  if (event.target?.closest?.(".tl_scroll")) nextFrame(() => { const scroller = $(".tl_scroll"); if (scroller) placeBandWords(scroller); });
+}, true);
+/* Drawn in like the rest of Studia: the line is swept out left to right across what is in view, and each node in
+   view is inked as it passes (its dot pressed in, the stem drawn, the label filled from the left). Hundreds of
+   nodes stay cheap: only the ones on screen are animated, the rest are simply there. */
+function drawTimeline(scroller, delay) {
+  const box = scroller.getBoundingClientRect(), span = 640, line = $(".tl_line", scroller);
+  if (line) {
+    line.style.transformOrigin = `${scroller.scrollLeft - line.offsetLeft}px 50%`;
+    moves(line, [{ transform: "scaleX(0)" }, { transform: "none" }], { duration: span + 260, easing: EASE_IO, delay, fill: "backwards" });
+  }
+  const press = [{ transform: "scale(0)" }, { transform: "none" }], drawn = [{ transform: "scaleY(0)" }, { transform: "none" }];
+  const ink = (el, frames, options) => el && moves(el, frames, { duration: 420, easing: EASE_IO, fill: "backwards", ...options });
+  for (const el of scroller.querySelectorAll(".tl_day, .tl_ms, .tl_now")) {
+    const x = (el.getBoundingClientRect().left - box.left) / box.width;
+    if (x < -0.1 || x > 1) continue;
+    const at = delay + Math.max(0, x) * span;
+    if (el.matches(".tl_day")) ink(el.querySelector("i"), drawn, { delay: at });
+    else ink(el.querySelector(".tl_dot") || el.querySelector("i"), press, { delay: at });
+    ink(el.querySelector(".tl_stem"), drawn, { delay: at + 70 });
+    ink(el.querySelector(".tl_label") || el.querySelector("small"), filled(-1), { duration: 480, delay: at + 120 });
+  }
+  // A bracket is drawn from left to right, its caps and its word following.
+  for (const el of scroller.querySelectorAll(".tl_band")) {
+    const x = (el.getBoundingClientRect().left - box.left) / box.width;
+    if (x < -0.1 || x > 1) continue;
+    const at = delay + Math.max(0, x) * span + 120;
+    ink(el.querySelector(".tl_bar"), [{ transform: "scaleX(0)" }, { transform: "none" }], { duration: 520, delay: at });
+    for (const cap of el.querySelectorAll(".tl_cap")) ink(cap, drawn, { delay: at + 80 });
+    ink(el.querySelector("small"), filled(-1), { duration: 480, delay: at + 200 });
+  }
+}
+// Hovering or focusing a dot or a milestone shows its one line, on the far side of the line from the label.
+const tlTip = document.body.appendChild(Object.assign(document.createElement("div"), { className: "tip tl_tip" }));
+tlTip.setAttribute("aria-hidden", "true");
+function showTlTip(el) {
+  if (!el?.dataset.tlTip) { tlTip.classList.remove("show"); return; }
+  const [head, ...rest] = el.dataset.tlTip.split(" · ");
+  tlTip.innerHTML = `<b>${esc(head)}</b>${rest.length ? ` · ${esc(rest.join(" · "))}` : ""}`;
+  const r = ($(".tl_dot", el) || el).getBoundingClientRect(), above = el.matches(".tl_ms.down");
+  tlTip.style.left = `${Math.max(8, Math.min(innerWidth - tlTip.offsetWidth - 8, r.left + r.width / 2 - 16))}px`;
+  tlTip.style.top = `${above ? r.top - tlTip.offsetHeight - 10 : r.bottom + 10}px`;
+  tlTip.classList.add("show");
+}
+const tlJobOf = (event) => event.target.closest?.("[data-tl-job]")?.dataset.tlJob || "";
+document.addEventListener("mouseover", (event) => { showTlTip(event.target.closest?.("[data-tl-tip]")); lightTimeline(tlJobOf(event)); });
+document.addEventListener("focusin", (event) => { showTlTip(event.target.closest?.("[data-tl-tip]")); lightTimeline(tlJobOf(event)); });
+document.addEventListener("focusout", () => { tlTip.classList.remove("show"); lightTimeline(""); });
+document.addEventListener("scroll", () => tlTip.classList.remove("show"), true);
+addEventListener("hashchange", () => tlTip.classList.remove("show"));
+let tlDraw = false;  // the range just changed: draw the line in again
+// "13:14:05": the lines of one run sit within a day.
+const clock = (t) => {
+  const d = new Date(t * 1000), two = (n) => String(n).padStart(2, "0");
+  return `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+};
+// A run's lines in order; where a long run had its middle dropped, a line says how many.
+function trailRows(run) {
+  const rows = (run.trail || []).map((l) => ({ time: l.t ? clock(l.t) : "", level: l.level, text: l.text }));
+  if (run.cut) rows.splice(run.cut_at || 60, 0, { time: "", level: "", text: `… 中间省略 ${run.cut} 行` });
+  return rows;
+}
+function runMarkdown(runs) {
+  const run = runs?.[0];
+  if (!run?.trail?.length) return "";
+  const head = [run.username, shortTime(run.started || run.at), run.job_title, STATE_WORD[run.state] || run.state].filter(Boolean).join(" · ");
+  return `\n\n#### 最近一次运行（${head}）\n${trailRows(run).map((l) => `- ${l.time ? `[${l.time}] ` : ""}${l.text}`).join("\n")}`;
+}
+function replayMarkdown(replay) {
+  if (!replay?.papers?.length) return "";
+  return `\n\n#### 题目回放（当前代码）\n${replay.papers.map((p) => `- ${p.name}${p.kind ? `（${p.kind}）` : ""}：${p.ok}/${p.total} 题能解析${
+    (p.failed || []).length ? "；" + p.failed.slice(0, 10).map((f) => `第 ${f.no} 题 ${f.error}`).join("；") : ""}`).join("\n")}`;
+}
+// Safari lets a page write the clipboard only during the click: hand it the text while it is still being read.
+function copyText(text) {
+  if (window.ClipboardItem && navigator.clipboard?.write) {
+    try {
+      return navigator.clipboard.write([new ClipboardItem({ "text/plain": text.then((t) => new Blob([t], { type: "text/plain" })) })])
+        .catch(() => text.then((t) => navigator.clipboard.writeText(t)));
+    } catch { /* an older ClipboardItem without promises: write it once read */ }
+  }
+  return text.then((t) => navigator.clipboard.writeText(t));
+}
+
+const ADMIN_TABS = [["people", "用户"], ["timeline", "时间线"], ["invites", "邀请码"], ["reports", "适配上报"], ["oauth", "OAuth"], ["site", "站点"], ["logs", "日志"]];
 /* 用户 and 邀请码 grow with the site, so each is a list that pages, filters and searches. What a list is
    showing stays while the console is open; the page size is remembered in the browser. */
 const PAGE_SIZES = [10, 20, 50, 100];
@@ -113,7 +506,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
       setQuiet(false);
     }
   }
-  const need = { people: ["users"], invites: ["invites", "users"], reports: ["reports"], oauth: ["settings"], site: ["settings", "memory"], logs: [] }[tab];
+  const need = { people: ["users"], timeline: ["timeline"], invites: ["invites", "users"], reports: ["reports"], oauth: ["settings"], site: ["settings", "memory"], logs: [] }[tab];
   let data;
   // "local": the same lists drawn again (a search, a filter, another page), without reading them again.
   if (refresh === "local" && adminData?.tab === tab) data = adminData.data;
@@ -176,6 +569,27 @@ async function adminView(refresh = false, tab = state.adminTab) {
       <div class="models">${pageOf("invites", rows).map(inviteRow).join("")
         || `<div class="model plain"><span class="m1"><small class="sans">${invites.length ? "没有符合条件的邀请码" : "还没有邀请码"}</small></span></div>`}</div>
       ${pagerHtml("invites", rows.length, "个")}`;
+  } else if (tab === "timeline") {
+    const list = adminList("timeline"), q = list.q.trim().toLowerCase();
+    // A run that filed a report and the report's 发现问题 / 又出现 are one moment: the run's milestone says it once.
+    const filed = new Map();
+    for (const e of data.timeline?.events || []) if (e.type === "run" && e.report_id) filed.set(e.report_id, [...(filed.get(e.report_id) || []), e.at]);
+    const events = (data.timeline?.events || []).filter((e) => !(e.type === "report" && ["found", "regressed"].includes(e.event)
+      && filed.get(e.report_id)?.some((at) => Math.abs(at - e.at) < 120)));
+    const days = TL_RANGES.some(([n]) => n === state.timelineRange) ? state.timelineRange : 7;
+    const from = new Date(); from.setHours(0, 0, 0, 0); from.setDate(from.getDate() - (days - 1));
+    const FACETS = timelineFacets(events);
+    const found = events.filter((e) => e.at >= from.getTime() / 1000 && (!q || timelineText(e).includes(q)));
+    const { rows, counts } = facetFilter("timeline", found, FACETS);
+    const reports = new Map(events.filter((e) => e.report_id).map((e) => [`${e.platform}|${e.course_id}`, e.report_id]));
+    const range = `<div class="tabs seg tl_range" role="radiogroup" aria-label="时间范围">${TL_RANGES.map(([n, word]) =>
+      `<button class="tab" role="radio" aria-checked="${n === days}" data-tl-range="${n}">${word}</button>`).join("")}</div>`;
+    const filtered = q || Object.values(list.facets).some((v) => v?.length);
+    body = `${listTools("timeline", "搜索成员或课程", FACETS, counts, range)}
+      ${rows.length ? timelineHtml(rows, (e) => reports.get(`${e.platform}|${e.course_id}`) || "", newestReportStatus(data.timeline?.events || []),
+        { active: data.timeline?.active || [], all: found, since: from.getTime() / 1000 })
+        : `<div class="models"><div class="model plain"><span class="m1"><small class="sans">${!events.length ? `最近 ${data.timeline?.days || 30} 天没有记录`
+          : filtered ? "没有符合条件的记录" : "这段时间没有记录"}</small></span></div></div>`}`;
   } else if (tab === "reports") {
     const list = adminList("reports"), q = list.q.trim().toLowerCase();
     const reports = data.reports?.reports || [];
@@ -220,7 +634,6 @@ async function adminView(refresh = false, tab = state.adminTab) {
     const reportDetail = (r) => {
       const p = r.payload || {};
       const items = p.items || [];
-      const logs = p.logs || [];
       const shares = p.shares ? Object.entries(p.shares).filter(([, v]) => v > 0).map(([k, v]) => `${SHARE_LABEL[k] || k} ${v} 分`).join(" · ") : "";
       const metaLine = [
         `平台：${PLAT_NAME[r.platform] || r.platform}`,
@@ -229,8 +642,19 @@ async function adminView(refresh = false, tab = state.adminTab) {
         p.progress != null ? `进度：${p.progress}%` : "",
         shares ? `考核：${shares}` : "",
       ].filter(Boolean).join(" · ");
-      const timeline = (r.timeline || []).map((e) =>
-        `${e.event === "regressed" ? "又出现" : TIMELINE_WORD[e.status] || e.status} ${shortTime(e.at)}`).join(" → ");
+      // 回放: run what the report kept (its papers, its unknown units) as the admin's own task, on a stand-in platform;
+      // the line says what there is and how the latest 回放 went (web/hosting.py start_replay, record_replay).
+      const can = r.replayable || {}, kept = r.replay?.papers?.length;
+      const last = [...(r.timeline || [])].reverse().find((e) => e.event === "replay_ok" || e.event === "replay_failed");
+      const what = [can.answer ? `${can.answer} 份试卷` : "", can.study ? `${can.study} 个资源` : ""].filter(Boolean).join(" · ");
+      const replayHtml = can.answer || can.study || kept ? `<div class="report_subhead report_subhead_bar">回放<span class="grow"></span>
+          ${can.answer ? `<button class="btn small" data-replay-kind="answer" data-replay-report="${esc(r.id)}">回放答题</button>` : ""}
+          ${can.study ? `<button class="btn small" data-replay-kind="study" data-replay-report="${esc(r.id)}">回放学习</button>` : ""}
+          ${kept ? `<button class="btn small" data-report-questions="${esc(r.id)}">下载题目</button>` : ""}</div>
+        <div class="report_people"><div class="report_person"><span class="sub">${esc(what || "存下的题目还不能回放")}</span>
+          ${last ? `<span class="grow"></span><span class="when">${ago(last.at)}</span>
+            <span class="pill ${last.event === "replay_ok" ? "blue" : "wait"}">${last.event === "replay_ok" ? "跑完了" : "没跑完"}</span>
+            ${last.note ? `<span class="report_fail">${esc(last.note)}</span>` : ""}` : ""}</div></div>` : "";
       const memberNote = r.status === "ignored" ? [...(r.timeline || [])].reverse().find((e) => e.status === "ignored")?.note || "" : "";
       const noteForm = state.reportNote === r.id ? `<form class="report_note" data-report-note="${esc(r.id)}">
           <input class="row_input" name="note" maxlength="120" required autocomplete="off" value="${esc(memberNote)}"
@@ -239,22 +663,20 @@ async function adminView(refresh = false, tab = state.adminTab) {
           <button type="button" class="btn small" data-report-note-cancel>取消</button></form>`
         : memberNote ? `<p class="report_member_note">给成员的说明：${esc(memberNote)}<button class="link" data-report-note-edit="${esc(r.id)}">修改</button></p>` : "";
       return `<div class="report_detail" data-report-detail="${esc(r.id)}">
-        <div class="report_meta">${esc(metaLine)}</div>
-        ${timeline ? `<div class="report_meta">${esc(timeline)}</div>` : ""}
+        <div class="report_meta">${esc(metaLine)}<button class="link report_timeline_link" data-timeline-course="${esc(r.course_name)}">看这门课的时间线</button></div>
         <div class="report_subhead">问题（${items.length}）</div>
         <div class="issue_list">${items.map((it, i) => `<div class="issue_item">
           <div class="issue_item_head"><span class="pill ${ISSUE_PILL[it.bucket] || ""}">${esc(it.label || it.code)}</span>
-            <b>${esc(it.name || "未命名")}</b>${it.kind ? `<code class="issue_kind">${esc(it.kind)}</code>` : ""}</div>
+            <b>${esc(it.name || "未命名")}</b>${it.kind ? `<code class="issue_kind">${esc(it.kind)}</code>` : ""}
+            <span class="grow"></span>${checkPill(it.check)}</div>
           ${it.detail ? `<p class="issue_desc">${esc(it.detail)}</p>` : ""}
           ${it.fields ? `<code class="issue_fields">${esc(it.fields)}</code>` : ""}
           ${issueEvidenceHtml(it.evidence, `${r.id}:${i}`)}</div>`).join("") || '<p class="issue_desc">无条目明细</p>'}</div>
+        ${replayHtml}
         ${(r.reporters || []).length ? `<div class="report_subhead">成员（${r.reporter_count} 人 · ${r.report_count} 次）</div>
           <div class="report_people">${r.reporters.slice(0, 10).map((u) => `<div class="report_person"><b>${esc(u.username)}</b>
             ${u.count > 1 ? `<span class="when">${u.count} 次</span>` : ""}
             <span class="when">${u.at ? ago(u.at) : ""}</span>${u.note ? `<span class="report_note">${esc(u.note)}</span>` : ""}</div>`).join("")}</div>` : ""}
-        ${logs.length ? `<div class="report_subhead">日志</div>
-          <div class="report_logs">${logs.slice(0, 12).map((l) => `<div class="line ${l.level === "error" ? "err" : l.level === "warn" ? "warn" : ""}">
-            <time>${esc(l.time || "")}</time><span class="lv"></span><span class="msg">${esc(l.text || "")}</span></div>`).join("")}</div>` : ""}
         ${noteForm}
         <div class="report_actions">
           <div class="tabs seg report_status" role="radiogroup" aria-label="处理状态">${["open", "fixing", "resolved", "ignored"].map((k) =>
@@ -270,7 +692,8 @@ async function adminView(refresh = false, tab = state.adminTab) {
       return `<div class="report_entry ${open ? "open" : ""}" data-key="${esc(r.id)}">
         <div class="model report_row">
           <span class="plat ${esc(r.platform)}">${INITIAL[r.platform] || "?"}</span>
-          <span class="m1"><b>${esc(r.course_name)}</b><span class="pill ${pillCls}">${pillWord}</span><span class="pill">${r.reporter_count} 人 · ${r.report_count} 次</span>
+          <span class="m1"><b>${esc(r.course_name)}</b><span class="pill ${pillCls}">${pillWord}</span>${r.verified && (r.status === "open" || r.status === "fixing")
+            ? '<span class="pill blue">验证通过</span>' : ""}<span class="pill">${r.reporter_count} 人 · ${r.report_count} 次</span>
             <small class="sans">${esc(r.headline)} · ${esc(LABEL[r.job_kind] || r.job_kind)}${r.course_type ? ` · ${esc(r.course_type)}` : ""} · ${ago(r.updated)}</small></span>
           <span class="row_btns">
             <button class="btn small" data-report-expand="${esc(r.id)}" aria-expanded="${open}">${open ? "收起" : "详情"}</button>
@@ -392,9 +815,18 @@ async function adminView(refresh = false, tab = state.adminTab) {
           <label>类型 <select name="log_kind"><option value="app">运行日志</option><option value="audit">操作记录</option></select></label></span>
         <span class="row_btns"><button class="btn small primary" data-export-logs>导出</button></span></div></div>`;
   }
+  // 时间线 opens on its newest end, and stays there as runs arrive unless it was scrolled back to look at older ones.
+  const shown = $(".tl_scroll", page), atEnd = !shown || shown.scrollLeft + shown.clientWidth >= shown.scrollWidth - 8;
   setQuiet(!(cached && !inConsole));  // cached lists on arrival get the page's entrance
   setPage(adminHead(tab) + body);
   setQuiet(false);
+  const scroller = tab === "timeline" && $(".tl_scroll", page);
+  if (scroller) {
+    if (refresh !== true || atEnd) scroller.scrollLeft = scroller.scrollWidth;
+    layoutBands(scroller);
+    if (!refresh || tlDraw) drawTimeline(scroller, refresh ? 0 : 240);  // arriving: after the page's own sweep has begun
+  }
+  tlDraw = false;
   if (cached) VIEWS.admin(true, tab);  // then read them anew; what changed patches in
   const act = async (path, payload, message) => {
     try { await api(path, { method: "POST", body: payload || {} }); toast(message); VIEWS.admin(true, tab); } catch (e) { toast(e.message); }
@@ -493,12 +925,54 @@ async function adminView(refresh = false, tab = state.adminTab) {
       }
     });
   });
+  // 时间线: a node that needs a look opens its report; a plain one shows its line; the range switch draws the line again, its thumb gliding over.
+  on("[data-timeline-report]", (el) => {
+    const list = adminList("reports");
+    Object.assign(list, { q: el.dataset.course || "", page: 1, facets: {}, open: null });
+    state.reportOpen = el.dataset.timelineReport;
+    go("#/admin/reports");
+  });
+  on(".tl_ms:not([data-timeline-report])", (el) => showTlTip(el));
+  on(".tl_band", (el) => showTlTip(el));
+  on("[data-tl-range]", (el) => {
+    if (el.getAttribute("aria-checked") === "true") return;
+    const was = $('.tl_range [aria-checked="true"]', page)?.getBoundingClientRect();
+    state.timelineRange = Number(el.dataset.tlRange);
+    tlDraw = true;
+    redraw().then(() => {
+      const on = $('.tl_range [aria-checked="true"]', page), now = on?.getBoundingClientRect();
+      if (!was || !now) return;
+      try {
+        moves(on, [{ transform: `translateX(${was.left - now.left}px) scaleX(${was.width / now.width})` }, { transform: "none" }],
+          { pseudoElement: "::before", duration: 520, easing: EASE_IO });
+      } catch { /* no pseudo-element animations: the thumb just moves */ }
+    });
+  });
+  // 适配上报's「看这门课的时间线」: everything kept about that course.
+  on("[data-timeline-course]", (el) => {
+    Object.assign(adminList("timeline"), { q: el.dataset.timelineCourse, page: 1, facets: {}, open: null });
+    state.timelineRange = 30;
+    go("#/admin/timeline");
+  });
+  // 回放: the task starts in the admin's own line; the task page shows it running.
+  on("[data-replay-kind]", async (el) => {
+    el.disabled = true;
+    if (await startJob({ kind: el.dataset.replayKind }, `/api/admin/reports/${encodeURIComponent(el.dataset.replayReport)}/replay`)) {
+      toast("回放已开始");
+      go("#/jobs");
+    } else el.disabled = false;
+  });
+  on("[data-report-questions]", (el) => {
+    location.href = `/api/admin/reports/${encodeURIComponent(el.dataset.reportQuestions)}/questions`;
+  });
   on("[data-report-copy]", (el) => {
     const report = (data.reports?.reports || []).find((x) => x.id === el.dataset.reportCopy);
     if (!report) return;
     const notes = (report.reporters || []).filter((u) => u.note).map((u) => `${u.username}: ${u.note}`).join("；");
-    const text = formatIssueMarkdown(report.payload || report, notes);
-    navigator.clipboard?.writeText(text).then(() => toast("已复制诊断详情"), () => toast("复制失败，请手动展开查看"));
+    // The diagnostic, then what the code running now makes of the papers, then the latest run's whole log.
+    const text = formatIssueMarkdown(report.payload || report, notes) + replayMarkdown(report.replay);
+    copyText(loadRuns(report).then((runs) => text + runMarkdown(runs)))
+      .then(() => toast("已复制诊断详情"), () => toast("复制失败，请手动展开查看"));
   });
   on("[data-report-fixture]", (el) => {
     const ref = el.dataset.reportFixture, cut = ref.lastIndexOf(":");
@@ -634,4 +1108,4 @@ async function adminView(refresh = false, tab = state.adminTab) {
   });
 }
 
-export { adminCache, adminView, closeFacet, pageHead, reportCount };
+export { actionWord, adminCache, adminView, closeFacet, layoutBands, lightTimeline, pageHead, placeBandWords, reportCount, timelineBands, timelineFacets, timelineHtml, timelineText };

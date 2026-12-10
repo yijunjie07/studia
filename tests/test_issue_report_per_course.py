@@ -29,6 +29,13 @@ def make_check(job_id="j1", course="c1", kind="study", code="unknown_type", name
     )
 
 
+def run_for(check):
+    """The run record a finished job hands the hub alongside its check (core/observability/runs.build_run)."""
+    return {"job_id": check.get("job_id"), "job_kind": check.get("job_kind"), "platform": check.get("platform"),
+            "course_id": check.get("course_id"), "course_name": check.get("course_name"),
+            "state": check.get("job_state") or "done", "story": {}, "touched": {}}
+
+
 def raw_row(accounts, report_id):
     return accounts._one("SELECT * FROM issue_reports WHERE id = ?", report_id)
 
@@ -153,7 +160,7 @@ class IssueReportNoteApiTest(unittest.TestCase):
     def add_job(self, job_id="j1"):
         check = make_check(job_id)
         self.app.history.insert(0, {"id": job_id, "issue_check": check})
-        self.hub.record_issue_check(self.uid, check)
+        self.hub.record_run(self.uid, check, run_for(check))
         return check
 
     def test_note_does_not_count_or_create_a_row(self):
@@ -179,7 +186,7 @@ class IssueReportNoteApiTest(unittest.TestCase):
             self.post({"job_id": "j1", "note": "补充"})
         self.assertEqual(missing.exception.status, 404)
         self.assertEqual(str(missing.exception), "这次的问题还没有上报")
-        self.hub.record_issue_check(self.uid, check)
+        self.hub.record_run(self.uid, check, run_for(check))
         with self.assertRaises(HttpError) as blank:
             self.post({"job_id": "j1", "note": "  "})
         self.assertEqual(blank.exception.status, 400)
@@ -203,7 +210,7 @@ class IssueReportNoteApiTest(unittest.TestCase):
     def test_long_course_id_uses_the_same_key_as_archiving(self):
         check = make_check("long", course="c" * 200)
         self.app.history.insert(0, {"id": "long", "issue_check": check})
-        self.hub.record_issue_check(self.uid, check)
+        self.hub.record_run(self.uid, check, run_for(check))
         self.assertTrue(self.post({"job_id": "long", "note": "补充"})["ok"])
 
 
@@ -363,7 +370,7 @@ class HostedFiledEventTest(unittest.TestCase):
             self.assertTrue(final["issue_check"]["filed"])
             saved = app._saved()["history"][0]
             self.assertTrue(saved["issue_check"]["filed"])
-            self.assertTrue(hub.record_issue_check(uid, job["issue_check"]))
+            self.assertTrue(hub.record_run(uid, job["issue_check"], run_for(job["issue_check"])))
 
     def test_admin_notification_failure_does_not_undo_a_successful_archive(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -373,7 +380,7 @@ class HostedFiledEventTest(unittest.TestCase):
             with unittest.mock.patch.object(hub, "notify_open_reports", side_effect=RuntimeError("通知失败")), \
                     self.assertLogs("web.hosting", level="ERROR"):
                 job, events = self._run_stub_job(app, lambda: "学习完成")
-                self.assertTrue(hub.record_issue_check(uid, job["issue_check"]))
+                self.assertTrue(hub.record_run(uid, job["issue_check"], run_for(job["issue_check"])))
             self.assertTrue(job["issue_check"]["filed"])
             final = [e for e in events if e.get("type") == "job"][-1]
             self.assertTrue(final["issue_check"]["filed"])
@@ -383,14 +390,14 @@ class HostedFiledEventTest(unittest.TestCase):
             hub = Hub(directory, "http://127.0.0.1:8080", key=os.urandom(32))
             uid = hub.accounts.create_user("alice", "alice-password")
             app = hub.app(uid)
-            original = hub.record_issue_check
-            with unittest.mock.patch.object(hub, "record_issue_check", side_effect=RuntimeError("坏库")):
+            original = hub.record_run
+            with unittest.mock.patch.object(hub, "record_run", side_effect=RuntimeError("坏库")):
                 job, events = self._run_stub_job(app, lambda: "学习完成")
             self.assertNotIn("filed", job["issue_check"])
             final = [e for e in events if e.get("type") == "job"][-1]
             self.assertNotIn("filed", final["issue_check"])
             hub.accounts.set_setting("issue_report", False)
-            self.assertFalse(original(uid, job["issue_check"]))
+            self.assertFalse(original(uid, job["issue_check"], run_for(job["issue_check"])))
 
 
 if __name__ == "__main__":

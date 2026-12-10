@@ -1,0 +1,107 @@
+"""Feed captured platform data back to the code that read it on the platform.
+
+A「适配上报」keeps the questions of a paper that went wrong, and the raw node of a unit or course type the
+code didn't know (core/observability/runs.py); replaying them with the code that runs now tells whether a fix
+reads them. tests/test_adaptation_fixtures.py replays the saved question fixtures the same way."""
+
+MAX_FAILED = 50
+
+
+def replay(fx):
+    """Feed one fixture ({"parser", "question"[, "allow_images"]}) to the parser it names; returns what it
+    prepared, raises what it raised."""
+    from mooc.parallel import prepared_items
+    from zhs.answer import prepare, prepare_shared_items
+
+    parser, question = fx["parser"], fx["question"]
+    if parser == "zhs.shared":
+        return [prepared for _, prepared in prepare_shared_items(question)]
+    if parser == "zhs.exam":
+        return [prepare(question, fx.get("allow_images", False))]
+    if parser == "mooc":
+        items = prepared_items([question])
+        errors = [error for _, _, error in items if error is not None]
+        if errors:
+            raise errors[0]
+        return [prepared for _, prepared, _ in items]
+    raise ValueError("unknown parser %r" % (parser,))
+
+
+def replay_paper(paper):
+    """{"total", "ok", "failed": [{"no", "error"}]} for every question of one captured paper, numbered as on
+    the paper. A question that was too big to keep counts as failed, so "all ok" means every one was read."""
+    total, ok, failed = 0, 0, []
+    for no, question in enumerate(paper.get("questions") or (), 1):
+        total += 1
+        if not isinstance(question, dict):
+            error = "题目太大，没有存下"
+        else:
+            try:
+                prepared = replay({"parser": paper.get("parser"), "question": question,
+                                   "allow_images": bool(paper.get("allow_images"))})
+                if not prepared or not all(prepared):
+                    raise ValueError("没有解析出题目")
+                ok += 1
+                continue
+            except Exception as exc:  # whatever the parser raises is the answer
+                error = " ".join((str(exc) or type(exc).__name__).split())[:160]
+        if len(failed) < MAX_FAILED:
+            failed.append({"no": no, "error": error})
+    return {"total": total, "ok": ok, "failed": failed}
+
+
+def replay_unit(capture):
+    """Whether the code running now handles one captured unit / course type: (ok, what it makes of it)."""
+    parser, data = capture.get("parser"), capture.get("data") or {}
+    if parser == "mooc.unit":
+        from mooc.rules import compute_study_total, resolve_mooc_rule
+
+        rule = resolve_mooc_rule(data.get("fileType", "未知类型"))
+        if not rule.known or rule.action == "unsupported":
+            return False, rule.label or "还不支持这种资源"
+        if rule.action == "study":
+            compute_study_total(rule, data, mp3_duration=lambda _url: 1)  # what it raises is the answer
+        return True, rule.label
+    if parser == "zhs.ai_unit":
+        from zhs.rules import resolve_zhs_ai_rule
+
+        rule = resolve_zhs_ai_rule(data.get("detail") or {}, data.get("item") or {})
+        if not rule.known or rule.action == "unsupported":
+            return False, rule.label or "还不支持这种资源"
+        return True, rule.label
+    if parser == "zhs.course":
+        from zhs.rules import resolve_zhs_course_rule
+
+        rule = resolve_zhs_course_rule(data.get("kind"))
+        return (False, "还不支持这种课程") if rule is None else (True, rule.label)
+    raise ValueError("unknown parser %r" % (parser,))
+
+
+def replay_item(item, *, papers=(), units=None):
+    """What the code running now makes of one report item that it once couldn't read: True reads it now,
+    False still not, None the item isn't that kind of problem (the next real run checks it instead).
+
+    papers: the report's replayed papers (latest capture of each); a paper item is judged by its whole paper
+    when the run that captured it couldn't read part of it. units: {(code, kind): capture} from all the
+    report's items, so every unit of one kind is judged by the node kept for that kind."""
+    evidence = item.get("evidence") if isinstance(item.get("evidence"), dict) else {}
+    if item.get("code") in ("paper_error", "paper_skipped", "paper_unknown"):
+        if evidence.get("stage") != "parse_question" and not evidence.get("fixture"):
+            return None
+        paper = next((p for p in papers if p.get("name") == item.get("name") and p.get("failed_then")), None)
+        if paper is not None:
+            return paper["ok"] == paper["total"]
+        if evidence.get("fixture"):
+            try:
+                prepared = replay(evidence["fixture"])
+                return bool(prepared) and all(prepared)
+            except Exception:
+                return False
+        return None
+    capture = evidence.get("unit") or (units or {}).get((item.get("code"), item.get("kind")))
+    if not isinstance(capture, dict):
+        return None
+    try:
+        return replay_unit(capture)[0]
+    except Exception:
+        return False

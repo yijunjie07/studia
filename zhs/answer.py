@@ -536,7 +536,7 @@ FAST_GAP = 0.25
 class ZHSAnswerRunner:
     def __init__(self, client, ai_client, *, auto_submit, on_progress=None, sleep=time.sleep,
                  rng=None, heartbeat_interval=10, batch_size=5, max_workers=8,
-                 cancel_event=None, memory=None, fast=False):
+                 cancel_event=None, memory=None, fast=False, fetch_images=None):
         self.client = client
         self.ai_client = ai_client
         self.auto_submit = auto_submit
@@ -544,12 +544,15 @@ class ZHSAnswerRunner:
         self.all_memory = memory
         self.memory = memory
         self.reused = 0
+        self.capture = None
         self.ai_ok = 0
         self.ai_retries = 0
         self.guessed = 0
         self._stats_lock = threading.Lock()
         self.reporter = Reporter(on_progress)
         self.sleep = sleep
+        # How a question's pictures are fetched for the model; a 回放 (web/sandbox.py) passes one that fetches none.
+        self.fetch_images = fetch_images
         self.rng = rng or random.Random()
         self.gap = FAST_GAP if fast else 1  # scales the pauses between platform requests
         self.heartbeat_interval = heartbeat_interval
@@ -572,6 +575,9 @@ class ZHSAnswerRunner:
         self._course_name = course.get("courseName") or ""
         name = item.get("name") or "未命名试卷"
         kind = z.get("kind")
+        # The questions of this paper as the platform sent them: the server files them with a 适配上报 so a
+        # fix can be replayed against the whole paper (core/observability/runs.py).
+        self.capture = None
         self.reused = 0
         self.ai_ok = 0
         self.ai_retries = 0
@@ -849,6 +855,7 @@ class ZHSAnswerRunner:
     def _prepare_shared_sheet(self, name, raw_sheet, *, paper_kind=""):
         items = []
         groups = {}
+        self.capture = {"parser": "zhs.shared", "questions": list(raw_sheet)}
         for index, raw in enumerate(raw_sheet, 1):
             try:
                 items.extend(prepare_shared_items(raw))
@@ -930,6 +937,8 @@ class ZHSAnswerRunner:
                         yield entry, prepared
                     return
                 fetched = False
+                captured = []
+                self.capture = {"parser": "zhs.exam", "questions": captured, "allow_images": allow_images}
                 # After the first question that can't be parsed the paper is not answered, but the rest is
                 # still read (no AI) so one report names every problem in it, like the shared pre-scan.
                 groups = {}
@@ -947,10 +956,13 @@ class ZHSAnswerRunner:
                         raw = self.client.exam_question(
                             test_id, paper_id, entry["questionId"], entry["version"])
                         fetched = True
+                        captured.append(raw)
                         prepared = prepare(raw, allow_images)
                     except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt):
                         raise
                     except Exception as exc:
+                        if len(captured) < index:  # not even read: keep the numbers in step with the paper
+                            captured.append(raw)
                         extra = self._parse_failure_extra(raw)
                         logger.warning("%s · 第 %d 题解析失败：%s%s", self._label(name), index, exc, extra)
                         if isinstance(exc, (PlatformUnavailable, requests.RequestException)):
@@ -1227,7 +1239,7 @@ class ZHSAnswerRunner:
             public = dict(public)
             public["context"] = (public["context"] + "\n" + hint
                                  if public.get("context") else hint)
-        images = download_images(prepared["images"]) if prepared.get("images") else None
+        images = (self.fetch_images or download_images)(prepared["images"]) if prepared.get("images") else None
         for attempt in range(3):
             if self.cancel_event.is_set():
                 raise KeyboardInterrupt
