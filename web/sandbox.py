@@ -252,7 +252,7 @@ class CxCourse:
         # One second left: handle_video's first report already reaches the duration, so it never really waits.
         return int(card.get("playTime") or 0) // 1000 + 1
 
-    def video_status(self, object_id):
+    def video_status(self, object_id, fid=None, dtype="Video"):
         card = next((c for c in self.nodes if c.get("objectId") == object_id), {})
         return {"status": "success", "dtoken": "replay-dtoken", "duration": self._duration(card)}
 

@@ -97,15 +97,38 @@ class CxWriteApiTest(unittest.TestCase):
             client.complete_read(COURSE, JOB, "8001", "jtoken")
         self.assertEqual(len(session.calls), 1)
 
-    def test_video_timeout_stops_that_video_and_only_rechecks(self):
+    def test_video_gives_up_only_after_three_unclear_reports_in_a_row(self):
         client = FakeClient(passed=False)
         client.video_progress = Mock(side_effect=PlatformUnavailable("响应超时"))
         cancel = Mock(spec=threading.Event)
         cancel.is_set.return_value = False
+        cancel.wait.return_value = False
         self.assertFalse(handle_video(client, COURSE, dict(JOB), cancel))
-        self.assertEqual(client.video_progress.call_count, 1)
+        # Each unclear report is rechecked once; the next report waits a real interval like the player.
+        self.assertEqual([c.args[3] for c in client.video_progress.call_args_list], [0, 60, 120])
+        self.assertEqual(client.rechecks, 3)
+        self.assertEqual(cancel.wait.call_count, 2)
+
+    def test_one_dropped_report_does_not_end_the_video(self):
+        # Seen live 2026-12-10: a connection dropped at 360 s and the whole 32-minute video was abandoned.
+        client = FakeClient(passed=False)
+        real = client.video_progress
+        replies = iter([PlatformUnavailable("ConnectionError")])
+
+        def flaky(*args):
+            error = next(replies, None)
+            if error is not None:
+                client.reports.append(("lost",))
+                raise error
+            return real(*args)
+
+        client.video_progress = flaky
+        cancel = Mock(spec=threading.Event)
+        cancel.is_set.return_value = False
+        cancel.wait.return_value = False
+        self.assertTrue(handle_video(client, COURSE, dict(JOB), cancel))
+        self.assertEqual([r[0] for r in client.reports], ["lost", 60, 120, 125])
         self.assertEqual(client.rechecks, 1)
-        cancel.wait.assert_not_called()
 
     def test_captcha_and_operation_anomaly_stop_as_human_verification(self):
         for payload in ({"status": False, "msg": "请完成验证码"}, {"status": False, "msg": "操作异常"},
@@ -125,7 +148,7 @@ class FakeClient:
         self.reports = []
         self.rechecks = 0
 
-    def video_status(self, object_id):
+    def video_status(self, object_id, fid=None, dtype="Video"):
         return {"status": "success", "dtoken": "d", "duration": 125}
 
     def video_progress(self, course, job, dtoken, playing_time, dtype, isdrag, rt):

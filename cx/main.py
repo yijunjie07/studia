@@ -1,6 +1,8 @@
 """M0 read-only projection plus the M1 task-point study runner."""
 import threading
 
+from core.log import Logger
+
 from core.api_client import RequestRateLimited
 from core.auth import AuthenticationExpired
 from core.exam_errors import PlatformRefusal
@@ -20,12 +22,16 @@ from cx.rules import (
 )
 
 
+KIND_WORDS = {"video": "视频", "audio": "音频", "document": "文档", "read": "阅读", "book": "图书"}
+
+
 class CxHandler:
     def __init__(self, client, course_rows=None, on_progress=None, cancel_event=None,
                  max_workers=1, catalog_cache=None, **_ignored):
         self.client = client
         self.findings = []  # Kept on the handler so web.server._run_handler can collect them during study.
-        self.logging = None
+        # Its own lines reach the job's log on the page (web.server forwards loggers named cx.*).
+        self.logging = Logger(__name__).get_log()
         self._findings_lock = threading.Lock()
         self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
         # Task points are learned one after another; video reports must not overlap.
@@ -179,13 +185,17 @@ class CxHandler:
         job.update(card)
         job.update(knowledgeid=node["chapter_id"], duration=card.get("duration"))
         kind = node["kind"]
+        self.logging.info("开始：%s（%s）", node["name"], KIND_WORDS.get(kind, kind))
         try:
             if kind == "video":
-                outcome = handle_video(self.client, course, job, self.cancel_event)
+                outcome = handle_video(self.client, course, job, self.cancel_event, log=self.logging)
                 if outcome == "cancelled":
                     return "cancelled"
                 if not outcome:
+                    self.logging.warning("%s：播完后学习通没有确认完成", node["name"])
                     self._unverified(node, kind, card, "视频完成后平台没有确认这个任务点")
+                else:
+                    self.logging.info("完成：%s", node["name"])
                 if outcome:
                     card["isPassed"] = True  # confirmed by unit_passed; keep the shared catalog view current
                 return "success" if outcome else "error"
@@ -207,7 +217,10 @@ class CxHandler:
             else:
                 return "skipped"
             if not outcome:
+                self.logging.warning("%s：写入后学习通没有确认完成", node["name"])
                 self._unverified(node, kind, card, "写入后平台没有确认这个任务点完成，请到学习通核对")
+            else:
+                self.logging.info("完成：%s", node["name"])
             if outcome:
                 card["isPassed"] = True  # confirmed by unit_passed; keep the shared catalog view current
             return "success" if outcome else "error"
@@ -215,6 +228,7 @@ class CxHandler:
             # A refusal, a login loss, throttling or a verification demand stops the whole task.
             raise
         except Exception as exc:
+            self.logging.warning("%s：写入结果说不清：%s: %s", node["name"], type(exc).__name__, exc)
             self._record_finding(
                 "unverified_unit", name=node["name"], kind=kind,
                 detail="写入结果说不清（%s），请到学习通核对" % type(exc).__name__,
