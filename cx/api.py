@@ -24,6 +24,11 @@ PASSPORT = "https://passport2.chaoxing.com"
 COURSES = "https://mooc2-ans.chaoxing.com/mooc2-ans"
 VISIT = "https://mooc1.chaoxing.com"
 UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148"
+# The QR sign-in lives on passport2's desktop page: with the phone UA, /login redirects to /mlogin, which has
+# no QR code (seen live 2026-12-10).
+DESKTOP_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) "
+              "Version/17.0 Safari/605.1.15")
+PASSPORT_HEADERS = {"User-Agent": DESKTOP_UA}
 
 # Doc §6: the platform answers with its own fields and pages when a person must step in.
 # A response like this is a stop for the whole task, never another write behind it.
@@ -161,13 +166,13 @@ class CxApi(BaseAPIClient):
         return fields
 
     def login_qr(self):
-        response = self._request("GET", PASSPORT + "/login", allow_login=True)
+        response = self._request("GET", PASSPORT + "/login", allow_login=True, headers=PASSPORT_HEADERS)
         fields = self._login_fields(self._text(response))
         qr = {key: fields.get(key, "") for key in ("uuid", "enc", "doubleFactorLogin", "forbidotherlogin")}
         if not qr["uuid"]:
             raise PlatformUnavailable("学习通登录页没有二维码编号")
         try:
-            refreshed = self._request("POST", PASSPORT + "/refreshQRCode")
+            refreshed = self._request("POST", PASSPORT + "/refreshQRCode", headers=PASSPORT_HEADERS)
             try:
                 payload = refreshed.json()
             finally:
@@ -176,7 +181,8 @@ class CxApi(BaseAPIClient):
                 qr.update(uuid=payload["uuid"], enc=payload["enc"])
         except (PlatformUnavailable, ValueError, AttributeError):
             pass  # The fields embedded in /login are a complete fallback.
-        image = self._request("GET", PASSPORT + "/createqr", params={"uuid": qr["uuid"], "type": "3"})
+        image = self._request("GET", PASSPORT + "/createqr", params={"uuid": qr["uuid"], "type": "3"},
+                              headers=PASSPORT_HEADERS)
         try:
             content = image.content
         finally:
@@ -190,7 +196,7 @@ class CxApi(BaseAPIClient):
         fields = dict(self._qr)
         if fields.get("uuid") != qr_token:
             raise PlatformUnavailable("这个二维码已失效，请刷新")
-        response = self._request("POST", PASSPORT + "/getauthstatus/v2", data=fields)
+        response = self._request("POST", PASSPORT + "/getauthstatus/v2", data=fields, headers=PASSPORT_HEADERS)
         try:
             payload = response.json()
         except (ValueError, AttributeError) as exc:

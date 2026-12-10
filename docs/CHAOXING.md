@@ -634,6 +634,13 @@ C 的补充：作业页非预览模式有多个干扰的 `type` input，取名�
 | 23 | 自测 `examId` / `examAnswerId` 的当前形态 | 只有 D 的旧实现 | 真实自测开始页 |
 | 24 | 主机差异（`mooc1` / `mooc1-1` / `mooc1-2`）与 Referer 要求 | 参考实现不一致 | 真实请求对照 |
 
+### 8.0 真实账号验证记录
+
+**2026-12-10，一个没有课程的真实账号（只读）：**
+- 扫码登录走通：`passport2.chaoxing.com/login` 必须用**电脑浏览器的 User-Agent** 访问。用手机 UA 会被 302 到 `/mlogin`，那个页面没有二维码。登录页里 `uuid` / `enc` 是空的 hidden input，由 `refreshQRCode` 给出；`createqr` 返回 PNG；`getauthstatus/v2` 在没扫码时返回 `{"status": false, "type": "3", "mes": "未登录"}`。扫码确认后换登录状态成功，存下的 cookie 重建会话后 `signed_in()` 为真。
+- 课程列表 `mooc1-1.chaoxing.com/visit/courselistdata` 能读；没有课程时返回带 `null-data` 和「暂无课程」的页面，`decode_course_list` 判为空列表。
+- **还没验证**：章节、任务卡片、学习写入、章节测验。这个账号没有课程，要等有课的成员实际使用。
+
 ## 9. 参考项目信息出处
 
 ### 9.1 超星参考项目
