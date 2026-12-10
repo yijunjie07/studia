@@ -82,12 +82,29 @@ globalThis.innerWidth = 1280;
 
 HARNESS = r"""
 import "./dom.mjs";
-import { timelineHtml, actionWord, timelineFacets, timelineText } from "./admin.js";
+import { timelineHtml, actionWord, timelineFacets, timelineText, timelineBands, lightTimeline } from "./admin.js";
 
 const scenario = JSON.parse(process.argv[2] || "{}");
 const out = { error: null };
 try {
-  out.html = timelineHtml(scenario.events || [], () => scenario.report || "");
+  const opts = { active: scenario.active || [], all: scenario.all, now: scenario.now };
+  out.html = timelineHtml(scenario.events || [], () => scenario.report || "", undefined, opts);
+  out.bands = timelineBands(scenario.events || [], opts);
+  out.bandHtml = [...out.html.matchAll(/<div class="tl_band ([^"]*)"([^>]*)>([\s\S]*?)<\/div>/g)].map((m) => ({
+    cls: m[1].trim(),
+    attrs: m[2],
+    inner: m[3],
+    text: (m[3].match(/<small>([\s\S]*?)<\/small>/) || [, ""])[1],
+    gaps: [...m[3].matchAll(/class="tl_gap" data-from="([^"]*)" data-to="([^"]*)"/g)].map((g) => [g[1], g[2]]),
+  }));
+  out.nodeJobs = [...out.html.matchAll(/data-tl-i="(\d+)"(?: data-tl-job="([^"]*)")?/g)].map((m) => [m[1], m[2] || ""]);
+  // 悬停高亮：同一个任务的所有节点和括号一起亮，其他变淡。
+  const mk = (job) => { const on = new Set(); return { dataset: { tlJob: job }, classList: { toggle: (n, v) => (v ? on.add(n) : on.delete(n)) }, lit: () => on.has("tl_on") }; };
+  const els = [mk("j1"), mk("j1"), mk("j2")], root = new Set();
+  lightTimeline("j1", { classList: { toggle: (n, v) => (v ? root.add(n) : root.delete(n)) }, querySelectorAll: () => els });
+  out.light = { lit: els.map((e) => e.lit()), dimmed: root.has("has_job") };
+  lightTimeline("", { classList: { toggle: (n, v) => (v ? root.add(n) : root.delete(n)) }, querySelectorAll: () => els });
+  out.lightOff = { lit: els.map((e) => e.lit()), dimmed: root.has("has_job") };
   out.words = Object.fromEntries((scenario.events || []).map((e, i) => [i, e.type === "action" ? actionWord(e) : null]));
   out.texts = (scenario.events || []).map((e) => timelineText(e));
   out.nodes = out.html.split('<button type="button" class="tl_ms').slice(1).map((b) => ({
@@ -107,10 +124,10 @@ process.stdout.write(JSON.stringify(out));
 """
 
 
-def _action(event, kind="pause", by="", platform="", course="", note="", job_title="自动学习", job_kind="study", username="alice"):
+def _action(event, kind="pause", by="", platform="", course="", note="", job_title="自动学习", job_kind="study", username="alice", job_id="j1"):
     return {"type": "action", "id": f"a-{kind}-{by}-{platform}-{note}-{username}", "at": event.get("at", 1765340000.0),
             "username": username, "by": by, "kind": kind, "platform": platform,
-            "course_id": event.get("course_id", "c1"), "course_name": course, "job_id": "j1",
+            "course_id": event.get("course_id", "c1"), "course_name": course, "job_id": job_id,
             "job_kind": job_kind, "job_title": job_title, "note": note}
 
 
@@ -141,8 +158,8 @@ class TimelineCase(unittest.TestCase):
     def tearDownClass(cls):
         cls._dir.cleanup()
 
-    def _run(self, events, report=""):
-        out = subprocess.run(["node", str(self._root / "harness.mjs"), json.dumps({"events": events, "report": report})],
+    def _run(self, events, report="", **opts):
+        out = subprocess.run(["node", str(self._root / "harness.mjs"), json.dumps({"events": events, "report": report, **opts})],
                              capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
         res = json.loads(out.stdout)
@@ -318,6 +335,130 @@ class TimelineStateMachineTest(TimelineCase):
 
     def test_action_has_no_machine(self):
         self.assertEqual(self._label([_action({}, kind="pause", course="大学英语")])["dots"], "")
+
+
+class TimelineBandTest(TimelineCase):
+    """任务带：横线下面每个任务一条细括号，从开始节点连到结束节点，中间写用时。"""
+
+    T0 = 1765340000.0  # 10:00 前后，秒
+
+    def _job(self, job_id="j1", start=0, pause=None, resume=None, end=50 * 60, state="done", **extra):
+        """开始 → (暂停 → 继续) → 结束，偏移以秒计。"""
+        events = [dict(_action({"at": self.T0 + start}, kind="start", course="大学英语", job_id=job_id), id=f"{job_id}-s")]
+        if pause is not None:
+            events.append(dict(_action({"at": self.T0 + pause}, kind="pause", course="大学英语", job_id=job_id), id=f"{job_id}-p"))
+        if resume is not None:
+            events.append(dict(_action({"at": self.T0 + resume}, kind="continue", course="大学英语", job_id=job_id), id=f"{job_id}-c"))
+        if end is not None:
+            events.append(_done_run(at=self.T0 + end, id=f"{job_id}-r", job_id=job_id, state=state, **extra))
+        return events
+
+    def _band(self, res, job_id="j1"):
+        return next(b for b in res["bands"] if b["id"] == job_id)
+
+    def test_finished_task_with_a_pause_says_how_long_it_took(self):
+        res = self._run(self._job(pause=20 * 60, resume=30 * 60))
+        self.assertEqual(self._band(res)["text"], "50 分钟（暂停 10 分钟）")
+        self.assertEqual(res["bandHtml"][0]["text"], "50 分钟（暂停 10 分钟）")
+        self.assertEqual(res["bandHtml"][0]["gaps"], [["1", "2"]])  # 暂停那段画成虚线
+        tip = self._band(res)["tip"]
+        self.assertTrue(tip.startswith("alice · 大学英语 · "), tip)
+        self.assertIn("–", tip)
+        self.assertTrue(tip.endswith("50 分钟（暂停 10 分钟）"), tip)
+
+    def test_finished_task_without_a_pause_says_just_the_time(self):
+        res = self._run(self._job())
+        self.assertEqual(self._band(res)["text"], "50 分钟")
+        self.assertEqual(res["bandHtml"][0]["gaps"], [])
+
+    def test_a_pause_that_never_resumed_counts_up_to_the_end(self):
+        res = self._run(self._job(pause=20 * 60, resume=None, end=50 * 60))
+        self.assertEqual(self._band(res)["text"], "50 分钟（暂停 30 分钟）")
+
+    def test_time_words(self):
+        for seconds, word in ((30, "不到 1 分钟"), (59, "不到 1 分钟"), (60, "1 分钟"), (50 * 60, "50 分钟"),
+                              (60 * 60, "1 小时 0 分钟"), (2 * 3600 + 5 * 60, "2 小时 5 分钟")):
+            with self.subTest(seconds=seconds):
+                res = self._run(self._job(start=0, end=seconds))
+                self.assertEqual(self._band(res)["text"], word)
+
+    def test_running_task_reaches_now(self):
+        res = self._run(self._job(end=None), active=[{"job_id": "j1", "state": "running", "username": "alice"}], now=self.T0 + 35 * 60)
+        self.assertEqual(self._band(res)["text"], "正在跑 · 35 分钟")
+        self.assertEqual(self._band(res)["to"], "now")
+        self.assertIn('data-to="now"', res["bandHtml"][0]["attrs"])
+
+    def test_paused_and_queued_tasks(self):
+        paused = self._run(self._job(end=None), active=[{"job_id": "j1", "state": "paused", "username": "alice"}], now=self.T0 + 35 * 60)
+        self.assertEqual(self._band(paused)["text"], "已暂停 · 35 分钟")
+        queued = self._run(self._job(end=None), active=[{"job_id": "j1", "state": "queued", "username": "alice"}], now=self.T0 + 35 * 60)
+        self.assertEqual(self._band(queued)["text"], "排队中")
+
+    def test_active_task_without_a_start_node_starts_at_the_left_edge(self):
+        res = self._run([], active=[{"job_id": "j1", "state": "running", "username": "alice"}], now=self.T0 + 600)
+        band = self._band(res)
+        self.assertEqual(band["from"], "edge")
+        self.assertEqual(band["to"], "now")
+        self.assertEqual(band["text"], "正在跑")  # 开始时间不知道，就不写用时
+        self.assertNotIn('<i class="tl_cap l">', res["bandHtml"][0]["inner"])
+
+    def test_active_task_hidden_by_the_filters_draws_nothing(self):
+        """开始节点在已加载的事件里、只是被搜索筛掉了：不画。"""
+        res = self._run([], all=self._job(), active=[{"job_id": "j1", "state": "running", "username": "alice"}], now=self.T0 + 600)
+        self.assertEqual(res["bands"], [])
+
+    def test_task_that_started_before_the_range_starts_at_the_left_edge(self):
+        res = self._run([_done_run(at=self.T0, id="r1", job_id="j1")])
+        band = self._band(res)
+        self.assertEqual(band["from"], "edge")
+        self.assertEqual(band["text"], "")  # 开始时间在范围外：不写用时
+        self.assertNotIn('<i class="tl_cap l">', res["bandHtml"][0]["inner"])
+
+    def test_no_start_node_and_not_active_draws_nothing(self):
+        """结束节点在，但开始节点被筛掉了（不在 all 里却有 start）——不画，免得说错它跑了多久。"""
+        res = self._run([_done_run(at=self.T0, id="r1", job_id="j1")],
+                        all=self._job() + [_done_run(at=self.T0, id="r1", job_id="j1")])
+        self.assertEqual(res["bands"], [])
+        self.assertNotIn('<div class="tl_band ', res["html"])
+
+    def test_overlapping_tasks_sit_on_different_rows(self):
+        events = self._job("j1", start=0, end=50 * 60) + self._job("j2", start=10 * 60, end=40 * 60) + self._job("j3", start=60 * 60, end=80 * 60)
+        res = self._run(events)
+        rows = {b["id"]: b["row"] for b in res["bands"]}
+        self.assertNotEqual(rows["j1"], rows["j2"])  # 重叠：分行
+        self.assertEqual(rows["j3"], rows["j1"])  # 不重叠：回到第一行
+        self.assertEqual(len({b["row"] for b in res["bands"]}), 2)
+
+    def test_more_than_six_rows_drops_the_extra_brackets(self):
+        events = []
+        for i in range(8):
+            events += self._job(f"j{i}", start=i * 60, end=3600)  # 八个任务全都重叠
+        res = self._run(events)
+        self.assertEqual(len(res["bands"]), 6)
+        self.assertEqual({b["row"] for b in res["bands"]}, set(range(6)))
+        self.assertEqual(res["html"].count('<div class="tl_band '), 6)
+        self.assertEqual(res["html"].count('class="tl_ms'), 16)  # 节点都还在
+
+    def test_bracket_takes_the_colour_of_its_end_node(self):
+        self.assertIn("err", self._band(self._run(self._job(state="error")))["tone"])
+        self.assertIn("warn", self._band(self._run(self._job(problems=2)))["tone"])
+        self.assertIn("ok", self._band(self._run(self._job()))["tone"])
+
+    def test_replay_end_nodes_close_a_bracket(self):
+        end = {"type": "report", "id": "p1", "at": self.T0 + 50 * 60, "event": "replay_ok", "report_id": "rp9", "job_id": "j1",
+               "platform": "mooc", "course_id": "c1", "course_name": "大学英语"}
+        res = self._run(self._job(end=None) + [end])
+        self.assertEqual(self._band(res)["text"], "50 分钟")
+        self.assertIn("pass", self._band(res)["tone"])
+
+    def test_hover_lights_every_node_and_bracket_of_one_task(self):
+        res = self._run(self._job() + self._job("j2", start=60 * 60, end=80 * 60))
+        jobs = dict(res["nodeJobs"])
+        self.assertEqual([jobs[i] for i in ("0", "3")], ["j1", "j2"])  # 节点带着任务 id
+        self.assertEqual(res["light"]["lit"], [True, True, False])
+        self.assertTrue(res["light"]["dimmed"])
+        self.assertEqual(res["lightOff"]["lit"], [False, False, False])
+        self.assertFalse(res["lightOff"]["dimmed"])
 
 
 class TimelineSourceTest(unittest.TestCase):
