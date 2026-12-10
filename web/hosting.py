@@ -346,7 +346,8 @@ class Hub:
                              answer_pace=self.answer_pace,
                              issue_report=self.issue_report,
                              on_run=lambda check, run, uid=uid: self.record_run(uid, check, run),
-                             on_replay=lambda report_id, ok, note, uid=uid: self.record_replay(uid, report_id, ok, note),
+                             on_replay=lambda report_id, job_id, ok, note, uid=uid: self.record_replay(
+                                 uid, report_id, ok, note, job_id),
                              on_event=lambda event, uid=uid: self.record_event(uid, event),
                              peers=lambda course_id, recruit_id, uid=uid: self.peer_questions(uid, course_id, recruit_id),
                              on_job=self.notify_site_jobs)
@@ -848,10 +849,11 @@ class Hub:
         username = (self.accounts.user(uid) or {}).get("username") or uid
         self.accounts.add_event(uid, event, username=username)
 
-    def record_replay(self, uid, report_id, ok, note):
+    def record_replay(self, uid, report_id, ok, note, job_id):
         """How an administrator's 回放 went, as a line in the report's timeline that members don't see."""
         username = (self.accounts.user(uid) or {}).get("username") or uid
-        self.accounts.add_report_event(report_id, "replay_ok" if ok else "replay_failed", note=note, by=username)
+        self.accounts.add_report_event(report_id, "replay_ok" if ok else "replay_failed", note=note, by=username,
+                                       job_id=job_id)
 
     def timeline(self):
         """The site's 时间线 for the last RUN_DAYS days, newest first: each finished task (what it did, in words)
@@ -867,14 +869,25 @@ class Hub:
             for index, entry in enumerate(report["timeline"]):
                 if entry["at"] < since:
                     continue
-                events.append({
+                event = {
                     "type": "report", "id": "%s:%d" % (report["id"], index), "at": entry["at"],
                     "event": entry.get("event") or "status", "status": entry["status"], "note": entry.get("note", ""),
                     "by": entry.get("by", ""), "report_id": report["id"], "platform": report["platform"],
                     "course_id": report["course_id"], "course_name": report["course_name"],
-                })
+                }
+                if event["event"] in ("replay_ok", "replay_failed") and entry.get("job_id"):
+                    event["job_id"] = entry["job_id"]
+                events.append(event)
         events.sort(key=lambda e: e["at"], reverse=True)
-        return events[:MAX_TIMELINE]
+        active = []
+        with self.lock:
+            apps = list(self.apps.values())
+        for app in apps:
+            with app.lock:
+                for job in app.jobs.values():
+                    if job.get("state") in ("queued", "running", "paused"):
+                        active.append({"job_id": str(job["id"]), "state": job["state"], "username": app.owner or ""})
+        return {"events": events[:MAX_TIMELINE], "active": active}
 
     def report_replay(self, report):
         """The latest capture of each paper behind a report, replayed: {"papers": [...], "total", "ok"}, or None
@@ -1537,7 +1550,7 @@ class HostedAccess:
             reports = hub.reports()
             return {"reports": reports, "gaps": summarize_issue_gaps(reports), "enabled": hub.issue_report()}
         if method == "GET" and path == "/api/admin/timeline":
-            return {"events": hub.timeline(), "days": RUN_DAYS}
+            return dict(hub.timeline(), days=RUN_DAYS)
         match = re.fullmatch(r"/api/admin/reports/([\w-]+)/runs", path)
         if method == "GET" and match:
             return {"runs": hub.report_runs(match[1])}

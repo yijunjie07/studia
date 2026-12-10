@@ -131,7 +131,7 @@ class Studia:
         self.on_run = on_run
         # Hosted mode: every member/administrator/timer action on the administrator-only 时间线.
         self.on_event = on_event
-        # Hosted mode: how a 回放 went, for its report's timeline (on_replay(report_id, ok, note)); never on_run.
+        # Hosted mode: how a 回放 went, for its report's timeline (on_replay(report_id, job_id, ok, note)); never on_run.
         self.on_replay = on_replay
         # ("platform", course id) -> the stand-in course of a study 回放, so the task page can draw its units.
         self.sandboxes = {}
@@ -827,7 +827,7 @@ class Studia:
             on_replay = getattr(self, "on_replay", None)
             if outcome is not None and callable(on_replay):
                 try:
-                    on_replay(replay_of, *outcome)
+                    on_replay(replay_of, job["id"], *outcome)
                 except Exception:
                     logger.warning("回放结果没有记下", exc_info=True)
             if run is not None:

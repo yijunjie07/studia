@@ -557,12 +557,12 @@ class Accounts:
         """found, then each change. A member sees only where the report stands: not who moved it, nor the
         admin-side lines (replay_passed, and how an administrator's 回放 went)."""
         found = {"status": "open", "at": row["created"], "event": "found"}
-        keys = ("status", "at", "event", "note") if member else ("status", "at", "event", "note", "by")
+        keys = ("status", "at", "event", "note") if member else ("status", "at", "event", "note", "by", "job_id")
         return [found] + [{key: entry[key] for key in keys if key in entry} for entry in cls._timeline(row)
                           if not (member and entry.get("event") in ADMIN_EVENTS)]
 
     @classmethod
-    def _timeline_with(cls, row, status, at, event=None, note="", by=""):
+    def _timeline_with(cls, row, status, at, event=None, note="", by="", job_id=""):
         entry = {"status": status, "at": at}
         if event:
             entry["event"] = event
@@ -570,6 +570,8 @@ class Accounts:
             entry["note"] = note
         if by:
             entry["by"] = str(by)[:64]
+        if job_id and event in ("replay_ok", "replay_failed"):
+            entry["job_id"] = str(job_id)[:32]
         return json.dumps((cls._timeline(row) + [entry])[-MAX_REPORT_TIMELINE:], ensure_ascii=False)
 
     @classmethod
@@ -1029,14 +1031,14 @@ class Accounts:
         """The site's runs since a time, newest first: who ran what, how it went, in words (story)."""
         with self.lock:
             rows = self.db.execute(
-                "SELECT id, uid, username, platform, course_id, course_name, report_id, problems, at, brief_json, "
+                "SELECT id, job_id, uid, username, platform, course_id, course_name, report_id, problems, at, brief_json, "
                 "story_json, checks_json FROM runs WHERE at >= ? ORDER BY at DESC, rowid DESC LIMIT ?",
                 (since, limit)).fetchall()
         runs = []
         for row in rows:
             brief = self._parse_json(row["brief_json"], {})
             runs.append({
-                "id": row["id"], "at": row["at"], "username": row["username"] or "成员", "platform": row["platform"],
+                "id": row["id"], "job_id": row["job_id"], "at": row["at"], "username": row["username"] or "成员", "platform": row["platform"],
                 "course_id": row["course_id"], "course_name": row["course_name"], "report_id": row["report_id"],
                 "problems": row["problems"], "story": self._parse_json(row["story_json"], {}),
                 "checks": self._parse_json(row["checks_json"], {}) or None,
@@ -1089,7 +1091,7 @@ class Accounts:
                             (json.dumps(payload, ensure_ascii=False), row["id"]))
         return verdicts
 
-    def add_report_event(self, report_id, event, note="", by=""):
+    def add_report_event(self, report_id, event, note="", by="", job_id=""):
         """A line in a report's timeline that isn't a status change (replay_passed, replay_ok / replay_failed with
         the administrator who ran the 回放), at its current status."""
         with self.transaction():
@@ -1097,7 +1099,8 @@ class Accounts:
             if row is None:
                 return
             self.db.execute("UPDATE issue_reports SET timeline_json = ? WHERE id = ?",
-                            (self._timeline_with(row, row["status"], time.time(), event, note=str(note or "")[:120], by=by),
+                            (self._timeline_with(row, row["status"], time.time(), event, note=str(note or "")[:120], by=by,
+                                                 job_id=job_id),
                              row["id"]))
 
     def add_issue_note(self, check, *, uid, username, note):

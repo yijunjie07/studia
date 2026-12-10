@@ -250,7 +250,7 @@ class ReplayTaskTest(unittest.TestCase):
         mine = self.hub.member_reports(self.alice)["reports"][0]["timeline"]
         self.assertEqual([e["event"] for e in mine if "event" in e], ["found"])
         self.assertNotIn("admin", json.dumps(mine))
-        site = [e for e in self.hub.timeline() if e["type"] == "report" and e["event"] == "replay_ok"]
+        site = [e for e in self.hub.timeline()["events"] if e["type"] == "report" and e["event"] == "replay_ok"]
         self.assertEqual(site[0]["by"], "admin")
 
 

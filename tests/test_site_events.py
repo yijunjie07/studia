@@ -1,4 +1,5 @@
 """Members' and administrators' actions on the site's administrator-only 时间线."""
+import json
 import os
 import re
 import tempfile
@@ -7,9 +8,11 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+from core.issue_check import build_issue_check, make_finding
+from core.observability.runs import build_run
 from web.hosting import MAX_TIMELINE, HostedAccess, Hub
 from web.login import Login
-from web.server import NOT_HANDLED, ROUTES, HttpError, drain
+from web.server import JOBS, NOT_HANDLED, ROUTES, HttpError, drain
 
 
 class SiteEventsTest(unittest.TestCase):
@@ -69,6 +72,57 @@ class SiteEventsTest(unittest.TestCase):
                            self.ctx_alice)["id"]
         self.assertTrue(entered.wait(2))
         return job_id
+
+    def test_run_and_start_share_a_job_id_and_active_tracks_unfinished_jobs(self):
+        job_id = self.study()
+        self.assertEqual(self.call("GET", "/api/admin/timeline")["active"],
+                         [{"job_id": job_id, "state": "running", "username": "alice"}])
+
+        app = self.ctx_alice["app"]
+        self.call("POST", "/api/jobs/pause", {"id": job_id}, self.ctx_alice)
+        deadline = time.time() + 2
+        while app.jobs[job_id]["state"] != "paused" and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.call("GET", "/api/admin/timeline")["active"],
+                         [{"job_id": job_id, "state": "paused", "username": "alice"}])
+
+        self.call("POST", "/api/jobs/stop", {"id": job_id}, self.ctx_alice)
+        deadline = time.time() + 2
+        while (job_id in app.jobs or job_id in JOBS) and time.time() < deadline:
+            time.sleep(0.02)
+        result = self.call("GET", "/api/admin/timeline")
+        events = result["events"]
+        run = next(event for event in events if event["type"] == "run" and event["job_id"] == job_id)
+        start = next(event for event in events if event["type"] == "action" and event["kind"] == "start")
+        self.assertEqual(run["job_id"], start["job_id"])
+        self.assertNotIn(job_id, [job["job_id"] for job in result["active"]])
+
+    def test_replay_result_has_its_job_id_but_members_never_see_it(self):
+        node = {"id": "n9", "name": "虚拟仿真实验", "fileType": "vr_lab"}
+        finding = make_finding("unknown_type", name=node["name"], kind=node["fileType"], detail="未知类型",
+                               evidence={"stage": "study_unit", "unit": {"parser": "mooc.unit", "data": node}})
+        data = {"id": "source-job", "kind": "study", "title": "自动学习", "platform": "mooc", "course": "c1",
+                "course_name": "高等数学", "state": "done", "summary": "学习完成", "started": 100.0,
+                "ended": 160.0, "lines": [], "findings": [finding]}
+        self.hub.record_run(self.alice, build_issue_check(data, findings=[finding]), build_run(data))
+        report_id = self.hub.accounts.issue_reports()[0]["id"]
+        started = self.call("POST", "/api/admin/reports/%s/replay" % report_id, {"kind": "study"})
+        app = self.ctx_admin["app"]
+        deadline = time.time() + 5
+        while (started["id"] in app.jobs or started["id"] in JOBS) and time.time() < deadline:
+            time.sleep(0.02)
+
+        events = self.call("GET", "/api/admin/timeline")["events"]
+        replay = next(event for event in events if event["type"] == "report"
+                      and event["event"] in ("replay_ok", "replay_failed"))
+        self.assertEqual(replay["job_id"], started["id"])
+        self.assertTrue(all("job_id" not in event for event in events if event["type"] == "report"
+                            and event["event"] not in ("replay_ok", "replay_failed")))
+        mine = self.call("GET", "/api/my/reports", ctx=self.ctx_alice)
+        self.assertNotIn("job_id", json.dumps(mine))
+        with self.assertRaises(HttpError) as denied:
+            self.access.private(self.req, "GET", "/api/admin/timeline", {}, {}, self.ctx_alice)
+        self.assertEqual(denied.exception.status, 403)
 
     def test_a_members_job_actions_reach_the_real_admin_timeline(self):
         job_id = self.study()
@@ -209,14 +263,14 @@ class SiteEventsTest(unittest.TestCase):
                 patch.object(self.accounts, "issue_reports", return_value=[{
                     "id": "r", "platform": "zhs", "course_id": "c", "course_name": "课", "status": "open",
                     "timeline": [{"at": now - 3, "status": "open", "event": "found"}], "runs": []}]):
-            events = self.hub.timeline()
+            events = self.hub.timeline()["events"]
         self.assertEqual([e["id"] for e in events], ["run", events[1]["id"], "r:0"])
         self.assertEqual([e["type"] for e in events], ["run", "action", "report"])
         with patch.object(self.hub, "check_replays"), patch.object(self.accounts, "timeline_runs", return_value=[]), \
                 patch.object(self.accounts, "issue_reports", return_value=[]), \
                 patch.object(self.accounts, "timeline_events", return_value=[
                     {"id": str(i), "at": now - i} for i in range(MAX_TIMELINE + 10)]):
-            self.assertEqual(len(self.hub.timeline()), MAX_TIMELINE)
+            self.assertEqual(len(self.hub.timeline()["events"]), MAX_TIMELINE)
 
     def test_broken_event_callback_cannot_break_a_job(self):
         app = self.ctx_alice["app"]
