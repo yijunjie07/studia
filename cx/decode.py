@@ -78,17 +78,27 @@ def decode_course_list(text):
         clazz = node.find(class_name="clazzId")
         if title is None or cid is None or clazz is None:
             continue
-        href = title.attrs.get("href", "")
-        params = parse_qs(urlparse(href).query)
-        teacher = node.find(class_name="teacher")
+        # The real list (seen 2026-12-10): the name is a <span> inside <a href="...stucoursemiddle?...&cpi=...">,
+        # the course's own person id sits in <input class="curPersonId">, the teacher in <p class="color3" title>.
+        # The chapter pages want that cpi; the account's uid instead sends them to the login page.
+        person = node.find(class_name="curPersonId")
+        cpi = person.attrs.get("value", "") if person is not None else ""
+        if not cpi:
+            for link in [title] + list(node.find_all("a")):
+                found = (parse_qs(urlparse(link.attrs.get("href", "")).query).get("cpi") or [""])[0]
+                if found:
+                    cpi = found
+                    break
+        teacher = node.find(class_name="teacher") or node.find(class_name="color3")
+        teacher_name = (teacher.attrs.get("title") or teacher.text()) if teacher is not None else ""
         speed = node.find(class_name="course-progress")
         progress = re.search(r"\d+(?:\.\d+)?", speed.text()) if speed is not None else None
         rows.append({
-            "courseName": title.text(),
-            "teacher": teacher.text() if teacher is not None else "",
+            "courseName": title.attrs.get("title") or title.text(),
+            "teacher": teacher_name,
             "courseId": cid.attrs.get("value", ""),
             "clazzId": clazz.attrs.get("value", ""),
-            "cpi": (params.get("cpi") or [""])[0],
+            "cpi": cpi,
             "studySpeed": float(progress.group()) if progress else None,
         })
     if not rows and not any(marker in root.text() for marker in ("暂无课程", "没有课程", "您还没有课程")):
@@ -97,27 +107,59 @@ def decode_course_list(text):
 
 
 def decode_chapters(text):
+    """Chapters by unit. The real page (seen 2026-12-10): each unit is a .chapter_unit whose first .chapter_item
+    (no id) holds the unit's title; each chapter is a <div class="chapter_item" id="cur<knowledge id>"
+    title="<name>"> with its job count in <input class="knowledgeJobCount">. The hover tip next to the count
+    ("1个待完成任务点") is not the name."""
     root = _tree(text)
     result = []
     for group in root.find_all(class_name="chapter_unit"):
-        heading = group.find("h2") or group.find("h3") or group.find("h4")
+        heading = None
         chapters = []
-        for item in group.find_all("li"):
+        for item in group.find_all(class_name="chapter_item"):
             raw_id = item.attrs.get("id", "")
-            title = item.find(class_name="bntHoverTips") or item.find("span")
-            count = item.find(class_name="catalog_task")
-            count = count.find("input") if count is not None else None
+            if not raw_id.startswith("cur"):
+                if heading is None:
+                    span = item.find(class_name="catalog_name")
+                    span = span.find("span") if span is not None else None
+                    heading = (span.attrs.get("title") if span is not None else "") or (span.text() if span is not None else "")
+                continue
+            name = item.attrs.get("title", "")
+            if not name:
+                link = item.find(class_name="clicktitle")
+                sbar = link.find(class_name="catalog_sbar") if link is not None else None
+                name = link.text() if link is not None else ""
+                if sbar is not None and name.startswith(sbar.text()):
+                    name = name[len(sbar.text()):]
+            count = item.find(class_name="knowledgeJobCount")
+            if count is None:
+                task = item.find(class_name="catalog_task")
+                count = task.find("input") if task is not None else None
             try:
                 jobs = int(count.attrs.get("value", "0")) if count is not None else 0
             except ValueError:
                 jobs = 0
-            chapters.append({
-                "id": raw_id[3:] if raw_id.startswith("cur") else "",
-                "name": title.text() if title is not None else item.text(),
-                "jobCount": jobs,
-                "available": bool(raw_id),
-            })
-        result.append({"name": heading.text() if heading is not None else "章节", "chapters": chapters})
+            chapters.append({"id": raw_id[3:], "name": " ".join(name.split()) or "章节",
+                             "jobCount": jobs, "available": True})
+        if not chapters:
+            # Older pages (the reference projects' generation): the id sits on the <li>, a locked node has none.
+            old_heading = group.find("h2") or group.find("h3") or group.find("h4")
+            if old_heading is not None:
+                heading = old_heading.text()
+            for li in group.find_all("li"):
+                raw_id = li.attrs.get("id", "")
+                title = li.find(class_name="bntHoverTips") or li.find("span")
+                task = li.find(class_name="catalog_task")
+                count = task.find("input") if task is not None else None
+                try:
+                    jobs = int(count.attrs.get("value", "0")) if count is not None else 0
+                except ValueError:
+                    jobs = 0
+                chapters.append({"id": raw_id[3:] if raw_id.startswith("cur") else "",
+                                 "name": title.text() if title is not None else li.text(),
+                                 "jobCount": jobs, "available": bool(raw_id)})
+        if chapters or heading:
+            result.append({"name": " ".join((heading or "章节").split()), "chapters": chapters})
     if not result and not any(marker in root.text() for marker in ("暂无章节", "没有章节", "暂无课程内容")):
         raise ValueError("页面不是可识别的章节列表")
     return result
@@ -128,6 +170,10 @@ def decode_cards(text):
     payloads = []
     assignments = list(re.finditer(r"\bmArg\s*=\s*", text))
     for match in assignments:
+        if text[match.end():].startswith("$mArg"):
+            # A page past the last one comes back with the template placeholder unrendered
+            # (`try{ mArg = $mArg; }`, seen 2026-12-10): no cards there.
+            continue
         try:
             payload, _ = json.JSONDecoder().raw_decode(text[match.end():])
         except (ValueError, TypeError) as exc:

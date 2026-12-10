@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from cx.api import DESKTOP_UA, PASSPORT, UA, CxApi
-from cx.decode import decode_course_list
+from cx.decode import decode_cards, decode_course_list
 
 
 class FakeResponse:
@@ -55,6 +55,33 @@ class EmptyCourseListTest(unittest.TestCase):
                 '<div class="course-list"><div class="null-data"><p>暂无课程</p></div></div>'
                 '<script>function checkSuperClassStatus(courseId, classId) {}</script>')
         self.assertEqual(decode_course_list(page), [])
+
+
+class RealCourseListTest(unittest.TestCase):
+    def test_course_rows_carry_the_course_person_id(self):
+        # The shape a real account with courses got back (ids changed, text trimmed).
+        page = (
+            '<div class="course-list" id="courseList"><div id="stuNormalCourseListDiv">'
+            '<div class="course clearfix learnCourse stu_200" info="200_300" id="c_100">'
+            '<div class="course-cover"><input type="hidden" class="clazzId" name="clazzId" value="200"/>'
+            '<input type="hidden" class="courseId" name="courseId" value="100"/>'
+            '<input type="hidden" class="curPersonId" value="300"/>'
+            '<a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=100&clazzid=200&cpi=300&ismooc2=1&v=2"><img/></a></div>'
+            '<div class="course-info"><h3 class="inlineBlock"><a class="color1" '
+            'href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=100&clazzid=200&cpi=300&ismooc2=1&v=2">'
+            '<span class="course-name overHidden2" title="大学中庸精读">大学中庸精读</span></a></h3>'
+            '<p class="line2 color3" title="刘老师">刘老师</p><p>开课时间：2026-07-28～2027-01-31</p></div></div>'
+            '</div></div>')
+        (row,) = decode_course_list(page)
+        self.assertEqual((row["courseId"], row["clazzId"], row["cpi"]), ("100", "200", "300"))
+        self.assertEqual((row["courseName"], row["teacher"]), ("大学中庸精读", "刘老师"))
+
+
+class CardPagesTest(unittest.TestCase):
+    def test_a_page_past_the_last_reads_as_empty(self):
+        # Real page 2 of a one-page chapter: the template placeholder is left unrendered.
+        page = '<script>var mArg = ""; try{ mArg = $mArg; }catch(e){ } uParse(".ans-cc",null,mArg);</script>'
+        self.assertEqual(decode_cards(page), ({}, []))
 
 
 if __name__ == "__main__":

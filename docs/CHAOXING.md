@@ -639,7 +639,8 @@ C 的补充：作业页非预览模式有多个干扰的 `type` input，取名�
 **2026-12-10，一个没有课程的真实账号（只读）：**
 - 扫码登录走通：`passport2.chaoxing.com/login` 必须用**电脑浏览器的 User-Agent** 访问。用手机 UA 会被 302 到 `/mlogin`，那个页面没有二维码。登录页里 `uuid` / `enc` 是空的 hidden input，由 `refreshQRCode` 给出；`createqr` 返回 PNG；`getauthstatus/v2` 在没扫码时返回 `{"status": false, "type": "3", "mes": "未登录"}`。扫码确认后换登录状态成功，存下的 cookie 重建会话后 `signed_in()` 为真。
 - 课程列表 `mooc2-ans.chaoxing.com/mooc2-ans/visit/courselistdata` 能读；没有课程时返回带 `null-data` 和「暂无课程」的页面，`decode_course_list` 判为空列表。
-- **还没验证**：章节、任务卡片、学习写入、章节测验。这个账号没有课程，要等有课的成员实际使用。
+- 同一账号加了两门课后（只读）：课程行要用课程自己的 `cpi`（课程项里的 `<input class="curPersonId">`，也在课程链接的 `cpi=` 里），用账号 uid 去读章节页会被 302 到登录页。章节页的章节在 `<div class="chapter_item" id="cur<knowledgeid>" title="<章节名>">` 上，任务点数在 `<input class="knowledgeJobCount">`，旁边「N个待完成任务点」是提示不是名字。任务卡片翻页翻过最后一页时，页面里是没渲染的 `mArg = $mArg;`，按空页处理。两门课 65 个章节读出的任务卡片数（38、94）和章节页写的任务点数完全一致，类型只有视频和文档。
+- **还没验证**：学习写入（视频进度上报、文档完成）、完成状态的回查、章节测验。
 
 ## 9. 参考项目信息出处
 
