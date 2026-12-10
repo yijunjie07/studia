@@ -192,7 +192,10 @@ class Login:
             if login["refreshes"] > QR_REFRESHES:
                 platform.qr.pop(qid)["client"].close()
                 return {"status": "failed", "message": "二维码多次过期，请点击刷新"}
-            login["qr"], image = login["client"].login_qr()
+            try:
+                login["qr"], image = login["client"].login_qr()
+            except PlatformUnavailable:
+                return {"status": "waiting", "message": "二维码刷新失败，稍后自动重试"}
             return {"status": "refreshed", "message": "二维码已过期，已自动刷新", "qr": _data_url(image)}
         if status == 3:
             platform.qr.pop(qid)["client"].close()

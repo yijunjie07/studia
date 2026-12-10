@@ -1,7 +1,7 @@
 // The command palette, and the page-wide click and key handling.
 import { $, COLOR, ICON, esc, ring } from "./base.js";
 import { courseOf, focusedJob, go, key, platformOf, session, state, toggleTheme } from "./api.js";
-import { closeMe, homeOf, renderSidebar, switchPlatform } from "./sidebar.js";
+import { closeMe, closePlat, homeOf, openPlat, platKey, renderSidebar, switchPlatform } from "./sidebar.js";
 import { page } from "./motion.js";
 import { loadUnits } from "./units.js";
 import { closeJobMenu, jobAct, jobMenu, openJobMenu } from "./board.js";
@@ -50,9 +50,13 @@ function pageClick(event) {
   const t = event.target;
   if (!t.closest("[data-job-menu], [data-menu-keep]")) closeJobMenu();  // its items still act below: the hidden menu keeps them
   if (state.meOpen && !t.closest("[data-me]")) closeMe();
+  if (state.platOpen && !t.closest(".plat_switch")) closePlat();
+  const pick = t.closest("[data-plat-pick]");
+  if (pick) { state.platOpen = false; switchPlatform(pick.dataset.platPick); return; }
+  const platBtn = t.closest("[data-plat-switch]");
+  if (platBtn) { if (state.platOpen) closePlat(); else openPlat(); return; }
   if (t.closest("[data-me]")) { if (state.meOpen) closeMe(); else { state.meOpen = true; renderSidebar(); } return; }
   if (t.closest("[data-signout]")) { signOut(); return; }
-  const sw = t.closest("[data-switch]"); if (sw) { switchPlatform(sw.dataset.switch); return; }
   const target = t.closest("[data-go]"); if (target) { closeSheet(); go(target.dataset.go); }
   if (t.closest("[data-find]")) openFinder();
   if (t.closest("[data-toggle-theme]")) toggleTheme();
@@ -91,6 +95,9 @@ function pageClick(event) {
 window.addEventListener("keydown", (event) => {
   const mod = event.metaKey || event.ctrlKey;
   if (event.key === "Escape" && !jobMenu.hidden) { closeJobMenu(); return; }
+  // While the platform list is open the keyboard belongs to the list: arrows, Enter and Esc only, and no
+  // page-wide shortcut (s / f / ⇧S …) may fire through it.
+  if (state.platOpen) { platKey(event); return; }
   if (overlay.classList.contains("open")) {
     if (event.key === "Escape" || (mod && event.key.toLowerCase() === "k")) { event.preventDefault(); closeFinder(); }
     else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -100,7 +107,8 @@ window.addEventListener("keydown", (event) => {
     } else if (event.key === "Enter" && finderItems[finderIndex]) { closeFinder(); go(finderItems[finderIndex].hash); }
     return;
   }
-  if (mod && ["1", "2", "3"].includes(event.key) && state.platforms[event.key - 1]) { event.preventDefault(); switchPlatform(state.platforms[event.key - 1].id); return; }
+  // ⌘1…⌘9: one key per platform, however many the server lists.
+  if (mod && /^[1-9]$/.test(event.key) && state.platforms[event.key - 1]) { event.preventDefault(); switchPlatform(state.platforms[event.key - 1].id); return; }
   if (mod && event.key.toLowerCase() === "k") { event.preventDefault(); openFinder(); return; }
   if (mod && event.key.toLowerCase() === "j") { event.preventDefault(); toggleTheme(); return; }
   if (mod && event.key === ",") { event.preventDefault(); go("#/settings"); return; }

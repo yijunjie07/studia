@@ -24,7 +24,10 @@ const store = {
 /* ---------------------------------------------------------------- icons */
 
 const GITHUB_URL = "https://github.com/yijunjie07/studia";
-const COLOR = { mooc: "var(--mooc)", zhs: "var(--zhs)", zyk: "var(--zyk)" };
+const COLOR = { mooc: "var(--mooc)", zhs: "var(--zhs)", zyk: "var(--zyk)", cx: "var(--cx)" };
+// Which app scans a platform's code: the line under the login title, and the phone's "save it, then scan from the album" hint.
+// 超星学习通 (cx) is scanned with its own app, so it never shows 智慧树's.
+const SCAN_APP = { zhs: { scan: "智慧树 App", album: "知到 App" }, cx: { scan: "学习通 App", album: "学习通 App" } };
 function ring(percent, color = "var(--indigo)", size = 16) {
   const p = Math.max(0, Math.min(100, Number(percent) || 0));
   const r = size / 2 - 1.5, c = 2 * Math.PI * r, mid = size / 2;
@@ -55,6 +58,7 @@ const ICON = {
   chev: svg('<path d="m6 3.5 4.5 4.5L6 12.5"/>', 14),
   spark: svg('<path d="M8 1.8 9.4 6.6 14.2 8 9.4 9.4 8 14.2 6.6 9.4 1.8 8 6.6 6.6z"/>', 15),
   updown: svg('<path d="m5 6 3-3 3 3M5 10l3 3 3-3"/>', 12),
+  down: svg('<path d="m4 6 4 4 4-4"/>', 14),
   grip: '<svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor"><circle cx="3" cy="3" r="1.2"/><circle cx="7" cy="3" r="1.2"/><circle cx="3" cy="7" r="1.2"/><circle cx="7" cy="7" r="1.2"/><circle cx="3" cy="11" r="1.2"/><circle cx="7" cy="11" r="1.2"/></svg>',
   dots: '<svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><circle cx="3" cy="7" r="1.3"/><circle cx="7" cy="7" r="1.3"/><circle cx="11" cy="7" r="1.3"/></svg>',
   play: '<svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor"><path d="M3 1.6v8.8L10.4 6z"/></svg>',
@@ -74,4 +78,4 @@ ICON.queued = ICON.running;
 ICON.paused = ICON.stopped;
 const repoTag = () => `<a class="repo_tag" href="${GITHUB_URL}" target="_blank" rel="noopener noreferrer">${ICON.github}<span>GitHub</span><span class="repo_ext" aria-hidden="true">${ICON.external}</span></a>`;
 
-export { $, BUILD, COLOR, ICON, MOCK, OAUTH_NOTICE, RESET, TOKEN, esc, inkOf, params, repoTag, ring, sleep, store };
+export { $, BUILD, COLOR, ICON, MOCK, OAUTH_NOTICE, RESET, SCAN_APP, TOKEN, esc, inkOf, params, repoTag, ring, sleep, store };
