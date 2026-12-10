@@ -176,7 +176,8 @@ class TimelineNodeTest(TimelineCase):
             ("move", {}, "调整顺序"),
             ("stop", {}, "停止"),
             ("stop", {"by": "系统"}, "系统停止"),
-            ("restart_resume", {}, "服务更新后接着跑"),
+            ("restart_resume", {}, "服务重启后接着跑"),
+            ("restart_resume", {"by": "系统"}, "服务重启后接着跑"),  # 词本身已经说了是服务做的
             ("platform_login", {"platform": "mooc"}, "登录职教云"),
             ("platform_login", {"platform": "zhs"}, "登录智慧树"),
             ("platform_login", {"platform": "zyk"}, "登录资源库"),
@@ -195,6 +196,28 @@ class TimelineNodeTest(TimelineCase):
         html = res["html"]
         self.assertIn("alice · 大学英语", html)
         self.assertIn(">bob<", html)  # 没有课程：只显示成员
+
+    def test_start_word_puts_a_space_before_a_latin_job_title(self):
+        """中英文之间留一个空格：「开始 AI 答题」，不是「开始AI 答题」。"""
+        res = self._run([_action({}, kind="start", job_title="AI 答题", job_kind="answer"),
+                         dict(_action({}, kind="start", job_title="自动学习"), id="a2")])
+        self.assertEqual(res["words"]["0"], "开始 AI 答题")
+        self.assertEqual(res["words"]["1"], "开始自动学习")
+
+    def test_unknown_action_kind_says_caozuo(self):
+        """不认识的 kind 不把英文原文甩给用户。"""
+        res = self._run([_action({}, kind="teleport"), dict(_action({}, kind="teleport", by="管理员"), id="a2")])
+        self.assertEqual(res["words"]["0"], "操作")
+        self.assertEqual(res["words"]["1"], "管理员操作")
+        self.assertNotIn("teleport", res["html"])
+
+    def test_tip_says_the_result_word_once(self):
+        """带 note 的上报事件：结果词只出现一次（「词：note」），不重复。"""
+        event = {"type": "report", "id": "p1", "at": 1765340000.0, "event": "replay_passed", "status": "resolved",
+                 "report_id": "rp9", "platform": "mooc", "course_id": "c1", "course_name": "大学英语", "note": "试卷A"}
+        tip = self._run([event])["nodes"][0]["tip"]
+        self.assertIn("回放通过：试卷A", tip)
+        self.assertEqual(tip.count("回放通过"), 1)
 
     def test_problem_and_failed_nodes_still_open_the_report(self):
         warn = _done_run(id="r2", problems=2, report_id="rp1")
