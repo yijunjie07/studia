@@ -445,11 +445,13 @@ class Studia:
             self._check_conflicts(platform.id, course_id, kind)
             job = _new_job(kind, REPLAY_TITLE[kind], platform.id, course_id, course_name, replay_of=report_id)
             if kind == "answer":
-                exams = (sandbox.ZhsExams if platform.id == "zhs" else sandbox.MoocExams)(replay["papers"], course_name)
+                exams = (sandbox.ZhsExams if platform.id == "zhs"
+                         else sandbox.CxExams if platform.id == "cx"
+                         else sandbox.MoocExams)(replay["papers"], course_name)
                 job["papers"] = [item["name"] for _, item, _ in exams.entries()]
                 target = lambda: self._answer_replay(platform, exams, job)
             else:
-                course = sandbox.MoocCourse(replay["nodes"], course_name)
+                course = (sandbox.CxCourse if platform.id == "cx" else sandbox.MoocCourse)(replay["nodes"], course_name)
                 job.update(minutes=0, replay_units=len(course.nodes))
                 key = (platform.id, course_id)
                 self.sandboxes[key] = course
@@ -1043,7 +1045,12 @@ class Studia:
                 job.setdefault("findings", []).extend(findings)
 
     def _study_replay(self, course, job):
-        """A study 回放: the real MOOC study code on the kept units. Discussions and the course rating are left out."""
+        """A study 回放: the real study code on the kept units. Discussions and the course rating are left out."""
+        if job["platform"] == "cx":
+            self._run_handler(PLATFORMS["cx"]["handler"], {
+                "client": course, "course_rows": [course.row], "on_progress": self.progress_of(job),
+                "cancel_event": job["cancel"], "max_workers": 1}, job)
+            return "学习完成"
         self._run_handler(PLATFORMS["mooc"]["handler"], {
             "client": course, "course_rows": [course.row], "on_progress": self.progress_of(job),
             "cancel_event": job["cancel"], "max_workers": self.store.concurrency()["study"],

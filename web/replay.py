@@ -77,6 +77,15 @@ def replay_unit(capture):
 
         rule = resolve_zhs_course_rule(data.get("kind"))
         return (False, "还不支持这种课程") if rule is None else (True, rule.label)
+    if parser == "cx.unit":
+        from cx.rules import card_state
+
+        state = card_state(data if isinstance(data, dict) else {})
+        if state == "unknown":
+            return False, "还不支持这种任务点"
+        if state == "skipped":
+            return False, "这类任务点暂不支持自动完成"
+        return True, str(data.get("type") or "任务点")
     raise ValueError("unknown parser %r" % (parser,))
 
 
@@ -103,6 +112,9 @@ def replay_item(item, *, papers=(), units=None):
         return None
     capture = evidence.get("unit") or (units or {}).get((item.get("code"), item.get("kind")))
     if not isinstance(capture, dict):
+        return None
+    if capture.get("parser") == "cx.unit" and item.get("code") == "unverified_unit":
+        # The card itself was readable; the platform never confirmed the write. Only a real rerun tells.
         return None
     try:
         return replay_unit(capture)[0]
