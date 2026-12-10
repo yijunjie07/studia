@@ -816,9 +816,9 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .report_member_note { margin: 0 0 10px; font-size: 12.5px; color: var(--text-2); overflow-wrap: anywhere; }
 .report_member_note .link { margin-left: 8px; font-size: 12.5px; }
 .report_status .tab { height: 26px; padding: 0 12px; font-size: 12.5px; }
-/* 管理后台 · 时间线: one line through time, oldest on the left and 现在 at its right end, evenly spaced. Plain runs are
-   small graphite dots strung along it; a milestone is a dot in its colour on a stem, its label above and below the
-   line by turns: the time spaced out small, the course, one word in the same colour. */
+/* 管理后台 · 时间线: one line through time, oldest on the left and 现在 at its right end, evenly spaced. Everything is
+   a node: a dot on a stem, its label above and below the line by turns: the time spaced out small, who and what, one
+   word in the same colour. Only what needs a look is coloured; the rest is a small plain graphite dot. */
 .list_tools .tl_range { margin: 0 0 0 auto; }
 .tl_range .tab { height: 26px; padding: 0 12px; font-size: 12.5px; }
 .tl { border-radius: 8px; background: var(--card); box-shadow: 0 0 0 1px var(--line); overflow: hidden; }
@@ -838,22 +838,17 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .tl_day small, .tl_now small, .tl_label small { font: 500 10.5px/1.3 var(--mono); letter-spacing: .14em; color: var(--text-3); white-space: nowrap; }
 .tl_day small, .tl_now small { position: absolute; top: calc(50% + 12px); left: 0; }
 .tl_now small { left: -13px; }
-/* Plain runs: a dot each, tight together (the button is the string, for the keyboard; each dot has its own tip). */
-.tl_dots { flex: none; align-self: center; display: flex; height: 24px; margin-right: 6px; border-radius: 12px; }
-.tl_dots i { display: grid; place-items: center; width: 9px; height: 100%; }
-.tl_dots i::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--text-3); box-shadow: 0 0 0 2px var(--card); transition: transform .3s var(--ease); }
-.tl_dots i.idle::before { background: var(--card); box-shadow: inset 0 0 0 1px var(--text-3), 0 0 0 2px var(--card); }
-.tl_dots i.latest { width: 17px; }
-.tl_dots i.latest::before { width: 11px; height: 11px; background: rgb(var(--ink) / .78); box-shadow: 0 0 0 3px var(--card), 0 0 0 6px rgb(var(--ink) / .08); }
-@media (hover: hover) { .tl_dots i:hover::before { transform: scale(1.5); } }
-/* A milestone: only its dot, stem and label take the pointer, so a neighbour's label never hides behind its slot. */
+/* A node: only its dot, stem and label take the pointer, so a neighbour's label never hides behind its slot. */
 .tl_ms { --c: rgb(var(--ink) / .72); position: relative; flex: none; width: var(--step); pointer-events: none; }
 .tl_ms > * { pointer-events: auto; }
 .tl_ms.warn { --c: var(--gamboge); } .tl_ms.err { --c: var(--seal); } .tl_ms.pass { --c: var(--indigo); }
+.tl_ms.ok { --c: var(--text-3); }  /* a plain run, or something someone did */
 .tl_ms[data-timeline-report] { cursor: pointer; }
 .tl_dot { position: absolute; left: 4px; top: calc(50% - 6px); width: 12px; height: 12px; border-radius: 50%; background: var(--c); box-shadow: 0 0 0 3px var(--card); transition: transform .3s var(--ease); }
+.tl_ms.ok .tl_dot { left: 6px; top: calc(50% - 4px); width: 8px; height: 8px; }
 .tl_ms.status .tl_dot { background: var(--card); box-shadow: inset 0 0 0 1.5px var(--c), 0 0 0 3px var(--card); }
 .tl_ms.latest .tl_dot { left: 1px; top: calc(50% - 9px); width: 18px; height: 18px; box-shadow: 0 0 0 3px var(--card), 0 0 0 7px color-mix(in srgb, var(--c) 18%, transparent); }
+.tl_ms.latest.ok .tl_dot { left: 3px; top: calc(50% - 7px); width: 14px; height: 14px; }
 .tl_ms.latest.status .tl_dot { box-shadow: inset 0 0 0 2px var(--c), 0 0 0 3px var(--card), 0 0 0 7px rgb(var(--ink) / .07); }
 .tl_stem { position: absolute; left: 10px; width: 1px; margin-left: -.5px; height: 24px; background: color-mix(in srgb, var(--c) 45%, transparent); }
 .tl_ms.up .tl_stem { bottom: calc(50% + 6px); transform-origin: bottom; }
@@ -864,6 +859,18 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .tl_label b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: 13px; font-weight: 500; line-height: 1.4; }
 .tl_label em { font-size: 12px; font-style: normal; font-weight: 600; line-height: 1.4; color: var(--c); }
 .tl_ms.status .tl_label em { color: var(--text-2); }
+/* The word and, after it, the report's progress: 待处理 → 处理中 → 已修好 as three dots on a hairline, the steps
+   reached inked (gamboge, indigo, ink); 不支持 is one plain capsule. */
+.tl_out { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 8px; }
+.tl_fsm { display: inline-flex; align-items: center; gap: 7px; }
+.tl_fsm i { position: relative; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--card); box-shadow: inset 0 0 0 1px var(--text-3); }
+.tl_fsm i:not(:last-of-type)::after { content: ""; position: absolute; left: 100%; top: calc(50% - .5px); width: 7px; height: 1px; background: var(--line-2); }
+.tl_fsm i.on { box-shadow: none; }
+.tl_fsm i.on.st-open { background: var(--gamboge); }
+.tl_fsm i.on.st-fixing { background: var(--indigo); }
+.tl_fsm i.on.st-resolved { background: rgb(var(--ink) / .72); }
+.tl_fsm small { font-size: 11px; font-weight: 500; line-height: 1.3; color: var(--text-3); white-space: nowrap; }
+.tl_fsm.off { padding: 1px 7px; border-radius: 9px; box-shadow: inset 0 0 0 1px var(--line-2); }
 @media (hover: hover) {
   .tl_ms:hover .tl_dot { transform: scale(1.2); }
   .tl_ms[data-timeline-report]:hover .tl_label b { text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px; }
