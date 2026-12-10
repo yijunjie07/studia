@@ -28,6 +28,7 @@ from mooc.answer import AnswerRunner
 from core.api_client import RequestRateLimited
 from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.issue_check import build_issue_check, make_finding, should_report_failure
+from core.observability.runs import build_run, trail_add, unit_add
 from mooc.oauth_login import oauth_login
 from core.settings import SettingsStore
 from core.task_capabilities import task_type_label
@@ -98,7 +99,7 @@ class Studia:
     """All state behind the web UI; one running job at a time across platforms."""
 
     def __init__(self, store=None, oauth=oauth_login, *, reports_dir="ai_results", oauth_url=None, memory=None, mooc_memory=None,
-                 job_limit=None, zhs_parallel=None, answer_pace=None, issue_report=None, on_issue_check=None, peers=None, on_job=None):
+                 job_limit=None, zhs_parallel=None, answer_pace=None, issue_report=None, on_run=None, peers=None, on_job=None):
         self.store = store or SettingsStore()
         self.token = secrets.token_urlsafe(24)
         self.lock = threading.RLock()
@@ -118,8 +119,9 @@ class Studia:
         # Hosted mode: the admin controls post-task issue checks & reporting site-wide; locally it is in 偏好.
         self.issue_report = issue_report or self.store.issue_report
         self.issue_report_locked = issue_report is not None
-        # Hosted mode: silently feed post-task adaptation findings into the site-wide radar.
-        self.on_issue_check = on_issue_check
+        # Hosted mode: every finished job goes to the site's 时间线 (on_run(check, run)), and its adaptation findings,
+        # if any (check), into「适配上报」; it returns whether the check was filed.
+        self.on_run = on_run
         # Hosted mode: questions other people on this site asked in the same class, answered first (Hub.peer_questions).
         self.peers = peers or (lambda course_id, recruit_id: [])
         self.on_job = on_job
@@ -157,10 +159,17 @@ class Studia:
             if line:
                 job["lines"].insert(0, line)
                 del job["lines"][60:]
+                # The whole run, in order, for a 适配上报 (the page's lines above keep only the latest 60).
+                trail_add(job, {"t": time.time(), "level": line.get("level", ""), "text": line.get("text", "")})
         if job is not None and event.get("type") == "progress":
             _track(job.setdefault("progress", {}), event)
             if event.get("kind") == "unit" and event.get("status") != "running":
                 self._mark_unit(job, event.get("key"), event.get("status"))
+                unit_add(job, event.get("name"), event.get("status"))  # for the site's 时间线
+            elif event.get("kind") == "activity":
+                job.setdefault("activities", []).append({
+                    "key": event.get("key"), "name": event.get("name"), "status": event.get("status"),
+                    "done": event.get("completed"), "failed": event.get("failed"), "skipped": event.get("skipped")})
         for subscriber in list(self.subscribers):
             try:
                 subscriber.put_nowait(event)
@@ -700,16 +709,20 @@ class Studia:
                 self.courses.forget(platform, job["course"])
                 self.save_sessions(platform)
             check_enabled = self.issue_report() if callable(getattr(self, "issue_report", None)) else False
-            issue_check = None
+            issue_check = run = None
+            findings = list(job.get("findings") or ())
+            if state == "error" and not findings and not non_adaptation_error:
+                findings.append(make_finding("job_error", name=title, kind=job.get("kind") or "", detail=summary))
             if check_enabled and state not in ("stopped", "waiting"):
-                findings = list(job.get("findings") or ())
-                if state == "error" and not findings and not non_adaptation_error:
-                    findings.append(make_finding("job_error", name=title, kind=job.get("kind") or "", detail=summary))
                 issue_check = build_issue_check(
                     dict(job, state=state, summary=summary),
                     findings=findings,
                     course_meta=job.get("_course_meta"),
                 )
+            on_run = getattr(self, "on_run", None)  # never let the run record keep a job from ending
+            if callable(on_run):
+                run = build_run(dict(job, state=state, summary=summary, ended=time.time(),
+                                     findings=issue_check["items"] if issue_check else findings))
             with self.lock:
                 if self.closing and state == "stopped":
                     summary = INTERRUPTED
@@ -719,12 +732,15 @@ class Studia:
                     job["issue_check"] = issue_check
                 self._remember(job)
                 self.jobs.pop(job["id"], None)
+                # The history keeps the job; what was collected for the 时间线 and the report goes with the run.
+                for key in ("trail", "trail_cut", "captures", "unit_counts", "unit_states", "activities"):
+                    job.pop(key, None)
                 self._save()
-            if issue_check is not None and callable(self.on_issue_check):
+            if run is not None:
                 try:
-                    filed = bool(self.on_issue_check(dict(issue_check)))
+                    filed = bool(on_run(dict(issue_check) if issue_check is not None else None, run))
                 except Exception:
-                    logger.debug("自动记录适配检查结果失败", exc_info=True)
+                    logger.warning("任务记录或适配检查结果没有存下", exc_info=True)
                 else:
                     if filed:
                         with self.lock:
@@ -945,6 +961,7 @@ class Studia:
                 if platform.id == "zyk":
                     # The shared runner takes course["id"] as courseInfoId; a 资源库 row's id may be the enrollment.
                     course = dict(course, id=course.get("courseInfoId") or course.get("id"))
+                runner.capture = None
                 try:
                     result = runner.run_paper(course, item, category)
                 except (CaptchaRequired, StudyTimeLimit) as exc:
@@ -980,6 +997,10 @@ class Studia:
                             else ("id", "answerCount", "frequency", "zhs")
                         )
                         fields = core.log.summarize_fields(item, keys=field_keys)
+                        capture = getattr(runner, "capture", None)
+                        if isinstance(capture, dict) and capture.get("questions"):
+                            # The whole paper goes with the report, so a fix can be replayed against all of it.
+                            job.setdefault("captures", []).append(dict(capture, name=name, kind=kind_label, status=status))
                         runner_findings = [f for f in result.get("findings") or () if isinstance(f, dict)]
                         if runner_findings:
                             # The runner already split the paper by cause, each with its snapshot.

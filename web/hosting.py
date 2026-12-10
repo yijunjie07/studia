@@ -38,9 +38,10 @@ from mooc.memory import MoocDatabaseAnswerMemory
 from ai.client import AIClient, AIError
 from core.ai_config import AIConfig, DEFAULT_PROVIDER_NAME, default_config
 from core.settings import ANSWER_PACES, SettingsError, SettingsStore
-from web.accounts import EMAIL, AccountError, Accounts, Sessions, Throttle
+from web.accounts import EMAIL, MAX_TIMELINE, RUN_DAYS, AccountError, Accounts, Sessions, Throttle
 from web.preferences import key_hint
 from web.qa import PEERS_MARKER, POSTS_FILE
+from web.replay import replay_item, replay_paper
 from web.server import MAX_JOBS, MAX_PENDING, NOT_HANDLED, HttpError, Reply, Studia, StudiaServer, _EventLogHandler, drain, \
     keep_passports, make_handler
 
@@ -303,6 +304,12 @@ class Hub:
         # Mail costs the site's sender reputation: at most 5 an hour per person, per account and per address.
         self.mail_throttle = Throttle(limit=5, window=3600)
         self.report_throttle = Throttle(limit=30, window=3600)
+        # 题目回放 of each kept run: a run never changes and the code only changes with a restart (a deploy),
+        # so each is worked out once per process. A rerun's verdict from before this start was made by older code.
+        self.replays = {}
+        self.started_at = time.time()
+        self.replays_checked = False
+        self.replay_lock = threading.Lock()
         # Per account across all addresses: high enough that a few strangers can't lock someone out,
         # low enough to stop a guesser that rotates addresses (each address still gets 5).
         self.user_throttle = Throttle(limit=30)
@@ -337,7 +344,7 @@ class Hub:
                              zhs_parallel=lambda: bool(self.accounts.setting("zhs_parallel_study", False)),
                              answer_pace=self.answer_pace,
                              issue_report=self.issue_report,
-                             on_issue_check=lambda check, uid=uid: self.record_issue_check(uid, check),
+                             on_run=lambda check, run, uid=uid: self.record_run(uid, check, run),
                              peers=lambda course_id, recruit_id, uid=uid: self.peer_questions(uid, course_id, recruit_id),
                              on_job=self.notify_site_jobs)
                 app.owner = (self.accounts.user(uid) or {}).get("username", uid)
@@ -694,18 +701,169 @@ class Hub:
         return {"enabled": True, "reports": self.accounts.member_issue_reports(uid),
                 "seen_at": seen if isinstance(seen, (int, float)) else 0}
 
-    def record_issue_check(self, uid, check):
-        """Silently aggregate post-task adaptation findings into the site-wide radar when enabled."""
-        if not self.issue_report() or not isinstance(check, dict):
+    def record_run(self, uid, check, run):
+        """One finished task: into the site's 时间线, with its adaptation findings (check, may be None) filed in
+        「适配上报」when that is on, and the course's report checked against what it did. Returns whether filed."""
+        if not isinstance(run, dict):
             return False
         user = self.accounts.user(uid) or {}
         username = user.get("username") or uid
-        self.accounts.submit_issue_report(check, uid=uid, username=username, source="auto")
+        enabled = self.issue_report()
+        before = self.accounts.course_report_keys(run.get("platform"), run.get("course_id")) if enabled else None
+        report_id, filed = "", False
+        if enabled and isinstance(check, dict):
+            for paper in run.get("papers") or ():
+                # What the run's own code made of each paper: replay only proves a fix where it failed then.
+                if isinstance(paper, dict):
+                    result = replay_paper(paper)
+                    paper["failed_then"] = result["total"] - result["ok"]
+            report_id = self.accounts.submit_issue_report(check, uid=uid, username=username, source="auto")["id"]
+            filed = True
+        checks = None
+        if before is not None:
+            found = {Accounts._item_key(item) for item in (check or {}).get("items") or () if isinstance(item, dict)}
+            checks = self.accounts.apply_rerun(run, found=found, before=before, at=time.time(), username=username)
+        problems = len((check or {}).get("items") or ()) or len((run.get("story") or {}).get("problems") or ())
+        self.accounts.add_run(run, uid=uid, username=username, report_id=report_id, problems=problems, checks=checks)
+        if filed or checks:
+            try:
+                self.notify_open_reports()
+            except Exception:
+                logger.exception("适配上报状态通知失败")
+        return filed
+
+    def run_replay(self, run_id):
+        """Each captured paper of one run read again by the parsers running now: name, kind, status, parser,
+        total, ok and the questions that still fail."""
+        cached = self.replays.get(run_id)
+        if cached is None:
+            cached = [dict({key: paper.get(key) for key in ("name", "kind", "status", "parser", "failed_then")},
+                           **replay_paper(paper))
+                      for paper in self.accounts.issue_run_papers(run_id) if isinstance(paper, dict)]
+            self.replays[run_id] = cached
+        return cached
+
+    def report_checks(self, report):
+        """How each item of a report stands now, as item["check"] = {"how", "state"}, and report["verified"].
+
+        how: replay (the code once couldn't read what the platform sent; replayed with the code running now) or
+        rerun (the platform's side; the next real run of the course tells). state: pass, fail (replay still
+        fails), again (a real run hit it again with the code running now), or wait (no run since)."""
+        replay = report.get("replay") or {}
+        papers = replay.get("papers") or ()
+        items = (report.get("payload") or {}).get("items") or []
+        units = {}
+        for item in items:
+            capture = (item.get("evidence") or {}).get("unit") if isinstance(item, dict) else None
+            if isinstance(capture, dict):
+                units.setdefault((item.get("code"), item.get("kind")), capture)
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            verify = item.get("verify") if isinstance(item.get("verify"), dict) else {}
+            recent = (verify.get("at") or 0) > self.started_at  # judged by the code running now
+            replayed = replay_item(item, papers=papers, units=units)
+            if replayed is not None:
+                state = "again" if verify.get("state") == "fail" and recent else "pass" if replayed else "fail"
+                item["check"] = {"how": "replay", "state": state}
+            else:
+                state = ("pass" if verify.get("state") == "pass" else
+                         "again" if verify.get("state") == "fail" and recent else "wait")
+                item["check"] = {"how": "rerun", "state": state}
+        report["verified"] = bool(items) and all(isinstance(i, dict) and i["check"]["state"] == "pass" for i in items)
+        return report
+
+    def check_replays(self):
+        """Once per start (after a deploy): a report whose replays now pass, where they failed, gets a
+        replay_passed line in its timeline, unless it got one since its latest problem."""
+        with self.replay_lock:
+            if self.replays_checked:
+                return
+            self.replays_checked = True
         try:
-            self.notify_open_reports()
+            for report in self.accounts.issue_reports():
+                if report["status"] not in ("open", "fixing"):
+                    continue
+                report["replay"] = self.report_replay(report)
+                self.report_checks(report)
+                passed = [item.get("name") or item.get("label") or "" for item in report["payload"].get("items") or ()
+                          if isinstance(item, dict) and item.get("check") == {"how": "replay", "state": "pass"}]
+                if not passed:
+                    continue
+                latest = max([report["created"]] + [run["at"] for run in report.get("runs") or ()])
+                if any(e.get("event") == "replay_passed" and e["at"] >= latest for e in report["timeline"]):
+                    continue
+                note = "、".join(passed[:3]) + (" 等 %d 项" % len(passed) if len(passed) > 3 else "")
+                self.accounts.add_report_event(report["id"], "replay_passed", note=note)
         except Exception:
-            logger.exception("适配上报状态通知失败")
-        return True
+            logger.exception("适配上报回放检查失败")
+
+    def reports(self):
+        """「适配上报」for the admin: every report with its replay and each item's check."""
+        self.check_replays()
+        reports = self.accounts.issue_reports()
+        for report in reports:
+            report["replay"] = self.report_replay(report)
+            self.report_checks(report)
+        return reports
+
+    def timeline(self):
+        """The site's 时间线 for the last RUN_DAYS days, newest first: each finished task (what it did, in words)
+        and each report's lines (found, status changes and who made them, again, replay passed)."""
+        self.check_replays()
+        since = time.time() - RUN_DAYS * 86400
+        events = [dict(run, type="run") for run in self.accounts.timeline_runs(since)]
+        for report in self.accounts.issue_reports():
+            for index, entry in enumerate(report["timeline"]):
+                if entry["at"] < since:
+                    continue
+                events.append({
+                    "type": "report", "id": "%s:%d" % (report["id"], index), "at": entry["at"],
+                    "event": entry.get("event") or "status", "status": entry["status"], "note": entry.get("note", ""),
+                    "by": entry.get("by", ""), "report_id": report["id"], "platform": report["platform"],
+                    "course_id": report["course_id"], "course_name": report["course_name"],
+                })
+        events.sort(key=lambda e: e["at"], reverse=True)
+        return events[:MAX_TIMELINE]
+
+    def report_replay(self, report):
+        """The latest capture of each paper behind a report, replayed: {"papers": [...], "total", "ok"}, or None
+        when no run kept any questions."""
+        papers, seen = [], set()
+        for run in report.get("runs") or ():  # newest first
+            if not run.get("papers"):
+                continue
+            for paper in self.run_replay(run["id"]):
+                key = (paper.get("name"), paper.get("kind"))
+                if key not in seen:
+                    seen.add(key)
+                    papers.append(paper)
+        if not papers:
+            return None
+        return {"papers": papers, "total": sum(p["total"] for p in papers), "ok": sum(p["ok"] for p in papers)}
+
+    def report_runs(self, report_id):
+        """Every kept run of one report with its whole log; papers as their replay, without the questions."""
+        runs = self.accounts.issue_runs(report_id)
+        for run in runs:
+            run["papers"] = self.run_replay(run["id"]) if run.get("papers") else []
+        return runs
+
+    def report_questions(self, report_id):
+        """The questions behind a report, for tools/save_fixture: the latest capture of each paper."""
+        report = self.accounts.issue_report_course(report_id)
+        if report is None:
+            raise HttpError(404, "这条上报记录不存在")
+        papers, seen = [], set()
+        for run in self.accounts.issue_runs(report_id):
+            for paper in run.get("papers") or ():
+                key = (paper.get("name"), paper.get("kind"))
+                if isinstance(paper, dict) and key not in seen:
+                    seen.add(key)
+                    papers.append(paper)
+        if not papers:
+            raise HttpError(404, "这条上报没有存下题目")
+        return dict(report, studia="questions", papers=papers)
 
     def smtp(self):
         return self.site_store.get("smtp")
@@ -1320,12 +1478,25 @@ class HostedAccess:
         if method == "GET" and path == "/api/admin/jobs":
             return {"people": hub.all_jobs()}
         if method == "GET" and path == "/api/admin/reports":
-            reports = hub.accounts.issue_reports()
+            reports = hub.reports()
             return {"reports": reports, "gaps": summarize_issue_gaps(reports), "enabled": hub.issue_report()}
+        if method == "GET" and path == "/api/admin/timeline":
+            return {"events": hub.timeline(), "days": RUN_DAYS}
+        match = re.fullmatch(r"/api/admin/reports/([\w-]+)/runs", path)
+        if method == "GET" and match:
+            return {"runs": hub.report_runs(match[1])}
+        match = re.fullmatch(r"/api/admin/reports/([\w-]+)/questions", path)
+        if method == "GET" and match:
+            data = hub.report_questions(match[1])
+            hub.audit("admin:download_questions", actor=me["username"], target=data.get("course_name", ""))
+            return Reply(json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8"),
+                         content_type="application/json; charset=utf-8",
+                         headers={"Content-Disposition": 'attachment; filename="studia-questions-%s.json"' % match[1]})
         match = re.fullmatch(r"/api/admin/reports/([\w-]+)/status", path)
         if method == "POST" and match:
             try:
-                hub.accounts.set_issue_report_status(match[1], str(body.get("status") or ""), str(body.get("note") or ""))
+                hub.accounts.set_issue_report_status(match[1], str(body.get("status") or ""), str(body.get("note") or ""),
+                                                     by=me["username"])
             except AccountError as exc:
                 raise HttpError(400, str(exc))
             hub.notify_open_reports()
@@ -1424,6 +1595,8 @@ def _job_limit(value):
 
 def serve_hosted(hub, host, port):
     logging.getLogger().addHandler(_EventLogHandler())
+    # After a deploy: which reports the new code now reads, as a line in the 时间线 at about deploy time.
+    threading.Thread(target=hub.check_replays, name="replay-check", daemon=True).start()
     server = StudiaServer((host, port), None)
     server.daemon_threads = True
     server.RequestHandlerClass = make_handler(HostedAccess(hub, server.server_address[1]))

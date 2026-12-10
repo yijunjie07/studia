@@ -629,8 +629,15 @@ class AiCourseObservabilityTest(unittest.TestCase):
                      4: self._bad(4, 7, "排序题"), 5: self._bad(5, 5, "连线题")}
         client = FakeClient(questions)
         ai = FakeAI(["B"] * 5)
-        result = runner(client, ai).run_paper(COURSE, homework_item(), 1)
+        paper_runner = runner(client, ai)
+        result = paper_runner.run_paper(COURSE, homework_item(), 1)
         self.assertEqual((result["status"], result["failure_class"]), ("error", "adaptation"))
+        # Every question read goes with the report, so a fix can be replayed against the whole paper.
+        from core.observability.runs import normalize_paper
+        from web.replay import replay_paper
+        self.assertEqual([q["id"] for q in paper_runner.capture["questions"]], [1, 2, 3, 4, 5])
+        replayed = replay_paper(normalize_paper(dict(paper_runner.capture, name="作业")))
+        self.assertEqual((replayed["ok"], [row["no"] for row in replayed["failed"]]), (2, [2, 4, 5]))
         self.assertEqual(client.call("exam_question"), [1, 2, 3, 4, 5])
         self.assertEqual([(f["reason_key"], f["evidence"]["question_no"]) for f in result["findings"]],
                          [("qtype:5", "2、5"), ("qtype:7", "4")])

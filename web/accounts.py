@@ -17,6 +17,7 @@ from pathlib import Path
 
 from core.log import redact
 from core.observability.findings import _headline
+from core.observability.runs import TRAIL_HEAD, normalize_papers, normalize_trail, rerun_check
 
 ITERATIONS = 600_000  # PBKDF2-SHA256, OWASP 2023; scrypt is missing from LibreSSL builds
 USERNAME = re.compile(r"^[\w.\-]{2,32}$")
@@ -37,6 +38,11 @@ MAX_MEMBER_NOTE = 120
 ISSUE_REPORT_SOURCES = ("auto", "manual")
 MAX_REPORT_REPORTERS = 50
 MAX_REPORT_ITEMS = 30
+# Every finished task on the site is one row of runs, its 时间线 for RUN_DAYS. A run that fed a report also keeps
+# its whole log and the questions of the papers that went wrong, for that report's latest MAX_REPORT_RUNS runs.
+MAX_REPORT_RUNS = 12
+RUN_DAYS = 30
+MAX_TIMELINE = 3000
 COURSE_REPORT_MIGRATION = "issue_reports_per_course_v1"
 
 
@@ -117,6 +123,24 @@ class Accounts:
             payload_json TEXT NOT NULL,
             created REAL NOT NULL,
             updated REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS runs (
+            id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL DEFAULT '',
+            uid TEXT NOT NULL DEFAULT '',
+            username TEXT NOT NULL DEFAULT '',
+            platform TEXT NOT NULL DEFAULT '',
+            course_id TEXT NOT NULL DEFAULT '',
+            course_name TEXT NOT NULL DEFAULT '',
+            report_id TEXT NOT NULL DEFAULT '',
+            problems INTEGER NOT NULL DEFAULT 0,
+            at REAL NOT NULL,
+            brief_json TEXT NOT NULL,
+            story_json TEXT NOT NULL DEFAULT '{}',
+            checks_json TEXT NOT NULL DEFAULT 'null',
+            trail_json TEXT NOT NULL DEFAULT '[]',
+            papers_json TEXT NOT NULL DEFAULT '[]');
+        CREATE INDEX IF NOT EXISTS runs_at ON runs (at);
+        CREATE INDEX IF NOT EXISTS runs_report ON runs (report_id, at);
     """
 
     def __init__(self, directory):
@@ -521,18 +545,23 @@ class Accounts:
                 and isinstance(entry.get("at"), (int, float))][-MAX_REPORT_TIMELINE:]
 
     @classmethod
-    def _public_timeline(cls, row):
+    def _public_timeline(cls, row, *, member=False):
+        """found, then each change. A member sees only where the report stands: not who moved it, nor the
+        admin-side replay_passed lines."""
         found = {"status": "open", "at": row["created"], "event": "found"}
-        return [found] + [{key: entry[key] for key in ("status", "at", "event", "note") if key in entry}
-                          for entry in cls._timeline(row)]
+        keys = ("status", "at", "event", "note") if member else ("status", "at", "event", "note", "by")
+        return [found] + [{key: entry[key] for key in keys if key in entry} for entry in cls._timeline(row)
+                          if not (member and entry.get("event") == "replay_passed")]
 
     @classmethod
-    def _timeline_with(cls, row, status, at, event=None, note=""):
+    def _timeline_with(cls, row, status, at, event=None, note="", by=""):
         entry = {"status": status, "at": at}
         if event:
             entry["event"] = event
         if note:
             entry["note"] = note
+        if by:
+            entry["by"] = str(by)[:64]
         return json.dumps((cls._timeline(row) + [entry])[-MAX_REPORT_TIMELINE:], ensure_ascii=False)
 
     @classmethod
@@ -855,6 +884,172 @@ class Accounts:
                     "report_count": report_count, "reporter_count": max(1, len(reporters)),
                     "status": status, "source": "auto"}
 
+    # ------------------------------------------------------------ runs (the site's 时间线)
+
+    def add_run(self, run, *, uid, username, report_id="", problems=0, checks=None, at=None):
+        """One finished task (core/observability/runs.build_run), once per job. A run that fed a report also keeps
+        its log and papers; older runs lose them beyond the report's latest MAX_REPORT_RUNS and go after RUN_DAYS."""
+        if not isinstance(run, dict):
+            return None
+        at = time.time() if at is None else at
+        job_id = str(run.get("job_id") or "")[:32]
+        report_id = str(report_id or "")
+        number = lambda value: value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+        cut = run.get("cut")
+        trail = normalize_trail(run.get("trail")) if report_id else []
+        papers = normalize_papers(run.get("papers")) if report_id else []
+        brief = {
+            "job_kind": str(run.get("job_kind") or "")[:32],
+            "job_title": str(run.get("job_title") or "")[:40],
+            "state": str(run.get("state") or "")[:24],
+            "summary": str(run.get("summary") or "")[:180],
+            "started": number(run.get("started")),
+            "ended": number(run.get("ended")),
+            "lines": len(trail),
+            "cut": cut if trail and isinstance(cut, int) and not isinstance(cut, bool) and cut > 0 else 0,
+            "cut_at": TRAIL_HEAD,
+            "papers": [{key: paper[key] for key in ("name", "kind", "status", "parser", "failed_then") if key in paper}
+                       | {"total": len(paper["questions"])} for paper in papers],
+        }
+        story = run.get("story") if isinstance(run.get("story"), dict) else {}
+        run_id = secrets.token_hex(8)
+        with self.transaction():
+            if job_id:
+                known = self.db.execute("SELECT id FROM runs WHERE job_id = ?", (job_id,)).fetchone()
+                if known is not None:
+                    return known["id"]
+            self.db.execute(
+                "INSERT INTO runs (id, job_id, uid, username, platform, course_id, course_name, report_id, problems, at, "
+                "brief_json, story_json, checks_json, trail_json, papers_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (run_id, job_id, str(uid or ""), str(username or "成员")[:64], str(run.get("platform") or "")[:32],
+                 str(run.get("course_id") or "")[:128], str(run.get("course_name") or "")[:160], report_id,
+                 max(0, int(problems or 0)), at, json.dumps(brief, ensure_ascii=False), json.dumps(story, ensure_ascii=False),
+                 json.dumps(checks, ensure_ascii=False), json.dumps(trail, ensure_ascii=False),
+                 json.dumps(papers, ensure_ascii=False)),
+            )
+            if report_id:
+                stale = self.db.execute(
+                    "SELECT id, brief_json FROM runs WHERE report_id = ? AND (trail_json != '[]' OR papers_json != '[]') "
+                    "AND id NOT IN (SELECT id FROM runs WHERE report_id = ? ORDER BY at DESC, rowid DESC LIMIT ?)",
+                    (report_id, report_id, MAX_REPORT_RUNS)).fetchall()
+                for old in stale:
+                    lean = dict(self._parse_json(old["brief_json"], {}), lines=0, cut=0, papers=[])
+                    self.db.execute("UPDATE runs SET trail_json = '[]', papers_json = '[]', brief_json = ? WHERE id = ?",
+                                    (json.dumps(lean, ensure_ascii=False), old["id"]))
+            # Out of the 时间线 after RUN_DAYS, except what a report still replays and copies.
+            self.db.execute(
+                "DELETE FROM runs WHERE at < ? AND (report_id = '' OR id NOT IN (SELECT r.id FROM runs AS r "
+                "WHERE r.report_id = runs.report_id ORDER BY r.at DESC, r.rowid DESC LIMIT ?))",
+                (at - RUN_DAYS * 86400, MAX_REPORT_RUNS),
+            )
+        return run_id
+
+    @classmethod
+    def _run_brief(cls, row):
+        brief = cls._parse_json(row["brief_json"], {})
+        return dict(brief, id=row["id"], at=row["at"], username=row["username"] or "成员")
+
+    def issue_run_briefs(self):
+        """{report id: [run brief, newest first]}: the runs that fed each report, without their logs."""
+        with self.lock:
+            rows = self.db.execute("SELECT id, report_id, username, at, brief_json FROM runs WHERE report_id != '' "
+                                   "ORDER BY at DESC, rowid DESC").fetchall()
+        briefs = {}
+        for row in rows:
+            briefs.setdefault(row["report_id"], []).append(self._run_brief(row))
+        return briefs
+
+    def issue_runs(self, report_id):
+        """The runs that fed one report, newest first, each with its whole log ("trail") and papers."""
+        if not report_id:
+            return []
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM runs WHERE report_id = ? ORDER BY at DESC, rowid DESC",
+                                   (str(report_id),)).fetchall()
+        return [dict(self._run_brief(row), trail=self._parse_json(row["trail_json"], []),
+                     papers=self._parse_json(row["papers_json"], [])) for row in rows]
+
+    def issue_report_course(self, report_id):
+        row = self._one("SELECT platform, course_id, course_name FROM issue_reports WHERE id = ?", str(report_id or ""))
+        return {key: row[key] for key in ("platform", "course_id", "course_name")} if row is not None else None
+
+    def issue_run_papers(self, run_id):
+        row = self._one("SELECT papers_json FROM runs WHERE id = ?", str(run_id or ""))
+        return self._parse_json(row["papers_json"], []) if row is not None else []
+
+    def timeline_runs(self, since, limit=MAX_TIMELINE):
+        """The site's runs since a time, newest first: who ran what, how it went, in words (story)."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, uid, username, platform, course_id, course_name, report_id, problems, at, brief_json, "
+                "story_json, checks_json FROM runs WHERE at >= ? ORDER BY at DESC, rowid DESC LIMIT ?",
+                (since, limit)).fetchall()
+        runs = []
+        for row in rows:
+            brief = self._parse_json(row["brief_json"], {})
+            runs.append({
+                "id": row["id"], "at": row["at"], "username": row["username"] or "成员", "platform": row["platform"],
+                "course_id": row["course_id"], "course_name": row["course_name"], "report_id": row["report_id"],
+                "problems": row["problems"], "story": self._parse_json(row["story_json"], {}),
+                "checks": self._parse_json(row["checks_json"], {}) or None,
+                **{key: brief.get(key) for key in ("job_kind", "job_title", "state", "summary", "started", "ended")},
+            })
+        return runs
+
+    def course_report_keys(self, platform, course_id):
+        """The item keys of a course's report before a run files to it; None when the course has none."""
+        platform, course_id = self._course_key(platform, course_id)
+        if not course_id:
+            return None
+        row = self._one("SELECT payload_json FROM issue_reports WHERE fingerprint = ?",
+                        self._course_fingerprint(platform, course_id, ""))
+        if row is None:
+            return None
+        items = self._parse_json(row["payload_json"], {}).get("items")
+        return {self._item_key(item) for item in items if isinstance(item, dict)} if isinstance(items, list) else set()
+
+    def apply_rerun(self, run, *, found, before, at, username):
+        """A later real run of a reported course checks the report's items it reached: passed, or hit again
+        (in found, or reached and failed). Items new with this run aren't checked. Returns what it decided:
+        {"pass": [names], "fail": [names]}, or None when it decided nothing."""
+        platform, course_id = self._course_key(run.get("platform"), run.get("course_id"))
+        if not course_id:
+            return None
+        fingerprint = self._course_fingerprint(platform, course_id, "")
+        verdicts = {"pass": [], "fail": []}
+        with self.transaction():
+            row = self.db.execute("SELECT * FROM issue_reports WHERE fingerprint = ?", (fingerprint,)).fetchone()
+            if row is None:
+                return None
+            payload = self._parse_json(row["payload_json"], {})
+            items = payload.get("items") if isinstance(payload.get("items"), list) else []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                key = self._item_key(item)
+                if key not in before:
+                    continue
+                verdict = False if key in found else rerun_check(item, run)
+                if verdict is None:
+                    continue
+                state = "pass" if verdict else "fail"
+                item["verify"] = {"state": state, "at": at, "by": str(username or "")[:64]}
+                verdicts[state].append(str(item.get("name") or item.get("label") or "")[:60])
+            if not verdicts["pass"] and not verdicts["fail"]:
+                return None
+            self.db.execute("UPDATE issue_reports SET payload_json = ? WHERE id = ?",
+                            (json.dumps(payload, ensure_ascii=False), row["id"]))
+        return verdicts
+
+    def add_report_event(self, report_id, event, note=""):
+        """A line in a report's timeline that isn't a status change (replay_passed), at its current status."""
+        with self.transaction():
+            row = self.db.execute("SELECT * FROM issue_reports WHERE id = ?", (str(report_id or ""),)).fetchone()
+            if row is None:
+                return
+            self.db.execute("UPDATE issue_reports SET timeline_json = ? WHERE id = ?",
+                            (self._timeline_with(row, row["status"], time.time(), event, note=str(note or "")[:120]), row["id"]))
+
     def add_issue_note(self, check, *, uid, username, note):
         """Attach the member's latest explanation to an already archived course row."""
         if not isinstance(check, dict) or not check.get("fingerprint"):
@@ -886,7 +1081,8 @@ class Accounts:
     def issue_reports(self):
         with self.lock:
             rows = self.db.execute("SELECT * FROM issue_reports ORDER BY updated DESC").fetchall()
-        items = [self._report_public(row) for row in rows]
+        runs = self.issue_run_briefs()
+        items = [dict(self._report_public(row), runs=runs.get(row["id"], [])) for row in rows]
         rank = {"open": 0, "fixing": 1, "resolved": 2, "ignored": 3}
         items.sort(key=lambda r: (
             rank.get(r["status"], 3),
@@ -902,7 +1098,7 @@ class Accounts:
         with self.lock:
             return self.db.execute("SELECT COUNT(*) FROM issue_reports WHERE status = 'open'").fetchone()[0]
 
-    def set_issue_report_status(self, report_id, status, note=""):
+    def set_issue_report_status(self, report_id, status, note="", by=""):
         """Move a report along; 不支持 needs a note for members (sending it again with a new note edits it)."""
         if status not in ISSUE_REPORT_STATUSES:
             raise AccountError("状态只能是待处理、处理中、已修好或不支持")
@@ -918,7 +1114,7 @@ class Accounts:
             now = time.time()
             self.db.execute(
                 "UPDATE issue_reports SET status = ?, timeline_json = ?, updated = ? WHERE id = ?",
-                (status, self._timeline_with(row, status, now, note=note), now, row["id"]),
+                (status, self._timeline_with(row, status, now, note=note, by=by), now, row["id"]),
             )
 
     def member_issue_reports(self, uid):
@@ -947,7 +1143,7 @@ class Accounts:
                 "course_name": row["course_name"],
                 "status": row["status"],
                 "note": self._member_note(row),  # what to do instead, for 不支持
-                "timeline": self._public_timeline(row),
+                "timeline": self._public_timeline(row, member=True),
                 "items": items,
                 "reported": entry.get("source") == "manual",
             })
@@ -960,6 +1156,9 @@ class Accounts:
             ).rowcount
             if deleted == 0:
                 raise AccountError("这条上报记录不存在")
+            # The runs stay in the 时间线; only what they kept for this report goes.
+            self.db.execute("UPDATE runs SET report_id = '', trail_json = '[]', papers_json = '[]' WHERE report_id = ?",
+                            (str(report_id or ""),))
 
 
 class Sessions:

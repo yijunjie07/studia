@@ -1,8 +1,8 @@
 // 管理后台: its lists (paged, filtered, searched) and the console page.
 import { $, ICON, esc, store } from "./base.js";
-import { ago, api, session, state, toast } from "./api.js";
+import { ago, api, go, session, state, toast } from "./api.js";
 import { INITIAL } from "./sidebar.js";
-import { EASE_IO, LABEL, applySpeed, demoSpeed, moves, page, scanned, setPage, setQuiet } from "./motion.js";
+import { EASE_IO, LABEL, STATE_WORD, applySpeed, demoSpeed, moves, page, scanned, setPage, setQuiet } from "./motion.js";
 import { TOUCH } from "./units.js";
 import { VIEWS } from "./views.js";
 import { ISSUE_PILL, SHARE_LABEL } from "./account.js";
@@ -14,7 +14,98 @@ import {
 
 /* ---------------------------------------------------------------- views */
 
-const ADMIN_TABS = [["people", "用户"], ["invites", "邀请码"], ["reports", "适配上报"], ["oauth", "OAuth"], ["site", "站点"], ["logs", "日志"]];
+/* 适配上报: the runs kept with a report, each with its whole log, read when its card opens (they can be long).
+   A report's newest run is part of the key, so a run filed since is read again. */
+const reportRuns = new Map();  // report id -> { key, runs } | { key, promise } | { key, error }
+const runsKey = (r) => `${r.id}:${r.runs?.[0]?.id || ""}`;
+function loadRuns(r) {
+  const key = runsKey(r), have = reportRuns.get(r.id);
+  if (!r.runs?.length) return Promise.resolve([]);
+  if (have?.key === key && !have.error) return have.promise || Promise.resolve(have.runs);
+  const promise = api(`/api/admin/reports/${encodeURIComponent(r.id)}/runs`).then(
+    (data) => { reportRuns.set(r.id, { key, runs: data.runs || [] }); return data.runs || []; },
+    (error) => { reportRuns.set(r.id, { key, error: error.message }); return []; });
+  reportRuns.set(r.id, { key, promise });
+  return promise;
+}
+// A report's status as a pill: the reports tab's colours, ADAPT_STATUS's words.
+const STATUS_META_OF = (status) => [{ open: "wait", fixing: "blue" }[status] || "", ADAPT_STATUS[status]?.[1] || status];
+// How a report item is being checked (web/hosting.py report_checks), in the words used everywhere.
+const CHECK_WORD = {
+  "replay:pass": ["blue", "回放通过"], "replay:fail": ["wait", "回放未过"], "replay:again": ["red", "又出现"],
+  "rerun:pass": ["blue", "重跑通过"], "rerun:again": ["red", "又出现"], "rerun:wait": ["", "等重跑"],
+};
+const checkPill = (check) => {
+  const [cls, word] = CHECK_WORD[`${check?.how}:${check?.state}`] || [];
+  return word ? `<span class="pill ${cls}">${word}</span>` : "";
+};
+// A paper's result, as the task page says it (jobs.js STATUS).
+const PAPER_WORD = { submitted: "已交卷", saved: "已保存答案", preview: "已生成答案", error: "出错", ai_error: "AI 出错", skipped: "跳过",
+  submission_unknown: "交卷结果未知", waiting: "等你操作", paused: "已暂停", success: "完成" };
+const EVALUATION_WORD = { submitted: "已提交五星评价", evaluated: "之前评价过", failed: "没能提交", skipped: "跳过" };
+// 时间线: what one run did, in words, oldest first (time, level, text), from its story (core/observability/runs.py).
+function storyRows(e) {
+  const s = e.story || {}, rows = [];
+  rows.push({ time: e.started ? shortTime(e.started) : "", level: "", text: `开始${e.job_title || LABEL[e.job_kind] || "任务"}` });
+  if (s.units) {
+    const u = s.units;
+    rows.push({ time: "", level: u.failed ? "error" : u.skipped ? "warn" : "",
+      text: [`完成 ${u.done} 个资源`, u.skipped ? `跳过 ${u.skipped} 个` : "", u.failed ? `失败 ${u.failed} 个` : ""].filter(Boolean).join("，") });
+  }
+  for (const p of s.papers || []) {
+    rows.push({ time: "", level: ["error", "ai_error"].includes(p.status) ? "error" : ["submitted", "saved", "preview"].includes(p.status) ? "" : "warn",
+      text: `${p.name}：${PAPER_WORD[p.status] || p.status || "未完成"}` });
+  }
+  for (const a of s.activities || []) {
+    const text = a.name === "课程评价" ? `课程评价：${EVALUATION_WORD[a.status] || a.status}`
+      : a.status === "failed" && !a.done && !a.failed ? `${a.name}：没能完成`
+      : `${a.name}：${[a.done || a.failed || a.skipped ? `参与 ${a.done} 个` : "没有要参与的", a.skipped ? `跳过 ${a.skipped} 个` : "", a.failed ? `失败 ${a.failed} 个` : ""].filter(Boolean).join("，")}`;
+    rows.push({ time: "", level: a.status === "failed" ? "error" : "", text });
+  }
+  for (const p of s.problems || []) {
+    rows.push({ time: "", level: p.bucket === "failed" ? "error" : "warn", text: `${p.label}：${p.name}${p.detail && p.detail !== p.label ? `（${p.detail}）` : ""}` });
+  }
+  if (e.checks?.pass?.length) rows.push({ time: "", level: "", text: `重跑通过：${e.checks.pass.join("、")}` });
+  if (e.checks?.fail?.length) rows.push({ time: "", level: "error", text: `又出现：${e.checks.fail.join("、")}` });
+  rows.push({ time: e.ended ? shortTime(e.ended) : "", level: e.state === "error" ? "error" : "",
+    text: `结束 · ${[STATE_WORD[e.state] || e.state, e.summary].filter(Boolean).join(" · ")}` });
+  return rows;
+}
+// "13:14:05": the lines of one run sit within a day.
+const clock = (t) => {
+  const d = new Date(t * 1000), two = (n) => String(n).padStart(2, "0");
+  return `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+};
+const levelClass = (level) => (level === "error" ? "err" : level === "warn" ? "warn" : "");
+// A run's lines in order; where a long run had its middle dropped, a line says how many.
+function trailRows(run) {
+  const rows = (run.trail || []).map((l) => ({ time: l.t ? clock(l.t) : "", level: l.level, text: l.text }));
+  if (run.cut) rows.splice(run.cut_at || 60, 0, { time: "", level: "", text: `… 中间省略 ${run.cut} 行` });
+  return rows;
+}
+function runMarkdown(runs) {
+  const run = runs?.[0];
+  if (!run?.trail?.length) return "";
+  const head = [run.username, shortTime(run.started || run.at), run.job_title, STATE_WORD[run.state] || run.state].filter(Boolean).join(" · ");
+  return `\n\n#### 最近一次运行（${head}）\n${trailRows(run).map((l) => `- ${l.time ? `[${l.time}] ` : ""}${l.text}`).join("\n")}`;
+}
+function replayMarkdown(replay) {
+  if (!replay?.papers?.length) return "";
+  return `\n\n#### 题目回放（当前代码）\n${replay.papers.map((p) => `- ${p.name}${p.kind ? `（${p.kind}）` : ""}：${p.ok}/${p.total} 题能解析${
+    (p.failed || []).length ? "；" + p.failed.slice(0, 10).map((f) => `第 ${f.no} 题 ${f.error}`).join("；") : ""}`).join("\n")}`;
+}
+// Safari lets a page write the clipboard only during the click: hand it the text while it is still being read.
+function copyText(text) {
+  if (window.ClipboardItem && navigator.clipboard?.write) {
+    try {
+      return navigator.clipboard.write([new ClipboardItem({ "text/plain": text.then((t) => new Blob([t], { type: "text/plain" })) })])
+        .catch(() => text.then((t) => navigator.clipboard.writeText(t)));
+    } catch { /* an older ClipboardItem without promises: write it once read */ }
+  }
+  return text.then((t) => navigator.clipboard.writeText(t));
+}
+
+const ADMIN_TABS = [["people", "用户"], ["timeline", "时间线"], ["invites", "邀请码"], ["reports", "适配上报"], ["oauth", "OAuth"], ["site", "站点"], ["logs", "日志"]];
 /* 用户 and 邀请码 grow with the site, so each is a list that pages, filters and searches. What a list is
    showing stays while the console is open; the page size is remembered in the browser. */
 const PAGE_SIZES = [10, 20, 50, 100];
@@ -113,7 +204,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
       setQuiet(false);
     }
   }
-  const need = { people: ["users"], invites: ["invites", "users"], reports: ["reports"], oauth: ["settings"], site: ["settings", "memory"], logs: [] }[tab];
+  const need = { people: ["users"], timeline: ["timeline"], invites: ["invites", "users"], reports: ["reports"], oauth: ["settings"], site: ["settings", "memory"], logs: [] }[tab];
   let data;
   // "local": the same lists drawn again (a search, a filter, another page), without reading them again.
   if (refresh === "local" && adminData?.tab === tab) data = adminData.data;
@@ -176,6 +267,60 @@ async function adminView(refresh = false, tab = state.adminTab) {
       <div class="models">${pageOf("invites", rows).map(inviteRow).join("")
         || `<div class="model plain"><span class="m1"><small class="sans">${invites.length ? "没有符合条件的邀请码" : "还没有邀请码"}</small></span></div>`}</div>
       ${pagerHtml("invites", rows.length, "个")}`;
+  } else if (tab === "timeline") {
+    const list = adminList("timeline"), q = list.q.trim().toLowerCase();
+    const events = data.timeline?.events || [];
+    const who = (e) => (e.type === "run" ? e.username : ["found", "regressed", "replay_passed"].includes(e.event) ? "系统" : e.by || "管理员");
+    const isProblem = (e) => e.type === "run" && (e.problems > 0 || e.state === "error" || e.checks?.fail?.length > 0);
+    const people = [...new Set(events.map(who))];
+    const FACETS = [
+      ["result", "结果", [["problem", "出问题", isProblem], ["ok", "正常", (e) => e.type === "run" && !isProblem(e)],
+        ["report", "上报变化", (e) => e.type === "report"]]],
+      ["who", "成员", people.map((name) => [name, name, (e) => who(e) === name])],
+      ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"], ["zyk", "资源库"]].map(([k, name]) => [k, name, (e) => e.platform === k])],
+      ["job", "任务", [["study", "自动学习", (e) => e.job_kind === "study"], ["answer", "AI 答题", (e) => e.job_kind === "answer"],
+        ["other", "其他", (e) => e.type === "run" && e.job_kind !== "study" && e.job_kind !== "answer"]]],
+    ];
+    const text = (e) => [who(e), e.course_name, e.job_title, e.summary, e.note,
+      ...((e.story?.problems) || []).map((p) => `${p.label} ${p.name}`), ...((e.story?.papers) || []).map((p) => p.name)].join(" ").toLowerCase();
+    const found = events.filter((e) => !q || text(e).includes(q));
+    const { rows, counts } = facetFilter("timeline", found, FACETS);
+    // A report line says what happened to the report; a run's pill says how it went.
+    const REPORT_WORD = { found: ["wait", "发现问题"], regressed: ["red", "又出现"], replay_passed: ["blue", "回放通过"] };
+    const runPill = (e) => {
+      const pills = [];
+      const fresh = e.problems - (e.checks?.fail?.length || 0);  // a problem met again is counted as 又出现
+      if (fresh > 0) pills.push(["wait", `${fresh} 个问题`]);
+      if (e.checks?.pass?.length) pills.push(["blue", `重跑通过 ${e.checks.pass.length} 项`]);
+      if (e.checks?.fail?.length) pills.push(["red", `又出现 ${e.checks.fail.length} 项`]);
+      if (!pills.length) pills.push({ done: ["", "正常"], error: ["red", "失败"], waiting: ["wait", "等你操作"], stopped: ["", "已停止"] }[e.state] || ["", STATE_WORD[e.state] || e.state]);
+      return pills.map(([cls, word]) => `<span class="pill ${cls}">${esc(word)}</span>`).join("");
+    };
+    const timelineRow = (e) => {
+      const plat = `<span class="plat ${esc(e.platform)}">${INITIAL[e.platform] || "?"}</span>`;
+      if (e.type === "report") {
+        const [cls, word] = REPORT_WORD[e.event] || [STATUS_META_OF(e.status)[0], `设为${STATUS_META_OF(e.status)[1]}`];
+        return `<div class="report_entry" data-key="${esc(e.id)}">
+          <div class="model report_row timeline_row" role="button" tabindex="0" data-timeline-report="${esc(e.report_id)}" data-course="${esc(e.course_name)}">
+            ${plat}<span class="m1"><b>${esc(who(e))}</b><span class="timeline_course">${esc(e.course_name)}</span>
+            <small class="sans">${shortTime(e.at)} · 适配上报${e.note ? ` · ${esc(e.note)}` : ""}</small></span>
+            <span class="row_btns"><span class="pill ${cls}">${esc(word)}</span></span></div></div>`;
+      }
+      const open = state.timelineOpen === e.id;
+      return `<div class="report_entry ${open ? "open" : ""}" data-key="${esc(e.id)}">
+        <div class="model report_row timeline_row" role="button" tabindex="0" data-timeline-open="${esc(e.id)}" aria-expanded="${open}">
+          ${plat}<span class="m1"><b>${esc(e.username)}</b><span class="timeline_course">${esc(e.course_name)}</span>
+          <small class="sans">${shortTime(e.ended || e.at)} · ${esc(e.job_title || LABEL[e.job_kind] || "任务")}</small></span>
+          <span class="row_btns">${runPill(e)}</span></div>
+        ${open ? `<div class="report_detail" data-timeline-detail="${esc(e.id)}">
+          <div class="report_logs timeline_story">${storyRows(e).map((l) => `<div class="line ${levelClass(l.level)}">
+            <time>${esc(l.time)}</time><span class="lv"></span><span class="msg">${esc(l.text)}</span></div>`).join("")}</div>
+          ${e.report_id ? `<button class="link" data-timeline-report="${esc(e.report_id)}" data-course="${esc(e.course_name)}">去看上报 →</button>` : ""}</div>` : ""}</div>`;
+    };
+    body = `${listTools("timeline", "搜索成员或课程", FACETS, counts)}
+      <div class="models">${pageOf("timeline", rows).map(timelineRow).join("")
+        || `<div class="model plain"><span class="m1"><small class="sans">${events.length ? "没有符合条件的记录" : `最近 ${data.timeline?.days || 30} 天没有记录`}</small></span></div>`}</div>
+      ${pagerHtml("timeline", rows.length, "条")}`;
   } else if (tab === "reports") {
     const list = adminList("reports"), q = list.q.trim().toLowerCase();
     const reports = data.reports?.reports || [];
@@ -220,7 +365,6 @@ async function adminView(refresh = false, tab = state.adminTab) {
     const reportDetail = (r) => {
       const p = r.payload || {};
       const items = p.items || [];
-      const logs = p.logs || [];
       const shares = p.shares ? Object.entries(p.shares).filter(([, v]) => v > 0).map(([k, v]) => `${SHARE_LABEL[k] || k} ${v} 分`).join(" · ") : "";
       const metaLine = [
         `平台：${PLAT_NAME[r.platform] || r.platform}`,
@@ -229,8 +373,17 @@ async function adminView(refresh = false, tab = state.adminTab) {
         p.progress != null ? `进度：${p.progress}%` : "",
         shares ? `考核：${shares}` : "",
       ].filter(Boolean).join(" · ");
-      const timeline = (r.timeline || []).map((e) =>
-        `${e.event === "regressed" ? "又出现" : TIMELINE_WORD[e.status] || e.status} ${shortTime(e.at)}`).join(" → ");
+      // 题目回放: every captured paper read again by the code running now. Blue: it failed then and reads whole now.
+      const replay = r.replay;
+      const replayHtml = replay?.papers?.length ? `<div class="report_subhead report_subhead_bar">题目回放<span class="grow"></span>
+          <button class="btn small" data-report-questions="${esc(r.id)}">下载题目</button></div>
+        <div class="report_people">${replay.papers.map((p) => {
+          const fails = p.failed || [];
+          const failText = fails.slice(0, 5).map((f) => `第 ${f.no} 题：${f.error}`).join("；") + (p.total - p.ok > 5 ? ` 等 ${p.total - p.ok} 题` : "");
+          return `<div class="report_person"><b>${esc(p.name)}</b><span class="sub">${esc([p.kind, `${p.total} 题`].filter(Boolean).join(" · "))}</span>
+            <span class="grow"></span><span class="pill ${p.ok < p.total ? "wait" : p.failed_then ? "blue" : ""}">${p.ok}/${p.total}</span>
+            ${fails.length ? `<span class="report_fail">${esc(failText)}</span>` : ""}</div>`;
+        }).join("")}</div>` : "";
       const memberNote = r.status === "ignored" ? [...(r.timeline || [])].reverse().find((e) => e.status === "ignored")?.note || "" : "";
       const noteForm = state.reportNote === r.id ? `<form class="report_note" data-report-note="${esc(r.id)}">
           <input class="row_input" name="note" maxlength="120" required autocomplete="off" value="${esc(memberNote)}"
@@ -239,22 +392,20 @@ async function adminView(refresh = false, tab = state.adminTab) {
           <button type="button" class="btn small" data-report-note-cancel>取消</button></form>`
         : memberNote ? `<p class="report_member_note">给成员的说明：${esc(memberNote)}<button class="link" data-report-note-edit="${esc(r.id)}">修改</button></p>` : "";
       return `<div class="report_detail" data-report-detail="${esc(r.id)}">
-        <div class="report_meta">${esc(metaLine)}</div>
-        ${timeline ? `<div class="report_meta">${esc(timeline)}</div>` : ""}
+        <div class="report_meta">${esc(metaLine)}<button class="link report_timeline_link" data-timeline-course="${esc(r.course_name)}">看这门课的时间线</button></div>
         <div class="report_subhead">问题（${items.length}）</div>
         <div class="issue_list">${items.map((it, i) => `<div class="issue_item">
           <div class="issue_item_head"><span class="pill ${ISSUE_PILL[it.bucket] || ""}">${esc(it.label || it.code)}</span>
-            <b>${esc(it.name || "未命名")}</b>${it.kind ? `<code class="issue_kind">${esc(it.kind)}</code>` : ""}</div>
+            <b>${esc(it.name || "未命名")}</b>${it.kind ? `<code class="issue_kind">${esc(it.kind)}</code>` : ""}
+            <span class="grow"></span>${checkPill(it.check)}</div>
           ${it.detail ? `<p class="issue_desc">${esc(it.detail)}</p>` : ""}
           ${it.fields ? `<code class="issue_fields">${esc(it.fields)}</code>` : ""}
           ${issueEvidenceHtml(it.evidence, `${r.id}:${i}`)}</div>`).join("") || '<p class="issue_desc">无条目明细</p>'}</div>
+        ${replayHtml}
         ${(r.reporters || []).length ? `<div class="report_subhead">成员（${r.reporter_count} 人 · ${r.report_count} 次）</div>
           <div class="report_people">${r.reporters.slice(0, 10).map((u) => `<div class="report_person"><b>${esc(u.username)}</b>
             ${u.count > 1 ? `<span class="when">${u.count} 次</span>` : ""}
             <span class="when">${u.at ? ago(u.at) : ""}</span>${u.note ? `<span class="report_note">${esc(u.note)}</span>` : ""}</div>`).join("")}</div>` : ""}
-        ${logs.length ? `<div class="report_subhead">日志</div>
-          <div class="report_logs">${logs.slice(0, 12).map((l) => `<div class="line ${l.level === "error" ? "err" : l.level === "warn" ? "warn" : ""}">
-            <time>${esc(l.time || "")}</time><span class="lv"></span><span class="msg">${esc(l.text || "")}</span></div>`).join("")}</div>` : ""}
         ${noteForm}
         <div class="report_actions">
           <div class="tabs seg report_status" role="radiogroup" aria-label="处理状态">${["open", "fixing", "resolved", "ignored"].map((k) =>
@@ -270,7 +421,8 @@ async function adminView(refresh = false, tab = state.adminTab) {
       return `<div class="report_entry ${open ? "open" : ""}" data-key="${esc(r.id)}">
         <div class="model report_row">
           <span class="plat ${esc(r.platform)}">${INITIAL[r.platform] || "?"}</span>
-          <span class="m1"><b>${esc(r.course_name)}</b><span class="pill ${pillCls}">${pillWord}</span><span class="pill">${r.reporter_count} 人 · ${r.report_count} 次</span>
+          <span class="m1"><b>${esc(r.course_name)}</b><span class="pill ${pillCls}">${pillWord}</span>${r.verified && (r.status === "open" || r.status === "fixing")
+            ? '<span class="pill blue">验证通过</span>' : ""}<span class="pill">${r.reporter_count} 人 · ${r.report_count} 次</span>
             <small class="sans">${esc(r.headline)} · ${esc(LABEL[r.job_kind] || r.job_kind)}${r.course_type ? ` · ${esc(r.course_type)}` : ""} · ${ago(r.updated)}</small></span>
           <span class="row_btns">
             <button class="btn small" data-report-expand="${esc(r.id)}" aria-expanded="${open}">${open ? "收起" : "详情"}</button>
@@ -493,12 +645,40 @@ async function adminView(refresh = false, tab = state.adminTab) {
       }
     });
   });
+  // 时间线: a run opens on what it did; a report line, or a run's「去看上报」, opens its report.
+  on("[data-timeline-open]", (el) => {
+    const id = el.dataset.timelineOpen;
+    state.timelineOpen = state.timelineOpen === id ? null : id;
+    VIEWS.admin("local", tab).then(() => {
+      const panel = state.timelineOpen && page.querySelector(`[data-timeline-detail="${CSS.escape(state.timelineOpen)}"]`);
+      if (panel) moves(panel, scanned(-6), { duration: 420, easing: EASE_IO });
+    });
+  });
+  on("[data-timeline-report]", (el) => {
+    const list = adminList("reports");
+    Object.assign(list, { q: el.dataset.course || "", page: 1, facets: {}, open: null });
+    state.reportOpen = el.dataset.timelineReport;
+    go("#/admin/reports");
+  });
+  page.querySelectorAll(".timeline_row[role=button]").forEach((el) => (el.onkeydown = (event) => {
+    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); el.click(); }
+  }));
+  on("[data-timeline-course]", (el) => {
+    Object.assign(adminList("timeline"), { q: el.dataset.timelineCourse, page: 1, facets: {}, open: null });
+    state.timelineOpen = null;
+    go("#/admin/timeline");
+  });
+  on("[data-report-questions]", (el) => {
+    location.href = `/api/admin/reports/${encodeURIComponent(el.dataset.reportQuestions)}/questions`;
+  });
   on("[data-report-copy]", (el) => {
     const report = (data.reports?.reports || []).find((x) => x.id === el.dataset.reportCopy);
     if (!report) return;
     const notes = (report.reporters || []).filter((u) => u.note).map((u) => `${u.username}: ${u.note}`).join("；");
-    const text = formatIssueMarkdown(report.payload || report, notes);
-    navigator.clipboard?.writeText(text).then(() => toast("已复制诊断详情"), () => toast("复制失败，请手动展开查看"));
+    // The diagnostic, then what the code running now makes of the papers, then the latest run's whole log.
+    const text = formatIssueMarkdown(report.payload || report, notes) + replayMarkdown(report.replay);
+    copyText(loadRuns(report).then((runs) => text + runMarkdown(runs)))
+      .then(() => toast("已复制诊断详情"), () => toast("复制失败，请手动展开查看"));
   });
   on("[data-report-fixture]", (el) => {
     const ref = el.dataset.reportFixture, cut = ref.lastIndexOf(":");

@@ -544,6 +544,7 @@ class ZHSAnswerRunner:
         self.all_memory = memory
         self.memory = memory
         self.reused = 0
+        self.capture = None
         self.ai_ok = 0
         self.ai_retries = 0
         self.guessed = 0
@@ -572,6 +573,9 @@ class ZHSAnswerRunner:
         self._course_name = course.get("courseName") or ""
         name = item.get("name") or "未命名试卷"
         kind = z.get("kind")
+        # The questions of this paper as the platform sent them: the server files them with a 适配上报 so a
+        # fix can be replayed against the whole paper (core/observability/runs.py).
+        self.capture = None
         self.reused = 0
         self.ai_ok = 0
         self.ai_retries = 0
@@ -849,6 +853,7 @@ class ZHSAnswerRunner:
     def _prepare_shared_sheet(self, name, raw_sheet, *, paper_kind=""):
         items = []
         groups = {}
+        self.capture = {"parser": "zhs.shared", "questions": list(raw_sheet)}
         for index, raw in enumerate(raw_sheet, 1):
             try:
                 items.extend(prepare_shared_items(raw))
@@ -930,6 +935,8 @@ class ZHSAnswerRunner:
                         yield entry, prepared
                     return
                 fetched = False
+                captured = []
+                self.capture = {"parser": "zhs.exam", "questions": captured, "allow_images": allow_images}
                 # After the first question that can't be parsed the paper is not answered, but the rest is
                 # still read (no AI) so one report names every problem in it, like the shared pre-scan.
                 groups = {}
@@ -947,10 +954,13 @@ class ZHSAnswerRunner:
                         raw = self.client.exam_question(
                             test_id, paper_id, entry["questionId"], entry["version"])
                         fetched = True
+                        captured.append(raw)
                         prepared = prepare(raw, allow_images)
                     except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt):
                         raise
                     except Exception as exc:
+                        if len(captured) < index:  # not even read: keep the numbers in step with the paper
+                            captured.append(raw)
                         extra = self._parse_failure_extra(raw)
                         logger.warning("%s · 第 %d 题解析失败：%s%s", self._label(name), index, exc, extra)
                         if isinstance(exc, (PlatformUnavailable, requests.RequestException)):

@@ -388,6 +388,9 @@ class AnswerRunner:
         self.clock_factory = clock_factory
         self.progress = Reporter(on_progress)
         self.reused = False
+        # The questions of the paper last read, as the platform sent them: the server files them with a
+        # 适配上报 so a fix can be replayed against the whole paper (core/observability/runs.py).
+        self.capture = None
         self.service_cooldown_until = 0.0
         self.manual_answer = manual_answer
         self.confirm_submit = confirm_submit
@@ -493,6 +496,7 @@ class AnswerRunner:
         if not availability.available:
             raise TaskUnavailableError(availability.reason, availability.failure_class)
         self.reused = False
+        self.capture = None
         self.progress.detail("准备试卷：" + paper_display_name(item))
         self.progress.questions("读取试卷", 0)
         path = report_path(self.output_dir, self.api.user_id, course, paper_exam_id(item))
@@ -613,6 +617,8 @@ class AnswerRunner:
                     ],
                 )
             raw_questions = get_questions_from_paper(paper)
+            if isinstance(raw_questions, list) and raw_questions:
+                self.capture = {"parser": "mooc", "questions": raw_questions}
             if not raw_questions:
                 logger.warning(
                     "MOOC · 课程「%s」· 试卷「%s」（exam_id=%s）· 试卷为空或结构不受支持 · 原始字段：%s",

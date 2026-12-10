@@ -805,6 +805,15 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .report_person .when { font: 11.5px var(--mono); color: var(--text-3); }
 .report_note { flex-basis: 100%; color: var(--text-2); font-size: 12.5px; line-height: 1.5; }
 .report_logs { border-radius: 7px; background: var(--card); box-shadow: inset 0 0 0 1px var(--line); padding: 6px 0; margin-bottom: 12px; max-height: 200px; overflow-y: auto; font: 11.5px/19px var(--mono); }
+.report_person .sub { color: var(--text-2); overflow-wrap: anywhere; }
+.report_timeline_link { margin-left: 10px; font-size: 12.5px; }
+.timeline_row { cursor: pointer; }
+.timeline_row:hover { background: var(--well); }
+.timeline_course { margin-left: 8px; color: var(--text-2); overflow-wrap: anywhere; }
+.timeline_story { max-height: none; }
+.timeline_story .line { grid-template-columns: 82px 6px 1fr; }
+.report_subhead_bar { display: flex; align-items: center; gap: 8px; }
+.report_fail { flex-basis: 100%; font-size: 12px; line-height: 1.5; color: var(--text-2); overflow-wrap: anywhere; }
 .report_actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
 .report_status { margin: 0; }
 .report_note { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 10px; }

@@ -1,0 +1,387 @@
+"""The site's 时间线 and how a「适配上报」checks a fix.
+
+Every finished task is one run: what it did in words (its story), its log in order (the trail, for AI repair),
+and for a run with problems every question of the papers that went wrong. A problem the code once couldn't read
+is replayed with the code running now; any other is checked by the next real run of the course."""
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from core.issue_check import build_issue_check, make_finding
+from core.observability.runs import (MAX_TRAIL, TRAIL_HEAD, build_run, normalize_paper, rerun_check, trail_add,
+                                     unit_add)
+from core.reporting import Reporter
+from core.settings import SettingsStore
+from tools.save_fixture import extract, save
+from web.accounts import MAX_REPORT_RUNS, RUN_DAYS, Accounts
+from web.hosting import HostedAccess, Hub
+from web.replay import replay_item, replay_paper, replay_unit
+from web.server import JOBS, HttpError, Reply, Studia
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "adaptation"
+GOOD = json.loads((FIXTURES / "mooc--qtype1-adc9c4.json").read_text(encoding="utf-8"))["question"]
+UNKNOWN = dict(GOOD, id="paper-question-2", typeId=99)
+VR_NODE = {"id": "n9", "name": "虚拟仿真实验", "fileType": "vr_lab"}
+
+
+def paper(questions=(GOOD, UNKNOWN), name="单元测验1"):
+    return {"name": name, "kind": "测验", "status": "error", "parser": "mooc", "questions": list(questions)}
+
+
+def answer_check(job_id="j1", course="c1"):
+    return build_issue_check({"id": job_id, "kind": "answer", "title": "AI 答题", "platform": "mooc", "course": course,
+                              "course_name": "高等数学", "state": "done", "summary": "处理完成 0/1 份试卷", "lines": []},
+                             findings=[make_finding("paper_error", name="单元测验1", detail="第 2 题：暂不支持题型 99",
+                                                    evidence={"stage": "parse_question"})])
+
+
+def study_check(job_id="s1", findings=None):
+    return build_issue_check({"id": job_id, "kind": "study", "title": "自动学习", "platform": "mooc", "course": "c1",
+                              "course_name": "高等数学", "state": "done", "summary": "学习完成", "lines": []},
+                             findings=findings or [
+                                 make_finding("unknown_type", name="虚拟仿真实验", kind="vr_lab", detail="未知类型",
+                                              evidence={"stage": "study_unit", "unit": {"parser": "mooc.unit", "data": VR_NODE}}),
+                                 make_finding("unverified_unit", name="1.3 课件", kind="ppt", detail="回查没完成"),
+                                 make_finding("activity_error", name="课程主题讨论", kind="discussion", detail="有 1 个讨论未能完成"),
+                             ])
+
+
+def job(job_id="j1", kind="answer", captures=None, lines=3, state="done", units=(), papers=(), activities=(), findings=()):
+    data = {"id": job_id, "kind": kind, "title": "AI 答题" if kind == "answer" else "自动学习", "platform": "mooc",
+            "course": "c1", "course_name": "高等数学", "state": state, "summary": "处理完成", "started": 100.0,
+            "ended": 160.0, "captures": [paper()] if captures is None else captures, "findings": list(findings),
+            "progress": {"overall": {"results": [{"name": n, "status": s} for n, s in papers]}} if papers else {},
+            "activities": [{"key": k, "name": "课程讨论" if k == "discussion" else "课程评价", "status": s} for k, s in activities]}
+    for i in range(lines):
+        trail_add(data, {"t": 100.0 + i, "level": "error" if i == lines - 1 else "", "text": "第 %d 行" % (i + 1)})
+    for name, status in units:
+        unit_add(data, name, status)
+    return data
+
+
+def run(job_id="j1", **kwargs):
+    return build_run(job(job_id, **kwargs))
+
+
+class StoryTest(unittest.TestCase):
+    def test_a_long_run_keeps_its_opening_and_its_latest_lines(self):
+        data = {}
+        for i in range(MAX_TRAIL + 50):
+            trail_add(data, {"t": float(i), "level": "", "text": str(i)})
+        texts = [entry["text"] for entry in data["trail"]]
+        self.assertEqual(len(texts), MAX_TRAIL)
+        self.assertEqual(texts[:TRAIL_HEAD], [str(i) for i in range(TRAIL_HEAD)])
+        self.assertEqual((texts[TRAIL_HEAD], texts[-1]), (str(TRAIL_HEAD + 50), str(MAX_TRAIL + 49)))
+        self.assertEqual(data["trail_cut"], 50)
+
+    def test_story_says_what_the_run_did(self):
+        built = run(kind="study", captures=[], units=[("视频", "done"), ("视频", "done"), ("虚拟仿真实验", "skipped"),
+                                                      ("1.3 课件", "failed")],
+                    activities=[("discussion", "failed")],
+                    findings=[make_finding("unknown_type", name="虚拟仿真实验", kind="vr_lab", detail="未知类型")])
+        story = built["story"]
+        self.assertEqual(story["units"], {"done": 2, "skipped": 1, "failed": 1})
+        self.assertEqual(story["activities"][0]["name"], "课程讨论")
+        self.assertEqual(story["problems"][0]["name"], "虚拟仿真实验")
+        self.assertEqual(built["touched"]["units"]["1.3 课件"], "failed")
+        self.assertEqual(built["touched"]["activities"], {"discussion": "failed"})
+
+    def test_one_name_on_several_units_keeps_the_worst_outcome(self):
+        data = {}
+        for status in ("done", "failed", "done"):
+            unit_add(data, "视频", status)
+        self.assertEqual(data["unit_states"], {"视频": "failed"})
+
+    def test_run_is_redacted(self):
+        data = {"id": "j1", "kind": "study", "title": "自动学习", "state": "done", "summary": "学习完成", "started": 1.0}
+        trail_add(data, {"t": 1.0, "level": "", "text": "开始 token=abcdef1234567890abcdef"})
+        self.assertNotIn("abcdef1234567890abcdef", json.dumps(build_run(data), ensure_ascii=False))
+
+    def test_paper_keeps_every_question_in_paper_order(self):
+        clean = normalize_paper(dict(paper(), questions=[GOOD, "坏数据", UNKNOWN]))
+        self.assertEqual(len(clean["questions"]), 3)
+        self.assertIsNone(clean["questions"][1])
+
+    def test_reporter_activity_reaches_the_job(self):
+        got = []
+        Reporter(got.append).activity("discussion", "课程讨论", "ok", done=3, failed=0, skipped=1)
+        self.assertEqual((got[0].kind, got[0].key, got[0].completed, got[0].skipped), ("activity", "discussion", 3, 1))
+
+
+class ReplayTest(unittest.TestCase):
+    def test_replay_numbers_failures_as_on_the_paper(self):
+        result = replay_paper(normalize_paper(dict(paper(), questions=[GOOD, None, UNKNOWN])))
+        self.assertEqual((result["total"], result["ok"]), (3, 1))
+        self.assertEqual([row["no"] for row in result["failed"]], [2, 3])
+
+    def test_unit_and_course_types_replay_with_the_rules_running_now(self):
+        self.assertFalse(replay_unit({"parser": "mooc.unit", "data": VR_NODE})[0])
+        self.assertTrue(replay_unit({"parser": "mooc.unit", "data": dict(VR_NODE, fileType="视频")})[0])
+        self.assertTrue(replay_unit({"parser": "zhs.course", "data": {"kind": "shared"}})[0])
+        self.assertFalse(replay_unit({"parser": "zhs.course", "data": {"kind": "新课型"}})[0])
+        with patch.dict("mooc.rules.MOOC_UNIT_RULES", {"vr_lab": __import__("mooc.rules").rules._METADATA}):
+            self.assertTrue(replay_unit({"parser": "mooc.unit", "data": VR_NODE})[0])
+
+    def test_item_replay_only_for_what_the_code_could_not_read(self):
+        items = study_check()["items"]
+        units = {(items[0]["code"], items[0]["kind"]): items[0]["evidence"]["unit"]}
+        self.assertFalse(replay_item(items[0], units=units))
+        self.assertIsNone(replay_item(items[1], units=units))  # the platform's side: a real run tells
+        refused = make_finding("paper_error", name="单元测验1", detail="交卷被拒", evidence={"stage": "submit"})
+        self.assertIsNone(replay_item(refused, papers=[{"name": "单元测验1", "failed_then": 1, "ok": 2, "total": 2}]))
+        parse = answer_check()["items"][0]
+        self.assertTrue(replay_item(parse, papers=[{"name": "单元测验1", "failed_then": 1, "ok": 2, "total": 2}]))
+
+    def test_rerun_check_reads_what_the_later_run_touched(self):
+        items = {item["code"]: item for item in study_check()["items"]}
+        later = run("s2", kind="study", captures=[], units=[("1.3 课件", "done")], activities=[("discussion", "ok")])
+        self.assertTrue(rerun_check(items["unverified_unit"], later))
+        self.assertTrue(rerun_check(items["activity_error"], later))
+        self.assertIsNone(rerun_check(items["unverified_unit"], run("s3", kind="study", captures=[])))
+        self.assertTrue(rerun_check(make_finding("paper_unknown", name="单元测验1"),
+                                    run("a2", papers=[("单元测验1", "submitted")])))
+        self.assertFalse(rerun_check(make_finding("job_error", name="自动学习"), run("s4", state="error")))
+
+
+class StudiaRunTest(unittest.TestCase):
+    def _studia(self, directory, got):
+        return Studia(SettingsStore(directory), issue_report=lambda: True,
+                      on_run=lambda check, run: got.append((check, run)) or check is not None)
+
+    def _job(self, app, findings=()):
+        data = {"id": "job%d" % len(JOBS), "kind": "study", "title": "自动学习", "course": "c1", "course_name": "大学英语",
+                "platform": "mooc", "cancel": threading.Event(), "state": "running", "summary": "", "started": 100.0,
+                "ended": None, "lines": [], "progress": {}, "findings": list(findings)}
+        app.jobs[data["id"]] = data
+        JOBS[data["id"]] = app
+        return data
+
+    def test_every_job_reaches_the_timeline_with_its_story(self):
+        with tempfile.TemporaryDirectory() as directory:
+            got = []
+            app = self._studia(directory, got)
+            data = self._job(app)
+
+            def target():
+                for i in range(70):  # more than the 60 lines the page keeps
+                    app.publish({"type": "log", "text": "第 %d 个资源" % i, "level": "", "job": data["id"]})
+                    app.publish({"type": "progress", "kind": "unit", "key": str(i), "name": "资源%d" % i,
+                                 "status": "done", "job": data["id"]})
+                app.publish({"type": "progress", "kind": "activity", "key": "discussion", "name": "课程讨论",
+                             "status": "ok", "completed": 2, "failed": 0, "skipped": 0, "job": data["id"]})
+                return "学习完成"
+
+            app._run_job(data, target, None)
+            check, filed = got[0]
+            self.assertIsNone(check)  # nothing went wrong: no report, still a run
+            self.assertEqual(len(filed["trail"]), 70)
+            self.assertEqual(filed["story"]["units"], {"done": 70, "skipped": 0, "failed": 0})
+            self.assertEqual(filed["story"]["activities"][0]["done"], 2)
+            for key in ("trail", "unit_states", "unit_counts", "activities"):
+                self.assertNotIn(key, data)  # the history keeps the job without them
+
+    def test_a_job_with_problems_hands_its_check_too(self):
+        with tempfile.TemporaryDirectory() as directory:
+            got = []
+            app = self._studia(directory, got)
+            data = self._job(app, findings=[make_finding("unknown_type", name="互动实验", kind="vr_lab")])
+            app._run_job(data, lambda: "学习完成", None)
+            check, filed = got[0]
+            self.assertEqual(check["items"][0]["name"], "互动实验")
+            self.assertEqual(filed["story"]["problems"][0]["name"], "互动实验")
+            self.assertTrue(data["issue_check"]["filed"])
+
+    def test_answer_captures_only_the_papers_that_reach_a_report(self):
+        from core.ai_config import AIConfig
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = Studia(SettingsStore(directory))
+            platform = app.platform("mooc")
+            platform.client = Mock(access_token="tok")
+            app._ai = Mock(return_value=Mock(session=Mock(), config=AIConfig("https://api.example.com/v1", "m", "sk-x")))
+            course = {"courseId": "c1", "courseName": "高等数学"}
+            selected = [(course, {"id": "p%d" % i, "name": "试卷%d" % i, "typeId": 1}, 3) for i in (1, 2, 3)]
+            data = {"id": "ans1", "kind": "answer", "title": "AI 答题", "course": "c1", "course_name": "高等数学",
+                    "platform": "mooc", "cancel": threading.Event(), "lines": [], "findings": []}
+            runner = Mock()
+            outcomes = iter([
+                ({"status": "error", "message": "暂不支持题型 99"}, [GOOD, UNKNOWN]),
+                ({"status": "submitted", "message": "已交卷"}, [GOOD]),
+                ({"status": "skipped", "message": "已截止", "failure_class": "eligibility"}, [GOOD]),
+            ])
+
+            def run_paper(*_):
+                result, questions = next(outcomes)
+                runner.capture = {"parser": "mooc", "questions": questions}
+                return result
+
+            runner.run_paper.side_effect = run_paper
+            with patch("web.server.AnswerRunner", return_value=runner):
+                app._answer(platform, selected, True, data)
+            self.assertEqual([(c["name"], len(c["questions"])) for c in data["captures"]], [("试卷1", 2)])
+
+
+class AccountsRunTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.accounts = Accounts(temporary.name)
+
+    def test_each_job_is_one_row_and_only_report_runs_keep_their_detail(self):
+        report_id = self.accounts.submit_issue_report(answer_check(), uid="u1", username="alice", source="auto")["id"]
+        first = self.accounts.add_run(run("j0"), uid="u1", username="alice", report_id=report_id, problems=1)
+        self.assertEqual(self.accounts.add_run(run("j0"), uid="u1", username="alice", report_id=report_id), first)
+        for i in range(1, MAX_REPORT_RUNS + 2):
+            self.accounts.add_run(run("j%d" % i), uid="u2", username="bob", report_id=report_id, problems=1)
+        self.accounts.add_run(run("clean"), uid="u3", username="carol")  # no problems: no log kept
+        kept = [r for r in self.accounts.issue_runs(report_id) if r["trail"]]
+        self.assertEqual(len(kept), MAX_REPORT_RUNS)
+        self.assertEqual(len(self.accounts.issue_runs(report_id)), MAX_REPORT_RUNS + 2)
+        timeline = self.accounts.timeline_runs(0)
+        self.assertEqual(len(timeline), MAX_REPORT_RUNS + 3)
+        self.assertEqual((timeline[0]["username"], timeline[0]["report_id"]), ("carol", ""))
+        self.assertNotIn("trail", timeline[0])
+
+    def test_old_runs_leave_the_timeline_but_a_reports_latest_stay(self):
+        report_id = self.accounts.submit_issue_report(answer_check(), uid="u1", username="alice", source="auto")["id"]
+        old = time.time() - (RUN_DAYS + 1) * 86400
+        self.accounts.add_run(run("kept"), uid="u1", username="alice", report_id=report_id, at=old)
+        self.accounts.add_run(run("gone"), uid="u1", username="alice", at=old)
+        self.accounts.add_run(run("new"), uid="u1", username="alice")
+        ids = {r["id"] for r in self.accounts.timeline_runs(0)}
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(len(self.accounts.issue_runs(report_id)), 1)
+
+    def test_deleting_a_report_keeps_its_runs_in_the_timeline(self):
+        report_id = self.accounts.submit_issue_report(answer_check(), uid="u1", username="alice", source="auto")["id"]
+        self.accounts.add_run(run(), uid="u1", username="alice", report_id=report_id, problems=1)
+        self.accounts.delete_issue_report(report_id)
+        self.assertEqual(self.accounts.issue_runs(report_id), [])
+        self.assertEqual(self.accounts.timeline_runs(0)[0]["report_id"], "")
+
+    def test_member_view_has_no_runs_who_or_replay_lines(self):
+        report_id = self.accounts.submit_issue_report(answer_check(), uid="u1", username="alice", source="auto")["id"]
+        self.accounts.set_issue_report_status(report_id, "fixing", by="admin")
+        self.accounts.add_report_event(report_id, "replay_passed", note="单元测验1")
+        admin_view = self.accounts.issue_reports()[0]["timeline"]
+        self.assertEqual([e.get("event") or e.get("by") for e in admin_view], ["found", "admin", "replay_passed"])
+        mine = self.accounts.member_issue_reports("u1")[0]["timeline"]
+        self.assertEqual([e["status"] for e in mine], ["open", "fixing"])
+        self.assertNotIn("admin", json.dumps(mine))
+
+
+class HostedRunTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.hub = Hub(temporary.name, "http://127.0.0.1:8080", key=os.urandom(32))
+        self.access = HostedAccess(self.hub, 8080)
+        self.req = Mock(headers={}, client_address=("127.0.0.1", 12345))
+        admin_id = self.hub.accounts.create_user("admin", "admin-password", role="admin")
+        self.alice = self.hub.accounts.create_user("alice", "alice-password")
+        self.bob = self.hub.accounts.create_user("bob", "bob-password")
+        self.ctx_admin = {"app": self.hub.app(admin_id), "user": self.hub.accounts.user(admin_id), "session": {"csrf": "c"}, "token": "t"}
+        self.ctx_alice = {"app": self.hub.app(self.alice), "user": self.hub.accounts.user(self.alice), "session": {"csrf": "c"}, "token": "t"}
+
+    def get(self, path, ctx=None):
+        return self.access.private(self.req, "GET", path, {}, {}, ctx or self.ctx_admin)
+
+    def items(self):
+        report = self.get("/api/admin/reports")["reports"][0]
+        return report, {item["name"]: item["check"] for item in report["payload"]["items"]}
+
+    def test_clean_runs_reach_the_timeline_without_a_report(self):
+        self.assertFalse(self.hub.record_run(self.alice, None, run("clean", kind="study", captures=[], units=[("视频", "done")])))
+        events = self.get("/api/admin/timeline")["events"]
+        self.assertEqual((events[0]["type"], events[0]["username"], events[0]["problems"]), ("run", "alice", 0))
+        self.assertEqual(events[0]["story"]["units"]["done"], 1)
+        self.assertEqual(self.get("/api/admin/reports")["reports"], [])
+
+    def test_a_later_run_checks_what_replay_cannot(self):
+        self.assertTrue(self.hub.record_run(self.alice, study_check("s1"), run("s1", kind="study", captures=[])))
+        report, checks = self.items()
+        self.assertEqual(checks["虚拟仿真实验"], {"how": "replay", "state": "fail"})
+        self.assertEqual(checks["1.3 课件"], {"how": "rerun", "state": "wait"})
+        self.assertFalse(report["verified"])
+
+        # bob's run gets the courseware and the discussion through; the lab type is still unknown to the code.
+        again = study_check("s2", findings=[study_check()["items"][0]])
+        self.hub.record_run(self.bob, again, run("s2", kind="study", captures=[], units=[("1.3 课件", "done")],
+                                                 activities=[("discussion", "ok")]))
+        report, checks = self.items()
+        self.assertEqual(checks["1.3 课件"], {"how": "rerun", "state": "pass"})
+        self.assertEqual(checks["课程主题讨论"], {"how": "rerun", "state": "pass"})
+        self.assertEqual(checks["虚拟仿真实验"], {"how": "replay", "state": "again"})
+        timeline = self.get("/api/admin/timeline")["events"]
+        latest = next(e for e in timeline if e["type"] == "run")
+        self.assertEqual((latest["username"], sorted(latest["checks"]["pass"])), ("bob", ["1.3 课件", "课程主题讨论"]))
+
+        # The fix is deployed (a restart): the lab replays, and nothing else is waiting.
+        self.hub.started_at = time.time() + 1
+        self.hub.replays.clear()
+        with patch.dict("mooc.rules.MOOC_UNIT_RULES", {"vr_lab": __import__("mooc.rules").rules._METADATA}):
+            report, checks = self.items()
+        self.assertEqual(checks["虚拟仿真实验"], {"how": "replay", "state": "pass"})
+        self.assertTrue(report["verified"])
+
+    def test_replay_passed_is_written_once_after_a_deploy(self):
+        self.hub.record_run(self.alice, study_check("s1"), run("s1", kind="study", captures=[]))
+        with patch.dict("mooc.rules.MOOC_UNIT_RULES", {"vr_lab": __import__("mooc.rules").rules._METADATA}):
+            self.hub.check_replays()
+            self.hub.replays_checked = False  # another restart
+            self.hub.check_replays()
+        lines = [e for e in self.get("/api/admin/timeline")["events"] if e["type"] == "report"]
+        self.assertEqual([e["event"] for e in lines], ["replay_passed", "found"])
+        self.assertEqual(lines[0]["note"], "虚拟仿真实验")
+
+    def test_status_changes_show_who_made_them(self):
+        self.hub.record_run(self.alice, answer_check(), run())
+        report_id = self.get("/api/admin/reports")["reports"][0]["id"]
+        self.access.private(self.req, "POST", "/api/admin/reports/%s/status" % report_id, {}, {"status": "fixing"}, self.ctx_admin)
+        line = next(e for e in self.get("/api/admin/timeline")["events"] if e["type"] == "report")
+        self.assertEqual((line["status"], line["by"], line["course_name"]), ("fixing", "admin", "高等数学"))
+
+    def test_admin_sees_papers_replay_and_downloads_the_questions(self):
+        self.assertTrue(self.hub.record_run(self.alice, answer_check(), run()))
+        report = self.get("/api/admin/reports")["reports"][0]
+        self.assertEqual((report["replay"]["total"], report["replay"]["ok"]), (2, 1))
+        self.assertEqual(report["runs"][0]["papers"][0]["failed_then"], 1)
+        self.assertEqual(report["payload"]["items"][0]["check"], {"how": "replay", "state": "fail"})
+        runs = self.get("/api/admin/reports/%s/runs" % report["id"])["runs"]
+        self.assertEqual(len(runs[0]["trail"]), 3)
+        self.assertNotIn("questions", runs[0]["papers"][0])
+        reply = self.get("/api/admin/reports/%s/questions" % report["id"])
+        self.assertIsInstance(reply, Reply)
+        with tempfile.TemporaryDirectory() as out:
+            (fx,) = extract(reply.body.decode("utf-8"))
+            path, clean = save(fx, out)
+            self.assertTrue(path.name.startswith("mooc--paper2-"))
+            self.assertEqual(replay_paper(clean)["ok"], 1)
+            self.assertNotIn("乐器", path.read_text(encoding="utf-8"))  # words neutralized for the public repo
+
+    def test_a_paper_that_always_read_fine_proves_no_fix(self):
+        refused = build_issue_check({"id": "j1", "kind": "answer", "platform": "mooc", "course": "c1", "course_name": "高等数学"},
+                                    findings=[make_finding("paper_error", name="交卷被拒的卷子", detail="交卷被拒",
+                                                           evidence={"stage": "submit"})])
+        self.hub.record_run(self.alice, refused, run(captures=[paper(questions=[GOOD], name="交卷被拒的卷子")]))
+        report, checks = self.items()
+        self.assertEqual(checks["交卷被拒的卷子"], {"how": "rerun", "state": "wait"})
+        self.assertEqual(report["replay"]["ok"], report["replay"]["total"])
+
+    def test_members_cannot_read_the_timeline_or_runs(self):
+        self.hub.record_run(self.alice, answer_check(), run())
+        report_id = self.hub.accounts.issue_reports()[0]["id"]
+        for path in ("/api/admin/timeline", "/api/admin/reports/%s/runs" % report_id,
+                     "/api/admin/reports/%s/questions" % report_id):
+            with self.assertRaises(HttpError) as denied:
+                self.get(path, self.ctx_alice)
+            self.assertEqual(denied.exception.status, 403)
+
+
+if __name__ == "__main__":
+    unittest.main()

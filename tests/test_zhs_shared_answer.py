@@ -483,8 +483,10 @@ class SharedExamFlowTest(unittest.TestCase):
             ]),
         ])
         ai = FakeAI(["B"])
-        result = runner(client, ai).run_paper(COURSE, exam_item(), 2)
+        paper_runner = runner(client, ai)
+        result = paper_runner.run_paper(COURSE, exam_item(), 2)
         self.assertEqual(result["status"], "error")
+        self.assertEqual((paper_runner.capture["parser"], len(paper_runner.capture["questions"])), ("zhs.shared", 2))
         self.assertIn("第 2 题第 1 小题", result["message"])
         self.assertIn("暂不支持题型 4", result["message"])
         self.assertEqual(ai.asked, [])

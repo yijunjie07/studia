@@ -45,4 +45,5 @@ CI 在 Python 3.9 和 3.12 上跑测试，再构建 Docker 镜像做一次首次
 uv run python -m tools.list_structure 课程名关键词   # 导出 MOOC 课程目录到 exports/structure/
 uv run python -m tools.oauth_probe                   # 打开一次智慧职教浏览器登录，看能不能登上
 uv run python tools/zhs_captcha_probe.py             # 扫码后逐个接口记录智慧树验证码在哪里出现
+uv run python -m tools.save_fixture 题目.json         # 后台适配上报「下载题目」的整卷存成测试，修好后整卷回放
 ```
