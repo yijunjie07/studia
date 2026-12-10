@@ -62,14 +62,18 @@ function outcomeOf(e) {
 // What a person did, in a word or two; who did it for them leads the word.
 const ACTION_PLATFORM = { mooc: "职教云", zhs: "智慧树", zyk: "资源库" };
 const ACTION_WORD = { pause: "暂停", continue: "继续", timer_off: "取消定时暂停", move: "调整顺序", stop: "停止",
-  restart_resume: "服务更新后接着跑", signin: "登录 Studia" };
+  restart_resume: "服务重启后接着跑", signin: "登录 Studia" };
 function actionWord(e) {
   const platform = ACTION_PLATFORM[e.platform] || "";
-  const word = e.kind === "start" ? `开始${e.job_title || LABEL[e.job_kind] || "任务"}`
+  const title = e.kind === "start" ? e.job_title || LABEL[e.job_kind] || "任务" : "";
+  // 中英文之间留一个空格：开始 AI 答题, not 开始AI 答题.
+  const word = e.kind === "start" ? `开始${/^[A-Za-z0-9]/.test(title) ? " " : ""}${title}`
     : e.kind === "timer" ? `定时 ${e.note || ""} 暂停`.replace(/\s+/g, " ")
     : e.kind === "platform_login" ? `登录${platform}` : e.kind === "platform_logout" ? `退出${platform}`
-    : ACTION_WORD[e.kind] || e.kind || "";
-  const by = e.by === "定时" || e.by === "系统" ? e.by : e.by ? "管理员" : "";
+    : ACTION_WORD[e.kind] || "操作";
+  // 服务重启后接着跑 already says the service did it, so 系统 is not put in front of it.
+  const system = e.by === "系统" && e.kind === "restart_resume";
+  const by = system ? "" : e.by === "定时" || e.by === "系统" ? e.by : e.by ? "管理员" : "";
   return `${by}${word}`;
 }
 // Who it belongs to: the member of a run or an action; the site itself for what it noticed; whoever moved a report by hand.
@@ -81,8 +85,9 @@ function tipOf(e) {
   const word = outcomeOf(e), run = e.type === "run";
   const what = run ? e.job_title || LABEL[e.job_kind] || "任务" : e.type === "action" ? e.job_title : "适配上报";
   const more = run ? [e.problems > 0 ? `${e.problems} 个问题` : "", e.checks?.fail?.length ? "又出现" : e.checks?.pass?.length ? "重跑通过" : ""] : [];
-  return [whoOf(e), e.course_name, what, shortTime(e.at), word, ...more,
-    e.note && e.type !== "action" ? `${word}：${e.note}` : ""].filter(Boolean).join(" · ");
+  // The result word is said once: with a note it becomes 词：note.
+  const result = e.note && e.type !== "action" ? `${word}：${e.note}` : word;
+  return [whoOf(e), e.course_name, what, shortTime(e.at), result, ...more].filter(Boolean).join(" · ");
 }
 // What the search looks through: who, the course, the task, what it said, the node's word.
 const timelineText = (e) => [whoOf(e), e.course_name, e.job_title, e.summary, e.note, outcomeOf(e),
