@@ -165,27 +165,40 @@ class SiteEventsTest(unittest.TestCase):
         app.closing = False
         app.resume()
         event = next(event for event in self.actions() if event["kind"] == "restart_resume")
-        self.assertEqual((event["username"], event["by"]), ("alice", "系统"))
+        self.assertEqual((event["username"], event["by"], event["note"]), ("alice", "系统", ""))
         result = self.hub.app(self.admin).start_replay({"report_id": "r1", "kind": "study", "platform": "mooc",
                                                          "course_name": "回放课", "nodes": []})
         replay = next(event for event in self.actions() if event["job_id"] == result["id"])
         self.assertEqual((replay["kind"], replay["username"], replay["by"]), ("start", "admin", ""))
 
-    def test_paused_job_does_not_record_a_start_after_restart(self):
+    def test_paused_job_restart_starts_a_new_event_chain(self):
         app = self.ctx_alice["app"]
-        job_id = self.study()
-        self.call("POST", "/api/jobs/pause", {"id": job_id}, self.ctx_alice)
+        old_job_id = self.study()
+        self.call("POST", "/api/jobs/pause", {"id": old_job_id}, self.ctx_alice)
         deadline = time.time() + 2
-        while app.jobs[job_id]["state"] != "paused" and time.time() < deadline:
+        while app.jobs[old_job_id]["state"] != "paused" and time.time() < deadline:
             time.sleep(0.02)
-        starts = len([event for event in self.actions() if event["kind"] == "start"])
         app.shutdown()
         drain(5)
         app.closing = False
         app.resume()
-        self.assertEqual(len([event for event in self.actions() if event["kind"] == "start"]), starts)
-        self.assertFalse(any(event["kind"] == "restart_resume" and event["job_id"] == job_id
-                             for event in self.actions()))
+
+        active = self.call("GET", "/api/admin/timeline")["active"]
+        job_id = next(job["job_id"] for job in active if job["username"] == "alice")
+        self.assertNotEqual(job_id, old_job_id)
+        event = next(event for event in self.actions()
+                     if event["kind"] == "restart_resume" and event["job_id"] == job_id)
+        self.assertEqual((event["by"], event["note"]), ("系统", "paused"))
+
+        self.call("POST", "/api/jobs/continue", {"id": job_id}, self.ctx_alice)
+        self.call("POST", "/api/jobs/stop", {"id": job_id}, self.ctx_alice)
+        deadline = time.time() + 2
+        while (job_id in app.jobs or job_id in JOBS) and time.time() < deadline:
+            time.sleep(0.02)
+        chain = [event["kind"] if event["type"] == "action" else "run"
+                 for event in reversed(self.call("GET", "/api/admin/timeline")["events"])
+                 if event.get("job_id") == job_id and (event["type"] == "run" or event["kind"] != "stop")]
+        self.assertEqual(chain, ["restart_resume", "continue", "run"])
 
     def test_stopping_an_already_stopping_job_is_not_recorded_again(self):
         app = self.ctx_alice["app"]

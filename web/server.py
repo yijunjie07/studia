@@ -419,8 +419,10 @@ class Studia:
                 target = lambda: self._study(platform, row, job["minutes"], job)
             self._enter(job, paused=paused, pause_at=pause_at)
         result = self._go(job, target, platform)
-        if resumes or not paused:
-            self._event("restart_resume" if resumes else "start", job, by="系统" if resumes else "")
+        if resumes or paused:
+            self._event("restart_resume", job, by="系统", note="paused" if paused else "")
+        elif not paused:
+            self._event("start", job)
         return result
 
     def start_replay(self, replay):
