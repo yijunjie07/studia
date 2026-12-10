@@ -896,7 +896,8 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .tl_band .tl_gap { position: absolute; top: 7px; height: 3px; background: var(--card); }
 .tl_band .tl_gap::after { content: ""; position: absolute; left: 0; right: 0; top: 1px; height: 1px;
   background: repeating-linear-gradient(to right, var(--c) 0 3px, transparent 3px 6px); }
-.tl_band small { position: absolute; left: 0; right: 0; top: 13px; text-align: center; font-size: 11px; font-weight: 500; line-height: 1.3;
+/* The word is placed by the script (placeBandWords): in the middle of the part of the bracket that is on screen. */
+.tl_band small { position: absolute; left: 0; top: 13px; width: max-content; font-size: 11px; font-weight: 500; line-height: 1.3;
   color: var(--text-3); white-space: nowrap; }
 /* One task lit: all of its nodes and its bracket together, the rest of the line a little dimmer. */
 .tl_ms, .tl_band { transition: opacity .2s var(--ease); }
