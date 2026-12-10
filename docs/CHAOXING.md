@@ -640,7 +640,13 @@ C 的补充：作业页非预览模式有多个干扰的 `type` input，取名�
 - 扫码登录走通：`passport2.chaoxing.com/login` 必须用**电脑浏览器的 User-Agent** 访问。用手机 UA 会被 302 到 `/mlogin`，那个页面没有二维码。登录页里 `uuid` / `enc` 是空的 hidden input，由 `refreshQRCode` 给出；`createqr` 返回 PNG；`getauthstatus/v2` 在没扫码时返回 `{"status": false, "type": "3", "mes": "未登录"}`。扫码确认后换登录状态成功，存下的 cookie 重建会话后 `signed_in()` 为真。
 - 课程列表 `mooc2-ans.chaoxing.com/mooc2-ans/visit/courselistdata` 能读；没有课程时返回带 `null-data` 和「暂无课程」的页面，`decode_course_list` 判为空列表。
 - 同一账号加了两门课后（只读）：课程行要用课程自己的 `cpi`（课程项里的 `<input class="curPersonId">`，也在课程链接的 `cpi=` 里），用账号 uid 去读章节页会被 302 到登录页。章节页的章节在 `<div class="chapter_item" id="cur<knowledgeid>" title="<章节名>">` 上，任务点数在 `<input class="knowledgeJobCount">`，旁边「N个待完成任务点」是提示不是名字。任务卡片翻页翻过最后一页时，页面里是没渲染的 `mArg = $mArg;`，按空页处理。两门课 65 个章节读出的任务卡片数（38、94）和章节页写的任务点数完全一致，类型只有视频和文档。
-- **还没验证**：学习写入（视频进度上报、文档完成）、完成状态的回查、章节测验。
+- 实际学习（同一账号，2026-12-10）：
+  - 视频状态 `/ananas/status/<objectId>` 和进度上报 `multimedia/log` 必须带播放器页面当 Referer（`/ananas/modules/video/index.html`，音频用 `audio/index_new.html`），不带直接 403。带上后进度上报返回 `{"isPassed":false,"videoTimeLimit":false,"hasJobLimit":false}`，卡片上的 `playTime` 跟着涨，说明 `enc` 被接受。平台记的是最大播放位置，报一个更小的位置不会倒退。
+  - 卡片里未完成的任务点带 `"job": true`，完成后这个键消失、`jobid` 还在；文档卡片完成前后都没有 `isPassed`，看过一部分的视频才有 `isPassed: false`。完成判断按「有 jobid 且没有 job:true，或 isPassed 为 true」。
+  - 文档完成 `/ananas/job/document` 返回 `{"msg":"添加考核点成功","status":true}`，马上回查卡片就是已完成。
+  - 进度上报偶尔断连接（这台 Mac 走本机代理 127.0.0.1:1082，断得比较勤），丢一次心跳不影响：下一次带更靠后的位置继续报，连续 3 次说不清才放弃这个视频。
+  - 两门课都没有章节测验、作业、考试（作业页「暂无作业」，考试页「暂无考试」）。
+- **还没验证**：视频播到结尾后平台是否回 `isPassed: true`（最短的视频 111 秒，在「知识论寻绎」的「9 科学知识-何朝安.mp4」，适合先试）；章节测验、作业、考试。
 
 ## 9. 参考项目信息出处
 
