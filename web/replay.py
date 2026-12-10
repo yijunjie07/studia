@@ -18,6 +18,9 @@ def replay(fx):
         return [prepared for _, prepared in prepare_shared_items(question)]
     if parser == "zhs.exam":
         return [prepare(question, fx.get("allow_images", False))]
+    if parser == "cx.work":
+        from cx.questions import prepare_question
+        return [prepare_question(question)]
     if parser == "mooc":
         items = prepared_items([question])
         errors = [error for _, _, error in items if error is not None]

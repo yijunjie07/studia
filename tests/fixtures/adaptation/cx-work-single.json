@@ -1,0 +1,14 @@
+{
+  "parser": "cx.work",
+  "question": {
+    "id": "9001001",
+    "typeId": 0,
+    "title": "手写单选题样例",
+    "options": [
+      {"label": "A", "value": "A", "text": "示例甲"},
+      {"label": "B", "value": "B", "text": "示例乙"}
+    ],
+    "cxQuestionId": "9001001",
+    "error": ""
+  }
+}

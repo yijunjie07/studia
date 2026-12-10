@@ -1,13 +1,14 @@
-"""Packages import downwards only: core <- ai <- mooc / zhs <- web <- tools.
+"""Packages import downwards only: core <- ai <- mooc / zhs / zyk <- cx <- web <- tools.
 
-A package may import its own modules and those of lower layers, never a package on its own layer
-or above: the two platforms stay independent of each other, and neither knows about the web interface."""
+cx deliberately reuses mooc's generic AnswerRunner and question primitives; other platform
+packages stay independent. Neither platform package knows about the web interface.
+"""
 import ast
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-LAYER = {"core": 0, "ai": 1, "mooc": 2, "zhs": 2, "zyk": 2, "cx": 2, "web": 3, "tools": 4}
+LAYER = {"core": 0, "ai": 1, "mooc": 2, "zhs": 2, "zyk": 2, "cx": 3, "web": 4, "tools": 5}
 
 
 def imported_packages(path):

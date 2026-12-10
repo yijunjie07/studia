@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 import core.log
 from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, TaskUnavailableError
 from zyk.exam_api import ZykExamAPI
+from cx.exam_api import CxAnswerRunner
 from mooc.paper import paper_display_name
 from ai.client import AIClient, AIError, AIServiceError
 from mooc.answer import AnswerRunner
@@ -1080,6 +1081,11 @@ class Studia:
                     self.client(platform), ai, auto_submit=auto_submit, on_progress=on_progress,
                     cancel_event=cancel, max_workers=workers, fast=self.answer_pace() == "fast",
                     memory=self.memory or ZhsAnswerMemory(Path(self.store.path).parent / "zhs-answers.json"))
+            if platform.id == "cx":
+                # Chapter-work only; cx keeps no MOOC answer memory (docs/CHAOXING.md §5.10).
+                runner = CxAnswerRunner(self.client(platform), ai, output_dir=self.reports_dir,
+                                        auto_submit=auto_submit, on_progress=on_progress, max_workers=workers,
+                                        cancel_event=cancel)
             else:
                 # No manual-answer or confirm callbacks: unanswerable papers stay unsubmitted.
                 exam_api = ZykExamAPI(self.client(platform)) if platform.id == "zyk" else ExamAPI(self.client(platform))

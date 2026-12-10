@@ -25,10 +25,10 @@ class CxM0ServerTest(unittest.TestCase):
         self.assertIsNotNone(platform.client)
         self.assertIsNotNone(self.app.store.session("cx"))
 
-    def test_m1_registers_serial_study_but_never_answering(self):
+    def test_m2_registers_chapter_work_answering(self):
         self.assertIsNotNone(self.app.platforms["cx"].spec.get("handler"))
-        self.assertFalse(self.app.platforms["cx"].spec["answer"])
-        self.assertFalse(self.app.platforms["cx"].spec["needs_ai"])
+        self.assertTrue(self.app.platforms["cx"].spec["answer"])
+        self.assertFalse(self.app.platforms["cx"].spec["needs_ai"])  # study has no discussion/activity AI
 
     def test_course_id_has_one_algorithm_even_without_clazz_id(self):
         for row in ({"courseId": "101"}, {"courseId": "101", "clazzId": "202"}):

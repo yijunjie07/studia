@@ -775,12 +775,16 @@ C 的补充：作业页非预览模式有多个干扰的 `type` input，取名�
 - **待真实验证**：当前 `enc` 是否仍有效、平台实际回查字段、视频 403 与业务拒绝的完整响应形态；离线通过不代表这些协议已验证。
 - 离线测试：`tests/cx/test_video_report.py`（参数组装、`enc` 公式按 §4.4 原文锁定、`isdrag` 序列）、`tests/cx/test_write_guard.py`（不重发：模拟超时后不再发第二次请求）、`tests/cx/test_complete_judgement.py`（HTTP 200 + `status:false` 不算成功）。
 
-**M2 章节测验**
+**M2 章节测验（代码与离线测试已实现，真实账号协议仍待验证）**
 
 - 新增 `cx/exam_api.py`（§7.5 的 `AnswerRunner` 适配）、`cx/questions.py`（题型映射 `0/1/3`、选项原始顺序、字体解密硬失败、判断题多形态归一化）。
-- 修改：`web/platforms.py`（`answer: True`，考试仍关）、`web/server.py`（答题异常分支沿用现有分类）。
-- 接口约定：`paper()` 读 `/mooc-ans/api/work`；`submit(py_flag)` 一次性写入；`verify_submitted()` 走 `record-list` → `record-detail`；保存 ≠ 完成。
-- 离线测试：`tests/cx/test_questions.py`（题型映射、原始顺序保留、单字符答案不误删、`answerwqbid` 以 `,` 结尾）、`tests/cx/test_font_guard.py`（映射为空 → 硬失败 finding）、`tests/cx/test_submit_states.py`（保存返回不算 submitted；回查三态）、fixture 走 `tests/fixtures/adaptation/` + `python -m tools.save_fixture` 回放。
+- 修改：`web/platforms.py`（`answer: True`）、`web/courses.py`（仅发现章节卡片 `type=workid`）、`web/server.py::_answer()`（使用 `CxAnswerRunner`）。独立作业、考试、自测仍未接入，不能从其他入口打开。
+- 接口约定：`paper()` 读 `/mooc-ans/api/work`；保存与提交分别使用 `pyFlag="1"` / `""`，每次只发一个写入 POST；保存成功后自动提交才允许最终交卷；最终写入超时后只读回查，绝不自动重发。
+- 保存返回 `saved`，不表示任务点完成；提交须经 `record-list` 的新作答次数和 `record-detail` 的「我的答案 / 正确答案」共同确认。回查区分 `submitted` / `draft` / 无法确认；无法确认保持 `submission_unknown`。
+- 非自动交卷也会把 AI 答案保存为学习通草稿；检测到 `.font-cxsecret` 时整卷在 AI 和任何写入之前停止，finding 为 `font_decrypt_failed`，本期没有字体还原实现。
+- 原始整卷捕获 parser 为 `cx.work`；`web/replay.py` 和 `core/observability/findings.py::FIXTURE_PARSERS` 已接入，未知题型、选项结构异常只上报，不猜答。首期不启用 MOOC 答案记忆。
+- 离线测试：`tests/test_cx_questions.py`、`tests/test_cx_exam_api.py`、`tests/test_cx_font_replay.py`、`tests/test_cx_answer_web.py`；脱敏 fixture 位于 `tests/fixtures/adaptation/cx-work-*.json`。假客户端与假 AI 经真实 `Studia._answer` 验证保存 / 自动交卷路径，全程不联网。
+- **未验证假设**：当前真实页面的题型编号、选项值 / 字母、隐藏表单字段、保存与提交响应、记录页文案、草稿回查和可重做语义均须真实账号核对；离线通过不代表平台已确认这些协议。独立作业 / 考试、字体还原、答案记忆仍不属于本期交付。
 
 **M3 考试与回放**
 
