@@ -11,7 +11,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 
 from core.log import Logger
-from core.auth import AuthenticationExpired, PlatformResponseError, PlatformUnavailable
+from core.auth import AuthenticationExpired, PlatformResponseError, PlatformUnavailable, StudyAuthenticationExpired
 from core.observability.events import record_upstream_failure
 from core.observability.redact import clean_message, type_shape
 from core.task_metrics import nonnegative_number
@@ -56,6 +56,10 @@ HEADERS = {
 
 STUDY_GATEWAY = STUDY + "/gateway/t/v1"
 AI_GATEWAY = AI + "/run/gateway/t/stu"
+AI_STUDY_WRITES = frozenset({
+    AI_GATEWAY + "/studyRecord/report",
+    AI_GATEWAY + "/studyRecord/completed",
+})
 
 # ---------------------------------------------------------------- 失败诊断
 # One warning line per failed call, so a log shows which endpoint failed and what the
@@ -253,7 +257,13 @@ class ZHSApi:
                 status=response.status_code,
                 elapsed_ms=elapsed_ms,
             )
-            raise AuthenticationExpired("智慧树登录已过期，请重新扫码")
+            if response.status_code == 401 and url in AI_STUDY_WRITES:
+                endpoint = url[len(AI_GATEWAY) + 1:]
+                raise StudyAuthenticationExpired(
+                    "智慧树学习接口 %s 登录已过期（HTTP 401）" % endpoint,
+                    endpoint=endpoint, status=401)
+            raise AuthenticationExpired("智慧树登录已过期，请重新扫码",
+                                        endpoint=url, status=response.status_code)
         if response.status_code >= 400:
             record_upstream_failure(
                 logger,
@@ -266,7 +276,8 @@ class ZHSApi:
             # 5xx/408/429 come and go; any other 4xx means the request itself no longer fits.
             passing = response.status_code >= 500 or response.status_code in (408, 425, 429)
             raise (PlatformUnavailable if passing else PlatformResponseError)(
-                f"智慧树返回 HTTP {response.status_code}，请稍后重试")
+                f"智慧树返回 HTTP {response.status_code}，请稍后重试",
+                endpoint=url, status=response.status_code)
         if not expect_json:
             return response
         try:
