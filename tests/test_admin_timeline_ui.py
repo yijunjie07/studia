@@ -96,7 +96,7 @@ import { timelineHtml, actionWord, timelineFacets, timelineText, timelineBands, 
 const scenario = JSON.parse(process.argv[2] || "{}");
 const out = { error: null };
 try {
-  const opts = { active: scenario.active || [], all: scenario.all, now: scenario.now };
+  const opts = { active: scenario.active || [], all: scenario.all, now: scenario.now, since: scenario.since };
   out.html = timelineHtml(scenario.events || [], () => scenario.report || "", undefined, opts);
   out.bands = timelineBands(scenario.events || [], opts);
   out.bandHtml = [...out.html.matchAll(/<div class="tl_band ([^"]*)"([^>]*)>([\s\S]*?)<\/div>/g)].map((m) => ({
@@ -476,10 +476,50 @@ class TimelineBandTest(TimelineCase):
         self.assertEqual(res["bands"], [])
 
     def test_task_that_started_before_the_range_starts_at_the_left_edge(self):
-        res = self._run([_done_run(at=self.T0, id="r1", job_id="j1")])
+        """开始节点不在范围里、但 run 自己说了它什么时候开始：从左边缘画，用时按 ended − started 写。"""
+        run = _done_run(at=self.T0 + 50 * 60, id="r1", job_id="j1", started=self.T0 - 3600, ended=self.T0 + 50 * 60)
+        res = self._run([run], since=self.T0)
         band = self._band(res)
         self.assertEqual(band["from"], "edge")
-        self.assertEqual(band["text"], "")  # 开始时间在范围外：不写用时
+        self.assertEqual(band["text"], "1 小时 50 分钟")
+        self.assertNotIn('<i class="tl_cap l">', res["bandHtml"][0]["inner"])
+
+    def test_task_that_started_before_the_range_counts_only_the_pauses_in_view(self):
+        """左边缘起画的括号：暂停时长只算范围里看得见的 pause / continue。"""
+        events = [dict(_action({"at": self.T0 + 10 * 60}, kind="pause", course="大学英语", job_id="j1"), id="j1-p"),
+                  dict(_action({"at": self.T0 + 20 * 60}, kind="continue", course="大学英语", job_id="j1"), id="j1-c"),
+                  _done_run(at=self.T0 + 50 * 60, id="j1-r", job_id="j1", started=self.T0 - 3600, ended=self.T0 + 50 * 60)]
+        res = self._run(events, since=self.T0)
+        self.assertEqual(self._band(res)["text"], "1 小时 50 分钟（暂停 10 分钟）")
+        self.assertEqual(res["bandHtml"][0]["gaps"], [["0", "1"]])
+
+    def test_no_start_node_but_started_inside_the_range_draws_nothing(self):
+        """run 说它在范围里才开始（只是没有开始事件）：不画括号，免得让人以为它跑了整个范围；节点照旧。"""
+        run = _done_run(at=self.T0 + 50 * 60, id="r1", job_id="j1", started=self.T0 + 600, ended=self.T0 + 50 * 60)
+        res = self._run([run], since=self.T0 - 3600)
+        self.assertEqual(res["bands"], [])
+        self.assertNotIn('<div class="tl_band ', res["html"])
+        self.assertEqual(res["html"].count('class="tl_ms'), 1)
+
+    def test_no_start_node_and_no_started_draws_nothing(self):
+        """run 没说它什么时候开始：不画括号。"""
+        res = self._run([_done_run(at=self.T0, id="r1", job_id="j1")], since=self.T0 - 3600)
+        self.assertEqual(res["bands"], [])
+        self.assertNotIn('<div class="tl_band ', res["html"])
+
+    def test_no_start_node_and_unknown_range_draws_nothing(self):
+        """范围起点不知道（没传 since）：不猜，不画。"""
+        run = _done_run(at=self.T0 + 50 * 60, id="r1", job_id="j1", started=self.T0 - 3600, ended=self.T0 + 50 * 60)
+        res = self._run([run])
+        self.assertEqual(res["bands"], [])
+
+    def test_active_task_without_a_start_node_still_starts_at_the_left_edge(self):
+        """还在跑的任务没有开始节点：照旧从左边缘画到「现在」，不写用时（不知道它从哪开始）。"""
+        res = self._run([], active=[{"job_id": "j1", "state": "running", "username": "alice"}], now=self.T0 + 600, since=self.T0)
+        band = self._band(res)
+        self.assertEqual(band["from"], "edge")
+        self.assertEqual(band["to"], "now")
+        self.assertEqual(band["text"], "正在跑")
         self.assertNotIn('<i class="tl_cap l">', res["bandHtml"][0]["inner"])
 
     def test_no_start_node_and_not_active_draws_nothing(self):

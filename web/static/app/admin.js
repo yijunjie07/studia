@@ -142,9 +142,12 @@ function spanWord(seconds) {
   return rest ? `${hours} 小时 ${rest} 分钟` : `${hours} 小时`;
 }
 /* rows: what is on the line. active: the tasks that have not ended yet. all: everything loaded for the range, so a
-   start node hidden by the search is told apart from one that began before the range. Returns one band per task:
-   where it runs (node index, "edge" for the left end, "now" for 现在), its paused stretches, its word and its tip. */
-function timelineBands(rows, { active = [], all = rows, now = Date.now() / 1000 } = {}) {
+   start node hidden by the search is told apart from one that began before the range. since: where the range on
+   screen begins (seconds), so a task with no start node can be told apart from one whose start event is simply
+   missing. Returns one band per task: where it runs (node index, "edge" for the left end, "now" for 现在), its
+   paused stretches, its word and its tip. */
+const secOf = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+function timelineBands(rows, { active = [], all = rows, now = Date.now() / 1000, since = null } = {}) {
   const asc = [...rows].sort((a, b) => a.at - b.at);
   const started = new Set();  // tasks whose start is among the events loaded, even if a filter hid it
   for (const e of all || []) if (e.type === "action" && (e.kind === "start" || e.kind === "restart_resume") && jobOf(e)) started.add(jobOf(e));
@@ -173,21 +176,29 @@ function timelineBands(rows, { active = [], all = rows, now = Date.now() / 1000 
       job.to = last.i; job.endAt = last.at; job.end = last.e;
     }
     if (job.from < 0 && started.has(job.id)) continue;  // its start node is only filtered out
-    const endAt = job.end ? job.endAt : now;
+    // No start node on the line: only a task that really began before the range may be drawn from the left edge,
+    // and only when its run says when it began. Otherwise (it began inside the range, or nobody says when) nothing
+    // is drawn: a bracket from the edge would say it ran through the whole range. A task still going is left alone.
+    const began = job.from >= 0 || running ? null : secOf(job.end?.started);
+    if (job.from < 0 && !running && (began === null || since === null || !(began < since))) continue;
+    // A bracket drawn from the edge is timed by the run's own started/ended; one that starts at a node keeps its
+    // node's time.
+    const stopAt = job.end ? (job.from < 0 ? secOf(job.end.ended) ?? job.endAt : job.endAt) : now;
+    const startAt = job.from >= 0 ? job.startAt : began;
     // Paused time: each pause up to the next continue, the last one up to the end.
     const gaps = [];
-    let paused = 0, since = null;
+    let paused = 0, pausedSince = null;
     for (const a of job.acts) {
-      if (a.kind === "pause" && since === null) since = a;
-      else if (a.kind === "continue" && since) { paused += a.at - since.at; gaps.push([since.i, a.i]); since = null; }
+      if (a.kind === "pause" && pausedSince === null) pausedSince = a;
+      else if (a.kind === "continue" && pausedSince) { paused += a.at - pausedSince.at; gaps.push([pausedSince.i, a.i]); pausedSince = null; }
     }
-    if (since) { paused += endAt - since.at; gaps.push([since.i, job.to >= 0 ? job.to : "now"]); }
-    const took = job.startAt === null ? "" : spanWord(endAt - job.startAt);
+    if (pausedSince) { paused += stopAt - pausedSince.at; gaps.push([pausedSince.i, job.to >= 0 ? job.to : "now"]); }
+    const took = startAt === null ? "" : spanWord(stopAt - startAt);
     const state = running ? running.state : "";
     const text = !running ? (took ? `${took}${paused > 0 ? `（暂停 ${spanWord(paused)}）` : ""}` : "")
       : state === "queued" ? "排队中" : `${state === "paused" ? "已暂停" : "正在跑"}${took ? ` · ${took}` : ""}`;
     const head = job.head || job.end || running;
-    const span = job.startAt === null ? "" : `${hm(job.startAt)}–${job.end ? hm(job.endAt) : "现在"}`;
+    const span = startAt === null ? "" : `${hm(startAt)}–${job.end ? hm(stopAt) : "现在"}`;
     bands.push({
       id: job.id, tone: job.end ? toneOf(job.end) : "ok", from: job.from < 0 ? "edge" : job.from, to: job.to < 0 ? "now" : job.to,
       gaps, text, row: 0, tip: [head?.username || "", head?.course_name || "", span, text].filter(Boolean).join(" · "),
@@ -576,7 +587,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
     const filtered = q || Object.values(list.facets).some((v) => v?.length);
     body = `${listTools("timeline", "搜索成员或课程", FACETS, counts, range)}
       ${rows.length ? timelineHtml(rows, (e) => reports.get(`${e.platform}|${e.course_id}`) || "", newestReportStatus(data.timeline?.events || []),
-        { active: data.timeline?.active || [], all: found })
+        { active: data.timeline?.active || [], all: found, since: from.getTime() / 1000 })
         : `<div class="models"><div class="model plain"><span class="m1"><small class="sans">${!events.length ? `最近 ${data.timeline?.days || 30} 天没有记录`
           : filtered ? "没有符合条件的记录" : "这段时间没有记录"}</small></span></div></div>`}`;
   } else if (tab === "reports") {
