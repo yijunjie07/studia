@@ -31,7 +31,7 @@ class Client:
     def cards_for(self, course, chapter):
         return ({"knowledgeid": "8001", "courseid": "101", "clazzId": "202", "jtoken": "j"}, self.cards)
 
-    def video_status(self, object_id):
+    def video_status(self, object_id, fid=None, dtype="Video"):
         return {"status": "success", "duration": 1, "dtoken": "d"}
 
     def video_progress(self, *args):

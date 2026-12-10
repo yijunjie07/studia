@@ -9,6 +9,10 @@ from cx.api import CxCaptchaRequired
 # Study counts as real viewing: one speed, the interval the card asks for, cancellable waits.
 FALLBACK_REPORT_INTERVAL = 60
 MAX_REPORT_INTERVAL = 600
+# A lost heartbeat is not a lost video: the next one carries a later playing time, as a browser's player
+# would send. Only this many unclear reports in a row end the video (seen live 2026-12-10: one dropped
+# connection mid-video used to abandon all of it).
+MAX_UNCLEAR_REPORTS = 3
 AUDIO_MODULE = "insertaudio"
 
 KINDS = {"video": "video", "audio": "video", "document": "document", "workid": "work",
@@ -35,9 +39,18 @@ def card_state(card):
         return "skipped"
     if kind == "unknown":
         return "unknown"
-    if card.get("isPassed") is True:
+    if card_passed(card):
         return "done"
     return "queued"
+
+
+def card_passed(card):
+    """Whether the platform counts this task point as done. On the real card page (seen 2026-12-10) a task
+    still to do carries `"job": true`; once done that key is gone while its jobid stays, and no `isPassed`
+    appears at all. `isPassed: true` (older pages, report answers) still counts."""
+    if card.get("isPassed") is True:
+        return True
+    return bool(card.get("jobid")) and card.get("job") is not True
 
 
 def card_dtype(card):
@@ -58,13 +71,15 @@ def _verified(result, client, course, job):
         return False
 
 
-def _send(client, course, job, playing_time, dtype, isdrag, rt):
+def _send(client, course, job, playing_time, dtype, isdrag, rt, log=None):
     """One report; an unclear answer is rechecked, never followed by another report."""
     try:
         result = client.video_progress(course, job, job["dtoken"], playing_time, dtype, isdrag, rt)
     except (AuthenticationExpired, RequestRateLimited, CxCaptchaRequired, PlatformRefusal):
         raise
-    except Exception:
+    except Exception as exc:
+        if log is not None:
+            log.warning("进度上报（%d 秒）结果说不清：%s: %s", int(playing_time), type(exc).__name__, exc)
         return "unverified"
     if isinstance(result, dict) and result.get("isPassed") is True:
         return True
@@ -81,9 +96,9 @@ def _video_rt(job):
     return "0.9" if match and match.group(1) == "d" else "1" if match else "0.9"
 
 
-def handle_video(client, course, job, cancel_event):
+def handle_video(client, course, job, cancel_event, log=None):
     """Report at real playback speed; every wait is cancellable and none is faked."""
-    status = client.video_status(job["objectId"])
+    status = client.video_status(job["objectId"], dtype=card_dtype(job))
     duration = int(status.get("duration") or job.get("duration") or 0)
     interval = int(job.get("reportTimeInterval") or FALLBACK_REPORT_INTERVAL)
     interval = max(1, min(interval, MAX_REPORT_INTERVAL))
@@ -92,23 +107,30 @@ def handle_video(client, course, job, cancel_event):
     playing = int(int(job.get("playTime") or 0) / 1000)
     dtype = card_dtype(job)
     rt = _video_rt(job)
+    if log is not None:
+        log.info("时长 %d 秒，从 %d 秒播起，每 %d 秒上报一次", duration, playing, interval)
 
-    if playing < duration:
-        outcome = _send(client, course, job, playing, dtype, 3, rt)
+    if playing >= duration:
+        return _verified(None, client, course, job)
+    isdrag, unclear = 3, 0
+    while True:
+        outcome = _send(client, course, job, playing, dtype, isdrag, rt, log)
         if outcome is True:
             return True
         if outcome == "unverified":
-            return _verified(None, client, course, job)
-        while playing < duration and not cancel_event.is_set():
-            if cancel_event.wait(min(interval, duration - playing)):
-                return "cancelled"
-            playing = min(duration, playing + interval)
-            isdrag = 4 if playing >= duration else 0
-            outcome = _send(client, course, job, playing, dtype, isdrag, rt)
-            if outcome is True:
+            if _verified(None, client, course, job):
                 return True
-            if outcome == "unverified":
-                return _verified(None, client, course, job)
+            unclear += 1
+            if unclear >= MAX_UNCLEAR_REPORTS:
+                return False
+        else:
+            unclear = 0
+        if playing >= duration:
+            break
+        if cancel_event.wait(min(interval, duration - playing)):
+            return "cancelled"
+        playing = min(duration, playing + interval)
+        isdrag = 4 if playing >= duration else 0
     return _verified(None, client, course, job)
 
 

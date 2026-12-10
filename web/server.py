@@ -498,6 +498,10 @@ class Studia:
                 # Within one course videos always play one at a time (ZHSHandler), switch or not.
                 raise HttpError(409, "智慧树同一账号同时只能播放一个视频，请等「%s」的%s结束"
                                 % (other["course_name"], other["title"]))
+            if pid == "cx" and GROUP[kind] == "learn":
+                # docs/CHAOXING.md 频率原则: study writes on one 学习通 account never overlap.
+                raise HttpError(409, "学习通同一账号同时只学一门课，请等「%s」的%s结束"
+                                % (other["course_name"], other["title"]))
 
     def stop_job(self, job_id=None, who=""):
         """Stop one job, or every running job when no id is given."""

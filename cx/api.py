@@ -29,6 +29,12 @@ UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.1
 DESKTOP_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) "
               "Version/17.0 Safari/605.1.15")
 PASSPORT_HEADERS = {"User-Agent": DESKTOP_UA}
+# The media endpoints (/ananas/status, multimedia/log) answer 403 unless the request comes "from" the player
+# page, as a browser's would (seen live 2026-12-10; the references send the same Referer).
+PLAYER_REFERERS = {
+    "Video": VISIT + "/ananas/modules/video/index.html?v=2025-0725-1842",
+    "Audio": VISIT + "/ananas/modules/audio/index_new.html?v=2025-0725-1842",
+}
 
 # Doc §6: the platform answers with its own fields and pages when a person must step in.
 # A response like this is a stop for the whole task, never another write behind it.
@@ -287,11 +293,12 @@ class CxApi(BaseAPIClient):
             int(duration) * 1000, int(duration))
         return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
-    def video_status(self, object_id, fid=None):
+    def video_status(self, object_id, fid=None, dtype="Video"):
         """Media status before any write: no dtoken/duration, no report."""
         params = {"k": fid or self._fid(), "flag": "normal"}
         payload = self._write_payload("视频状态", "GET", "%s/ananas/status/%s" % (VISIT, object_id),
-                                      params=params, write=True)
+                                      params=params, write=True,
+                                      headers={"Referer": PLAYER_REFERERS.get(dtype, PLAYER_REFERERS["Video"])})
         if payload.get("status") != "success":
             raise PlatformUnavailable("视频状态读取失败：%s" % (payload.get("status") or "未知"))
         if not payload.get("dtoken") or not payload.get("duration"):
@@ -317,7 +324,7 @@ class CxApi(BaseAPIClient):
                 params[key] = job[key]
         return self._write_payload(
             "视频进度", "GET", "%s/mooc-ans/multimedia/log/a/%s/%s" % (VISIT, course.get("cpi") or "", dtoken),
-            params=params, write=True)
+            params=params, write=True, headers={"Referer": PLAYER_REFERERS.get(dtype, PLAYER_REFERERS["Video"])})
 
     def _complete(self, kind, path, course, job, knowledge, jtoken):
         # Doc §1.3/§4.3 and the references: courseid/clazzid come from the course row,
@@ -338,11 +345,14 @@ class CxApi(BaseAPIClient):
         return self._complete("图书", "/ananas/job", course, job, knowledge, jtoken)
 
     def unit_passed(self, course, job):
-        """Read the card again after a write: only a platform `isPassed` confirms the unit."""
+        """Read the card again after a write: only the platform's own view of the card confirms the unit
+        (`cx.rules.card_passed`: its `job` mark gone, or `isPassed`)."""
+        from cx.rules import card_passed  # rules imports this module
+
         _, cards = self.cards_for(course, {"id": job["knowledgeid"]})
         for card in cards:
             if str(card.get("jobid")) == str(job["jobid"]) and card.get("type") == job.get("type"):
-                return card.get("isPassed") is True
+                return card_passed(card)
         return False
 
     def _write_payload(self, what, method, url, **kwargs):

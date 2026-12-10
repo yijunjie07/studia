@@ -174,7 +174,7 @@ class StopEndToEndTest(unittest.TestCase):
                     {"type": "video", "jobid": "v1", "objectId": "o", "job": True,
                      "duration": 120, "property": {"name": "长视频"}}])
 
-            def video_status(self, object_id):
+            def video_status(self, object_id, fid=None, dtype="Video"):
                 return {"status": "success", "duration": 120, "dtoken": "d"}
 
             def video_progress(self, *args):
@@ -237,7 +237,7 @@ class RiskStopEndToEndTest(unittest.TestCase):
                      "duration": 1, "property": {"name": "视频二"}},
                 ])
 
-            def video_status(self, object_id):
+            def video_status(self, object_id, fid=None, dtype="Video"):
                 return {"status": "success", "duration": 1, "dtoken": "d"}
 
             def video_progress(self, *args):
