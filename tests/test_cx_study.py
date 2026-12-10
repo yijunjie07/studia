@@ -88,13 +88,13 @@ class CxWriteApiTest(unittest.TestCase):
     def test_http_200_with_false_status_is_not_success(self):
         client = CxApi(session=Session(Response({"status": False, "msg": "未完成"})))
         with self.assertRaises(PlatformRefusal):
-            client.complete_document(JOB, "8001", "jtoken")
+            client.complete_document(COURSE, JOB, "8001", "jtoken")
 
     def test_write_timeout_is_not_retried(self):
         session = Session(requests.Timeout("late"))
         client = CxApi(session=session)
         with self.assertRaises(PlatformUnavailable):
-            client.complete_read(JOB, "8001", "jtoken")
+            client.complete_read(COURSE, JOB, "8001", "jtoken")
         self.assertEqual(len(session.calls), 1)
 
     def test_video_timeout_stops_that_video_and_only_rechecks(self):
@@ -113,10 +113,10 @@ class CxWriteApiTest(unittest.TestCase):
             with self.subTest(payload=payload):
                 client = CxApi(session=Session(Response(payload)))
                 with self.assertRaises(CxCaptchaRequired):
-                    client.complete_book(JOB, "8001", "jtoken")
+                    client.complete_book(COURSE, JOB, "8001", "jtoken")
         client = CxApi(session=Session(Response({"status": False}, status=403)))
         with self.assertRaises(CxCaptchaRequired):
-            client.complete_book(JOB, "8001", "jtoken")
+            client.complete_book(COURSE, JOB, "8001", "jtoken")
 
 
 class FakeClient:

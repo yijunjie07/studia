@@ -100,7 +100,8 @@ class CxStudyEndToEndTest(unittest.TestCase):
         ]
         client = Client(cards)
         client.complete_document = Mock(side_effect=[PlatformUnavailable("响应超时"), {"status": True}])
-        client.unit_passed = Mock(return_value=True)
+        # The one recheck does not confirm the first write either, so it stays unverified.
+        client.unit_passed = Mock(return_value=False)
         self.app.platforms["cx"].client = client
         self.app.start_job({"platform": "cx", "type": "study", "course": "101:202"})
         for _ in range(500):

@@ -141,6 +141,12 @@ class CxHandler:
         self._course_failed = False
         self._course_processed = False
         run_resources(self, self.resources(course), name)
+        # run_resources marks a cancelled run as failed for its counters; the web
+        # runner still owns the final state, so return normally for stop/pause/step-aside.
+        if self.cancel_event.is_set():
+            # A stop, pause or step-aside is not a course failure; the job carries on later.
+            self._course_failed = False
+            return
         if self._course_failed:
             raise RuntimeError("部分任务点未完成或完成状态未确认，请查看任务记录并到学习通核对")
 

@@ -72,9 +72,11 @@ def _send(client, course, job, playing_time, dtype, isdrag, rt):
 
 
 def _video_rt(job):
+    """Doc §4.5: only the documented 0.9/1 speeds; an odd card value falls back to otherInfo."""
     prop = job.get("property") if isinstance(job.get("property"), dict) else {}
-    if prop.get("rt"):
-        return str(prop["rt"])
+    rt = str(prop["rt"]) if prop.get("rt") in ("0.9", "1", 0.9, 1) else None
+    if rt in ("0.9", "1"):
+        return rt
     match = re.search(r"-rt_([1d])", str(job.get("otherInfo") or ""))
     return "0.9" if match and match.group(1) == "d" else "1" if match else "0.9"
 
@@ -110,13 +112,24 @@ def handle_video(client, course, job, cancel_event):
     return _verified(None, client, course, job)
 
 
+def _complete_unclear(complete, client, course, job, knowledge, jtoken):
+    """Like a video report: a lost answer is worth one read-back, never another write (§6.3)."""
+    try:
+        result = complete(course, job, knowledge, jtoken)
+    except (AuthenticationExpired, RequestRateLimited, CxCaptchaRequired, PlatformRefusal):
+        raise
+    except Exception:
+        return _verified(None, client, course, job)
+    return _verified(result, client, course, job)
+
+
 def handle_document(client, course, job, knowledge, jtoken):
-    return _verified(client.complete_document(job, knowledge, jtoken), client, course, job)
+    return _complete_unclear(client.complete_document, client, course, job, knowledge, jtoken)
 
 
 def handle_read(client, course, job, knowledge, jtoken):
-    return _verified(client.complete_read(job, knowledge, jtoken), client, course, job)
+    return _complete_unclear(client.complete_read, client, course, job, knowledge, jtoken)
 
 
 def handle_book(client, course, job, knowledge, jtoken):
-    return _verified(client.complete_book(job, knowledge, jtoken), client, course, job)
+    return _complete_unclear(client.complete_book, client, course, job, knowledge, jtoken)

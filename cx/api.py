@@ -25,6 +25,17 @@ COURSES = "https://mooc2-ans.chaoxing.com/mooc2-ans"
 VISIT = "https://mooc1.chaoxing.com"
 UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148"
 
+# Doc §6: the platform answers with its own fields and pages when a person must step in.
+# A response like this is a stop for the whole task, never another write behind it.
+_RISK_WORDS = ("验证码", "人脸", "操作异常", "滑块", "二次验证")
+_RISK_MARKERS = ("validate", "captcha", "fcqrimg", "chaptervideofacemaskdiv", "faceverify", "verify")
+
+
+def _needs_person(text):
+    """Whether a response body, URL or message asks for a picture code, face check or similar."""
+    lowered = str(text or "").lower()
+    return any(word in lowered for word in _RISK_WORDS) or any(word in lowered for word in _RISK_MARKERS)
+
 
 class CxApi(BaseAPIClient):
     def __init__(self, access_token=None, *, session=None):
@@ -59,6 +70,13 @@ class CxApi(BaseAPIClient):
                 return str(cookie.value)
         return None
 
+    def _fid(self):
+        """Doc §1.3: the media status k comes from the cookie, 1024 only as the last resort."""
+        for cookie in self.session.cookies:
+            if cookie.name == "fid" and str(cookie.value):
+                return str(cookie.value)
+        return "1024"
+
     def _serialize(self):
         self.user_id = self._uid()
         return json.dumps([
@@ -73,6 +91,13 @@ class CxApi(BaseAPIClient):
                 method, url, timeout=(10, 30), allow_redirects=False, **kwargs)
             if response.status_code == 429:
                 raise RequestRateLimited("平台请求过于频繁，请稍后重试")
+            location = ""
+            try:
+                location = response.headers.get("Location", "")
+            except AttributeError:
+                pass
+            if response.status_code in (301, 302, 303, 307, 308) and _needs_person(location):
+                raise CxCaptchaRequired("学习通把请求转到了验证页，请到学习通 App 处理验证后再试")
             if response.status_code in (401, 403):
                 if write:
                     # A 403 on a write is the study rate guard; resending would dig deeper.
@@ -89,7 +114,7 @@ class CxApi(BaseAPIClient):
                 error.confirmed = True
                 raise error
             return response
-        except (AuthenticationExpired, PlatformUnavailable, RequestRateLimited):
+        except (AuthenticationExpired, PlatformUnavailable, RequestRateLimited, CxCaptchaRequired):
             if response is not None:
                 response.close()
             raise
@@ -253,8 +278,9 @@ class CxApi(BaseAPIClient):
 
     def video_status(self, object_id, fid=None):
         """Media status before any write: no dtoken/duration, no report."""
-        params = {"k": fid or "1024", "flag": "normal"}
-        payload = self._write_payload("视频状态", "GET", "%s/ananas/status/%s" % (VISIT, object_id), params=params)
+        params = {"k": fid or self._fid(), "flag": "normal"}
+        payload = self._write_payload("视频状态", "GET", "%s/ananas/status/%s" % (VISIT, object_id),
+                                      params=params, write=True)
         if payload.get("status") != "success":
             raise PlatformUnavailable("视频状态读取失败：%s" % (payload.get("status") or "未知"))
         if not payload.get("dtoken") or not payload.get("duration"):
@@ -264,10 +290,12 @@ class CxApi(BaseAPIClient):
     def video_progress(self, course, job, dtoken, playing_time, dtype="Video", isdrag=0, rt="0.9"):
         """One progress report; writes are never repeated, so a lost answer is rechecked elsewhere."""
         duration = int(job.get("duration") or 0)
+        # Doc §4.2 note 4: everything behind the first `&` is card noise the player never sends.
+        other_info = str(job.get("otherInfo") or "").split("&", 1)[0]
         params = {
             "clazzId": course["clazzId"], "playingTime": int(playing_time), "duration": duration,
             "clipTime": "0_%d" % duration, "objectId": job["objectId"],
-            "otherInfo": job.get("otherInfo") or "", "courseId": course["courseId"],
+            "otherInfo": other_info, "courseId": course["courseId"],
             "jobid": job["jobid"], "userid": self.user_id, "isdrag": isdrag, "view": "pc",
             "enc": self.video_enc(course["clazzId"], self.user_id, job["jobid"], job["objectId"],
                                   playing_time, duration),
@@ -280,21 +308,23 @@ class CxApi(BaseAPIClient):
             "视频进度", "GET", "%s/mooc-ans/multimedia/log/a/%s/%s" % (VISIT, course.get("cpi") or "", dtoken),
             params=params, write=True)
 
-    def _complete(self, kind, path, job, knowledge, jtoken):
+    def _complete(self, kind, path, course, job, knowledge, jtoken):
+        # Doc §1.3/§4.3 and the references: courseid/clazzid come from the course row,
+        # not from the card defaults, whose keys differ between card generations.
         params = {
-            "jobid": job["jobid"], "knowledgeid": knowledge, "courseid": job.get("courseid") or "",
-            "clazzid": job.get("clazzId") or "", "jtoken": jtoken, "_dc": int(time.time() * 1000),
+            "jobid": job["jobid"], "knowledgeid": knowledge, "courseid": course["courseId"],
+            "clazzid": course["clazzId"], "jtoken": jtoken, "_dc": int(time.time() * 1000),
         }
         return self._write_payload("%s完成" % kind, "GET", VISIT + path, params=params, write=True)
 
-    def complete_document(self, job, knowledge, jtoken):
-        return self._complete("文档", "/ananas/job/document", job, knowledge, jtoken)
+    def complete_document(self, course, job, knowledge, jtoken):
+        return self._complete("文档", "/ananas/job/document", course, job, knowledge, jtoken)
 
-    def complete_read(self, job, knowledge, jtoken):
-        return self._complete("阅读", "/ananas/job/readv2", job, knowledge, jtoken)
+    def complete_read(self, course, job, knowledge, jtoken):
+        return self._complete("阅读", "/ananas/job/readv2", course, job, knowledge, jtoken)
 
-    def complete_book(self, job, knowledge, jtoken):
-        return self._complete("图书", "/ananas/job", job, knowledge, jtoken)
+    def complete_book(self, course, job, knowledge, jtoken):
+        return self._complete("图书", "/ananas/job", course, job, knowledge, jtoken)
 
     def unit_passed(self, course, job):
         """Read the card again after a write: only a platform `isPassed` confirms the unit."""
@@ -308,17 +338,24 @@ class CxApi(BaseAPIClient):
         """One HTTP attempt, then parse; no read retries and no write retries."""
         response = self._request(method, url, **kwargs)
         try:
-            payload = response.json()
-        except (ValueError, AttributeError) as exc:
-            raise PlatformUnavailable("%s响应无法解析" % what) from exc
+            body = response.text
+            try:
+                payload = response.json()
+            except (ValueError, AttributeError) as exc:
+                if _needs_person(body):
+                    raise CxCaptchaRequired("学习通要求人工处理：返回了验证页") from exc
+                raise PlatformUnavailable("%s响应无法解析" % what) from exc
         finally:
             response.close()
         if not isinstance(payload, dict):
             raise PlatformUnavailable("%s响应格式不对" % what)
+        # The video report answers with isPassed and no `status` key, so the whole
+        # payload is screened too: its fields and messages all mean the same stop.
+        if _needs_person(body) or _needs_person(json.dumps(payload, ensure_ascii=False)):
+            raise CxCaptchaRequired("学习通要求人工处理：%s" % str(
+                payload.get("msg") or payload.get("message") or "平台要求验证"))
         if payload.get("status") is False:
             message = str(payload.get("msg") or "")
-            if any(word in message for word in ("验证码", "人脸", "操作异常")):
-                raise CxCaptchaRequired("学习通要求人工处理：%s" % message)
             raise PlatformRefusal("学习通拒绝了%s：%s" % (what, message or "未知原因"))
         return payload
 
