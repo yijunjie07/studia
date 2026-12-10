@@ -119,29 +119,143 @@ function fsmHtml(status) {
   const at = FSM_STEPS.indexOf(status);
   return `<span class="tl_fsm" aria-label="适配进度：${word}">${FSM_STEPS.map((s, i) => `<i class="st-${s}${i <= at ? " on" : ""}"></i>`).join("")}<small>${word}</small></span>`;
 }
+/* 任务带: under the line, one thin bracket per task, from the node where it started to the node where it ended (or to
+   现在 while it is still going), with how long it took in the middle. Nodes are evenly spaced, so a bracket is as wide
+   as the nodes it spans; its x is read off the page once the nodes are laid out (layoutBands). */
+const BAND_ROWS = 6;
+const REPLAY_END = ["replay_ok", "replay_failed"];
+const jobOf = (e) => (e?.job_id ? String(e.job_id) : "");
+// Only a task's own moments carry its id: what a person did to it, its run, and a replay's end.
+const nodeJob = (e) => (e.type === "action" || e.type === "run" || (e.type === "report" && REPLAY_END.includes(e.event)) ? jobOf(e) : "");
+const hm = (t) => {
+  const d = new Date(t * 1000), two = (n) => String(n).padStart(2, "0");
+  return `${two(d.getHours())}:${two(d.getMinutes())}`;
+};
+// 不到 1 分钟 / N 分钟 / N 小时 M 分钟
+function spanWord(seconds) {
+  const s = Math.max(0, Math.floor(seconds)), m = Math.floor(s / 60);
+  if (s < 60) return "不到 1 分钟";
+  return m < 60 ? `${m} 分钟` : `${Math.floor(m / 60)} 小时 ${m % 60} 分钟`;
+}
+/* rows: what is on the line. active: the tasks that have not ended yet. all: everything loaded for the range, so a
+   start node hidden by the search is told apart from one that began before the range. Returns one band per task:
+   where it runs (node index, "edge" for the left end, "now" for 现在), its paused stretches, its word and its tip. */
+function timelineBands(rows, { active = [], all = rows, now = Date.now() / 1000 } = {}) {
+  const asc = [...rows].sort((a, b) => a.at - b.at);
+  const started = new Set();  // tasks whose start is among the events loaded, even if a filter hid it
+  for (const e of all || []) if (e.type === "action" && (e.kind === "start" || e.kind === "restart_resume") && jobOf(e)) started.add(jobOf(e));
+  const live = new Map((active || []).map((a) => [String(a.job_id), a]));
+  const jobs = new Map();
+  asc.forEach((e, i) => {
+    const id = nodeJob(e);
+    if (!id) return;
+    const job = jobs.get(id) || { id, from: -1, to: -1, startAt: null, endAt: null, end: null, head: null, acts: [] };
+    if (e.type === "action") {
+      job.acts.push({ kind: e.kind, at: e.at, i });
+      if ((e.kind === "start" || e.kind === "restart_resume") && job.from < 0) { job.from = i; job.startAt = e.at; job.head = e; }
+    } else if (job.to < 0) { job.to = i; job.endAt = e.at; job.end = e; }
+    jobs.set(id, job);
+  });
+  // A task still going may have no node on the line at all (it began before the range): it still gets a bracket.
+  for (const id of live.keys()) if (!jobs.has(id)) jobs.set(id, { id, from: -1, to: -1, startAt: null, endAt: null, end: null, head: null, acts: [] });
+  const bands = [];
+  for (const job of jobs.values()) {
+    const running = job.end ? null : live.get(job.id);
+    if (!job.end && !running) continue;  // nothing says how it ended: draw nothing rather than guess
+    if (job.from < 0 && started.has(job.id)) continue;  // its start node is only filtered out
+    const endAt = job.end ? job.endAt : now;
+    // Paused time: each pause up to the next continue, the last one up to the end.
+    const gaps = [];
+    let paused = 0, since = null;
+    for (const a of job.acts) {
+      if (a.kind === "pause" && since === null) since = a;
+      else if (a.kind === "continue" && since) { paused += a.at - since.at; gaps.push([since.i, a.i]); since = null; }
+    }
+    if (since) { paused += endAt - since.at; gaps.push([since.i, job.to >= 0 ? job.to : "now"]); }
+    const took = job.startAt === null ? "" : spanWord(endAt - job.startAt);
+    const state = running ? running.state : "";
+    const text = !running ? (took ? `${took}${paused > 0 ? `（暂停 ${spanWord(paused)}）` : ""}` : "")
+      : state === "queued" ? "排队中" : `${state === "paused" ? "已暂停" : "正在跑"}${took ? ` · ${took}` : ""}`;
+    const head = job.head || job.end || running;
+    const span = job.startAt === null ? "" : `${hm(job.startAt)}–${job.end ? hm(job.endAt) : "现在"}`;
+    bands.push({
+      id: job.id, tone: job.end ? toneOf(job.end) : "ok", from: job.from < 0 ? "edge" : job.from, to: job.to < 0 ? "now" : job.to,
+      gaps, text, row: 0, tip: [head?.username || "", head?.course_name || "", span, text].filter(Boolean).join(" · "),
+    });
+  }
+  // Greedy rows: a band goes on the first row whose last band ended before it starts; past BAND_ROWS rows the rest
+  // keep their nodes and lose their bracket.
+  const last = asc.length, key = (v) => (v === "edge" ? -1 : v === "now" ? last : v);
+  bands.sort((a, b) => key(a.from) - key(b.from) || key(b.to) - key(a.to));
+  const ends = [];
+  for (const band of bands) {
+    const row = ends.findIndex((end) => end < key(band.from));
+    if (row >= 0) { band.row = row; ends[row] = key(band.to); }
+    else if (ends.length < BAND_ROWS) { band.row = ends.length; ends.push(key(band.to)); }
+    else band.drop = true;
+  }
+  return bands.filter((b) => !b.drop);
+}
+const bandHtml = (bands) => bands.map((b) => `<div class="tl_band ${b.tone}" style="--r:${b.row}" data-tl-job="${esc(b.id)}" data-from="${b.from}" data-to="${b.to}" tabindex="0" role="img" data-tl-tip="${esc(b.tip)}" aria-label="${esc(b.tip)}"><i class="tl_bar"></i>${b.from === "edge" ? "" : '<i class="tl_cap l"></i>'}<i class="tl_cap r"></i>${b.gaps.map(([g1, g2]) => `<i class="tl_gap" data-from="${g1}" data-to="${g2}"></i>`).join("")}<small>${esc(b.text)}</small></div>`).join("");
 /* rows: what the search and filters leave, newest first. reportOf: a course's report, for a run that checked it
    without filing anything itself (a run carries report_id only when it filed). statusOf: a report's status, for a
-   run that does not carry report_status. */
-function timelineHtml(rows, reportOf, statusOf = newestReportStatus(rows)) {
+   run that does not carry report_status. opts: { active, all, now } for the task bands. */
+function timelineHtml(rows, reportOf, statusOf = newestReportStatus(rows), opts = {}) {
   const asc = [...rows].sort((a, b) => a.at - b.at), last = asc[asc.length - 1], today = dayOf(Date.now() / 1000);
+  const bands = timelineBands(asc, opts), bandRows = bands.reduce((n, b) => Math.max(n, b.row + 1), 0);
   const parts = [];
-  let day = "", turn = 0;
+  let day = "", turn = 0, i = -1;
   for (const e of asc) {
+    i++;
     if (dayOf(e.at) !== day) {
       day = dayOf(e.at);
       parts.push(`<span class="tl_day"><i></i><small>${day === today ? "今天" : shortTime(e.at).slice(0, 5)}</small></span>`);
     }
-    const tone = toneOf(e), tip = tipOf(e);
+    const tone = toneOf(e), tip = tipOf(e), job = nodeJob(e);
     // Anything about a report opens it; a plain run and an action just show their line.
     const report = e.type === "action" ? "" : e.type === "report" ? e.report_id || "" : e.report_id || (e.checks ? reportOf(e) : "");
     const fsm = e.type === "run" && e.report_id ? fsmHtml(typeof e.report_status === "string" ? e.report_status : statusOf(e.report_id)) : "";
-    parts.push(`<button type="button" class="tl_ms ${turn++ % 2 ? "down" : "up"} ${tone}${e === last ? " latest" : ""}" data-tl-tip="${esc(tip)}" aria-label="${esc(tip)}"${
+    parts.push(`<button type="button" class="tl_ms ${turn++ % 2 ? "down" : "up"} ${tone}${e === last ? " latest" : ""}" data-tl-tip="${esc(tip)}" aria-label="${esc(tip)}" data-tl-i="${i}"${job ? ` data-tl-job="${esc(job)}"` : ""}${
       report ? ` data-timeline-report="${esc(report)}" data-course="${esc(e.course_name)}"` : ""}>
       <span class="tl_label"><small>${shortTime(e.at)}</small><b>${esc(subjectOf(e))}</b><span class="tl_out"><em>${esc(outcomeOf(e))}</em>${fsm}</span></span><i class="tl_stem"></i><i class="tl_dot"></i></button>`);
   }
-  return `<div class="tl"><div class="tl_scroll"><div class="tl_track"><i class="tl_line"></i>${parts.join("")}<span class="tl_now"><i></i><small>现在</small></span></div></div>
+  return `<div class="tl" style="--rows:${bandRows}"><div class="tl_scroll"><div class="tl_track"><i class="tl_line"></i>${parts.join("")}<span class="tl_now"><i></i><small>现在</small></span><div class="tl_bands">${bandHtml(bands)}</div></div></div>
     <div class="legend tl_legend">${["ok", "warn", "err", "pass"].map((k) => `<span><i class="tl_key ${k}"></i>${TONE_WORD[k]}</span>`).join("")}</div></div>`;
 }
+/* The brackets are placed once the nodes are on the page: x comes from where the nodes really sit. */
+function layoutBands(scroller) {
+  const track = $(".tl_track", scroller);
+  if (!track) return;
+  tlLit = "";  // the line was drawn anew: nothing is lit on it yet
+  const base = track.getBoundingClientRect().left;
+  const middle = (el) => { const r = ($(".tl_dot", el) || el).getBoundingClientRect(); return r.left - base + r.width / 2; };
+  const nodes = new Map([...track.querySelectorAll("[data-tl-i]")].map((el) => [el.dataset.tlI, el]));
+  const nowDot = $(".tl_now i", track);
+  const xAt = (key) => (key === "edge" ? 0 : key === "now" ? (nowDot ? middle(nowDot) : track.scrollWidth) : (nodes.has(key) ? middle(nodes.get(key)) : null));
+  for (const band of track.querySelectorAll(".tl_band")) {
+    const a = xAt(band.dataset.from), b = xAt(band.dataset.to);
+    if (a === null || b === null || b <= a) { band.hidden = true; continue; }
+    band.hidden = false;
+    band.style.left = `${a}px`;
+    band.style.width = `${b - a}px`;
+    for (const gap of band.querySelectorAll(".tl_gap")) {
+      const g1 = xAt(gap.dataset.from), g2 = xAt(gap.dataset.to);
+      if (g1 === null || g2 === null || g2 <= g1) { gap.hidden = true; continue; }
+      gap.hidden = false;
+      gap.style.left = `${g1 - a}px`;
+      gap.style.width = `${g2 - g1}px`;
+    }
+  }
+}
+// Lighting one task: all of its nodes and its bracket together, the rest of the line a little dimmer.
+let tlLit = "";
+function lightTimeline(jobId, root = $(".tl")) {
+  if (!root || jobId === tlLit) return;
+  tlLit = jobId;
+  root.classList.toggle("has_job", Boolean(jobId));
+  for (const el of root.querySelectorAll("[data-tl-job]")) el.classList.toggle("tl_on", Boolean(jobId) && el.dataset.tlJob === jobId);
+}
+addEventListener("resize", () => { const scroller = $(".tl_scroll"); if (scroller) layoutBands(scroller); });
 /* Drawn in like the rest of Studia: the line is swept out left to right across what is in view, and each node in
    view is inked as it passes (its dot pressed in, the stem drawn, the label filled from the left). Hundreds of
    nodes stay cheap: only the ones on screen are animated, the rest are simply there. */
@@ -162,6 +276,15 @@ function drawTimeline(scroller, delay) {
     ink(el.querySelector(".tl_stem"), drawn, { delay: at + 70 });
     ink(el.querySelector(".tl_label") || el.querySelector("small"), filled(-1), { duration: 480, delay: at + 120 });
   }
+  // A bracket is drawn from left to right, its caps and its word following.
+  for (const el of scroller.querySelectorAll(".tl_band")) {
+    const x = (el.getBoundingClientRect().left - box.left) / box.width;
+    if (x < -0.1 || x > 1) continue;
+    const at = delay + Math.max(0, x) * span + 120;
+    ink(el.querySelector(".tl_bar"), [{ transform: "scaleX(0)" }, { transform: "none" }], { duration: 520, delay: at });
+    for (const cap of el.querySelectorAll(".tl_cap")) ink(cap, drawn, { delay: at + 80 });
+    ink(el.querySelector("small"), filled(-1), { duration: 480, delay: at + 200 });
+  }
 }
 // Hovering or focusing a dot or a milestone shows its one line, on the far side of the line from the label.
 const tlTip = document.body.appendChild(Object.assign(document.createElement("div"), { className: "tip tl_tip" }));
@@ -175,9 +298,10 @@ function showTlTip(el) {
   tlTip.style.top = `${above ? r.top - tlTip.offsetHeight - 10 : r.bottom + 10}px`;
   tlTip.classList.add("show");
 }
-document.addEventListener("mouseover", (event) => showTlTip(event.target.closest?.("[data-tl-tip]")));
-document.addEventListener("focusin", (event) => showTlTip(event.target.closest?.("[data-tl-tip]")));
-document.addEventListener("focusout", () => tlTip.classList.remove("show"));
+const tlJobOf = (event) => event.target.closest?.("[data-tl-job]")?.dataset.tlJob || "";
+document.addEventListener("mouseover", (event) => { showTlTip(event.target.closest?.("[data-tl-tip]")); lightTimeline(tlJobOf(event)); });
+document.addEventListener("focusin", (event) => { showTlTip(event.target.closest?.("[data-tl-tip]")); lightTimeline(tlJobOf(event)); });
+document.addEventListener("focusout", () => { tlTip.classList.remove("show"); lightTimeline(""); });
 document.addEventListener("scroll", () => tlTip.classList.remove("show"), true);
 addEventListener("hashchange", () => tlTip.classList.remove("show"));
 let tlDraw = false;  // the range just changed: draw the line in again
@@ -393,7 +517,8 @@ async function adminView(refresh = false, tab = state.adminTab) {
       `<button class="tab" role="radio" aria-checked="${n === days}" data-tl-range="${n}">${word}</button>`).join("")}</div>`;
     const filtered = q || Object.values(list.facets).some((v) => v?.length);
     body = `${listTools("timeline", "搜索成员或课程", FACETS, counts, range)}
-      ${rows.length ? timelineHtml(rows, (e) => reports.get(`${e.platform}|${e.course_id}`) || "", newestReportStatus(data.timeline?.events || []))
+      ${rows.length ? timelineHtml(rows, (e) => reports.get(`${e.platform}|${e.course_id}`) || "", newestReportStatus(data.timeline?.events || []),
+        { active: data.timeline?.active || [], all: found })
         : `<div class="models"><div class="model plain"><span class="m1"><small class="sans">${!events.length ? `最近 ${data.timeline?.days || 30} 天没有记录`
           : filtered ? "没有符合条件的记录" : "这段时间没有记录"}</small></span></div></div>`}`;
   } else if (tab === "reports") {
@@ -629,6 +754,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
   const scroller = tab === "timeline" && $(".tl_scroll", page);
   if (scroller) {
     if (refresh !== true || atEnd) scroller.scrollLeft = scroller.scrollWidth;
+    layoutBands(scroller);
     if (!refresh || tlDraw) drawTimeline(scroller, refresh ? 0 : 240);  // arriving: after the page's own sweep has begun
   }
   tlDraw = false;
@@ -738,6 +864,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
     go("#/admin/reports");
   });
   on(".tl_ms:not([data-timeline-report])", (el) => showTlTip(el));
+  on(".tl_band", (el) => showTlTip(el));
   on("[data-tl-range]", (el) => {
     if (el.getAttribute("aria-checked") === "true") return;
     const was = $('.tl_range [aria-checked="true"]', page)?.getBoundingClientRect();
@@ -912,4 +1039,4 @@ async function adminView(refresh = false, tab = state.adminTab) {
   });
 }
 
-export { actionWord, adminCache, adminView, closeFacet, pageHead, reportCount, timelineFacets, timelineHtml, timelineText };
+export { actionWord, adminCache, adminView, closeFacet, lightTimeline, pageHead, reportCount, timelineBands, timelineFacets, timelineHtml, timelineText };
