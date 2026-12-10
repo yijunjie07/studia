@@ -42,6 +42,7 @@ from web.accounts import EMAIL, MAX_TIMELINE, RUN_DAYS, AccountError, Accounts, 
 from web.preferences import key_hint
 from web.qa import PEERS_MARKER, POSTS_FILE
 from web.replay import replay_item, replay_paper
+from web.sandbox import answer_papers, study_nodes
 from web.server import MAX_JOBS, MAX_PENDING, NOT_HANDLED, HttpError, Reply, Studia, StudiaServer, _EventLogHandler, drain, \
     keep_passports, make_handler
 
@@ -345,6 +346,7 @@ class Hub:
                              answer_pace=self.answer_pace,
                              issue_report=self.issue_report,
                              on_run=lambda check, run, uid=uid: self.record_run(uid, check, run),
+                             on_replay=lambda report_id, ok, note, uid=uid: self.record_replay(uid, report_id, ok, note),
                              peers=lambda course_id, recruit_id, uid=uid: self.peer_questions(uid, course_id, recruit_id),
                              on_job=self.notify_site_jobs)
                 app.owner = (self.accounts.user(uid) or {}).get("username", uid)
@@ -799,13 +801,43 @@ class Hub:
             logger.exception("适配上报回放检查失败")
 
     def reports(self):
-        """「适配上报」for the admin: every report with its replay and each item's check."""
+        """「适配上报」for the admin: every report with its replay, each item's check, and what a 回放 task can
+        run of it ("replayable": how many kept papers it can answer and units it can study)."""
         self.check_replays()
         reports = self.accounts.issue_reports()
         for report in reports:
             report["replay"] = self.report_replay(report)
             self.report_checks(report)
+            report["replayable"] = {
+                "answer": len(answer_papers(report["platform"], (report["replay"] or {}).get("papers"))),
+                "study": len(study_nodes(report["platform"], (report.get("payload") or {}).get("items"))),
+            }
         return reports
+
+    def start_replay(self, uid, report_id, kind):
+        """回放: an administrator's own task that answers the papers (kind "answer") or studies the units ("study") a
+        report kept, with the real code on a stand-in platform (web/sandbox.py, Studia.start_replay)."""
+        report = self.accounts.issue_report(report_id)
+        if report is None:
+            raise HttpError(404, "这条上报记录不存在")
+        replay = {"report_id": report["id"], "kind": kind, "platform": report["platform"],
+                  "course_name": report["course_name"]}
+        if kind == "answer":
+            replay["papers"] = answer_papers(report["platform"], self.report_papers(report["id"]))
+            if not replay["papers"]:
+                raise HttpError(400, "这条上报没有能回放的试卷")
+        elif kind == "study":
+            replay["nodes"] = study_nodes(report["platform"], (report.get("payload") or {}).get("items"))
+            if not replay["nodes"]:
+                raise HttpError(400, "这条上报没有能回放的学习资源")
+        else:
+            raise HttpError(400, "回放只能是答题或学习")
+        return self.app(uid).start_replay(replay)
+
+    def record_replay(self, uid, report_id, ok, note):
+        """How an administrator's 回放 went, as a line in the report's timeline that members don't see."""
+        username = (self.accounts.user(uid) or {}).get("username") or uid
+        self.accounts.add_report_event(report_id, "replay_ok" if ok else "replay_failed", note=note, by=username)
 
     def timeline(self):
         """The site's 时间线 for the last RUN_DAYS days, newest first: each finished task (what it did, in words)
@@ -849,18 +881,23 @@ class Hub:
             run["papers"] = self.run_replay(run["id"]) if run.get("papers") else []
         return runs
 
+    def report_papers(self, report_id):
+        """The latest capture of each paper behind a report, with its questions."""
+        papers, seen = [], set()
+        for run in self.accounts.issue_runs(report_id):  # newest first
+            for paper in run.get("papers") or ():
+                key = (paper.get("name"), paper.get("kind")) if isinstance(paper, dict) else None
+                if key is not None and key not in seen:
+                    seen.add(key)
+                    papers.append(paper)
+        return papers
+
     def report_questions(self, report_id):
         """The questions behind a report, for tools/save_fixture: the latest capture of each paper."""
         report = self.accounts.issue_report_course(report_id)
         if report is None:
             raise HttpError(404, "这条上报记录不存在")
-        papers, seen = [], set()
-        for run in self.accounts.issue_runs(report_id):
-            for paper in run.get("papers") or ():
-                key = (paper.get("name"), paper.get("kind"))
-                if isinstance(paper, dict) and key not in seen:
-                    seen.add(key)
-                    papers.append(paper)
+        papers = self.report_papers(report_id)
         if not papers:
             raise HttpError(404, "这条上报没有存下题目")
         return dict(report, studia="questions", papers=papers)
@@ -1492,6 +1529,9 @@ class HostedAccess:
             return Reply(json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8"),
                          content_type="application/json; charset=utf-8",
                          headers={"Content-Disposition": 'attachment; filename="studia-questions-%s.json"' % match[1]})
+        match = re.fullmatch(r"/api/admin/reports/([\w-]+)/replay", path)
+        if method == "POST" and match:
+            return hub.start_replay(me["id"], match[1], body.get("kind"))
         match = re.fullmatch(r"/api/admin/reports/([\w-]+)/status", path)
         if method == "POST" and match:
             try:

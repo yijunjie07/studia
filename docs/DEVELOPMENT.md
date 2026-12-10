@@ -7,7 +7,7 @@
 | 路径 | 内容 |
 | --- | --- |
 | `StartWork.py` | 入口：默认本机网页版，`--serve` 服务器模式 |
-| `web/` | 网页版：`server.py` 接口、任务队列和事件推送（`Studia`）；`platforms.py` 平台登记表和每个平台账号的状态（`PLATFORMS`、`Platform`）；`courses.py` 课程、试卷、学习单元和得分的读取与缓存（`app.courses`）；`login.py` 登录和退出（`app.login`）；`exam_entry.py` 智慧树考试入场：验证码、定位扫码（`app.exam_entry`）；`qa.py` 智慧树问答区（`app.qa`）；`preferences.py` 设置页：模型、并发、答题节奏（`app.preferences`）；`errors.py` 两边共用的错误类型；`hosting.py` 服务器模式（多用户、加密存储、管理接口）；`accounts.py` 账号和邀请码（SQLite）；`static/` 前端，原生 JS/CSS，没有构建步骤：`studia.js` 是入口，页面的各部分是 `static/app/` 里的 ES module（`api.js` 请求和状态、`motion.js` 换页和动效、`views.js` 各页面、`admin.js` 管理后台……） |
+| `web/` | 网页版：`server.py` 接口、任务队列和事件推送（`Studia`）；`platforms.py` 平台登记表和每个平台账号的状态（`PLATFORMS`、`Platform`）；`courses.py` 课程、试卷、学习单元和得分的读取与缓存（`app.courses`）；`login.py` 登录和退出（`app.login`）；`exam_entry.py` 智慧树考试入场：验证码、定位扫码（`app.exam_entry`）；`qa.py` 智慧树问答区（`app.qa`）；`preferences.py` 设置页：模型、并发、答题节奏（`app.preferences`）；`errors.py` 两边共用的错误类型；`hosting.py` 服务器模式（多用户、加密存储、管理接口）；`replay.py` 适配上报存下的题目和资源节点用现在的代码离线解析；`sandbox.py` 回放任务的假平台：真实的答题、学习代码在上面跑，答案和学习记录只记在内存里，不发请求；`accounts.py` 账号和邀请码（SQLite）；`static/` 前端，原生 JS/CSS，没有构建步骤：`studia.js` 是入口，页面的各部分是 `static/app/` 里的 ES module（`api.js` 请求和状态、`motion.js` 换页和动效、`views.js` 各页面、`admin.js` 管理后台……） |
 | `mooc/` | 智慧职教 MOOC / AI 优课：接口、学习、交卷协议、试卷解析（`paper.py`）、浏览器登录（`oauth_login.py`）、AI 答题流程（`answer.py`）、题目整理（`questions.py`）、并发答题（`parallel.py`）、答案记忆的题目识别（`memory.py`） |
 | `zhs/` | 智慧树：扫码登录、接口加密、学习、答题、答案记忆的题目识别（`memory.py`）、滑块验证、问答区（`qa.py`） |
 | `ai/` | 调模型的客户端（`client.py`），两个平台的 AI 答题都用它 |

@@ -34,6 +34,8 @@ RESET_TTL = 30 * 60
 # on their「适配进度」page.
 ISSUE_REPORT_STATUSES = ("open", "fixing", "resolved", "ignored")
 MAX_REPORT_TIMELINE = 30
+# Timeline lines only administrators see: a deploy's replay now reads a report's data, and how a 回放 task went.
+ADMIN_EVENTS = ("replay_passed", "replay_ok", "replay_failed")
 MAX_MEMBER_NOTE = 120
 ISSUE_REPORT_SOURCES = ("auto", "manual")
 MAX_REPORT_REPORTERS = 50
@@ -547,11 +549,11 @@ class Accounts:
     @classmethod
     def _public_timeline(cls, row, *, member=False):
         """found, then each change. A member sees only where the report stands: not who moved it, nor the
-        admin-side replay_passed lines."""
+        admin-side lines (replay_passed, and how an administrator's 回放 went)."""
         found = {"status": "open", "at": row["created"], "event": "found"}
         keys = ("status", "at", "event", "note") if member else ("status", "at", "event", "note", "by")
         return [found] + [{key: entry[key] for key in keys if key in entry} for entry in cls._timeline(row)
-                          if not (member and entry.get("event") == "replay_passed")]
+                          if not (member and entry.get("event") in ADMIN_EVENTS)]
 
     @classmethod
     def _timeline_with(cls, row, status, at, event=None, note="", by=""):
@@ -969,6 +971,11 @@ class Accounts:
         return [dict(self._run_brief(row), trail=self._parse_json(row["trail_json"], []),
                      papers=self._parse_json(row["papers_json"], [])) for row in rows]
 
+    def issue_report(self, report_id):
+        """One report as the admin list shows it (without its runs), or None."""
+        row = self._one("SELECT * FROM issue_reports WHERE id = ?", str(report_id or ""))
+        return self._report_public(row) if row is not None else None
+
     def issue_report_course(self, report_id):
         row = self._one("SELECT platform, course_id, course_name FROM issue_reports WHERE id = ?", str(report_id or ""))
         return {key: row[key] for key in ("platform", "course_id", "course_name")} if row is not None else None
@@ -1041,14 +1048,16 @@ class Accounts:
                             (json.dumps(payload, ensure_ascii=False), row["id"]))
         return verdicts
 
-    def add_report_event(self, report_id, event, note=""):
-        """A line in a report's timeline that isn't a status change (replay_passed), at its current status."""
+    def add_report_event(self, report_id, event, note="", by=""):
+        """A line in a report's timeline that isn't a status change (replay_passed, replay_ok / replay_failed with
+        the administrator who ran the 回放), at its current status."""
         with self.transaction():
             row = self.db.execute("SELECT * FROM issue_reports WHERE id = ?", (str(report_id or ""),)).fetchone()
             if row is None:
                 return
             self.db.execute("UPDATE issue_reports SET timeline_json = ? WHERE id = ?",
-                            (self._timeline_with(row, row["status"], time.time(), event, note=str(note or "")[:120]), row["id"]))
+                            (self._timeline_with(row, row["status"], time.time(), event, note=str(note or "")[:120], by=by),
+                             row["id"]))
 
     def add_issue_note(self, check, *, uid, username, note):
         """Attach the member's latest explanation to an already archived course row."""
