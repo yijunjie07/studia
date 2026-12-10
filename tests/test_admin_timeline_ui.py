@@ -73,16 +73,25 @@ STUBS = {
 }
 
 DOM = r"""
-// The few browser globals admin.js touches while it loads.
+// The few browser globals admin.js touches while it loads. Listeners and frames are kept, so a test can fire a
+// resize or a scroll and flush the frame it was merged into.
 const el = () => ({ className: "", dataset: {}, style: {}, classList: { add() {}, remove() {} }, setAttribute() {}, appendChild(c) { return c; } });
-globalThis.document = { createElement: el, body: { appendChild: (node) => node }, addEventListener() {}, querySelector: () => null, querySelectorAll: () => [] };
-globalThis.addEventListener = () => {};
+const listeners = [];
+globalThis.__listeners = listeners;
+globalThis.__frames = [];
+globalThis.__flush = () => __frames.splice(0).forEach((fn) => fn());
+globalThis.__query = null;
+globalThis.requestAnimationFrame = (fn) => { __frames.push(fn); return __frames.length; };
+globalThis.document = { createElement: el, body: { appendChild: (node) => node },
+  addEventListener: (type, fn) => listeners.push([type, fn]),
+  querySelector: (s) => (globalThis.__query ? globalThis.__query(s) : null), querySelectorAll: () => [] };
+globalThis.addEventListener = (type, fn) => listeners.push([type, fn]);
 globalThis.innerWidth = 1280;
 """
 
 HARNESS = r"""
 import "./dom.mjs";
-import { timelineHtml, actionWord, timelineFacets, timelineText, timelineBands, lightTimeline } from "./admin.js";
+import { timelineHtml, actionWord, timelineFacets, timelineText, timelineBands, lightTimeline, layoutBands } from "./admin.js";
 
 const scenario = JSON.parse(process.argv[2] || "{}");
 const out = { error: null };
@@ -119,6 +128,63 @@ try {
     label,
     options: options.map(([value, name, test]) => ({ value, name, hit: (scenario.events || []).filter((e) => test(e)).map((e) => e.id) })),
   }]));
+  if (scenario.layout || scenario.words) {
+    /* 括号排版: a small fake line to lay out (nodes, 现在, brackets with their gaps and words). Every layout read and
+       every style write is logged in order, so a test can tell them apart. */
+    const log = [];
+    const cls = () => { const on = new Set(); return { on, add: (c) => on.add(c), remove: (c) => on.delete(c), toggle: (c, v) => (v ? on.add(c) : on.delete(c)) }; };
+    const styleOf = (name) => { const s = {}; for (const k of ["left", "width", "transform"]) Object.defineProperty(s, k, {
+      get: () => s[`_${k}`] || "", set: (v) => { log.push(`write:${name}.${k}`); s[`_${k}`] = v; } }); return s; };
+    const rectOf = (name, left, width) => { log.push(`read:${name}`); return { left, right: left + width, width, top: 0, bottom: 10, height: 10 }; };
+    const spec = scenario.layout || scenario.words, trackLeft = spec.trackLeft || 0, trackWidth = spec.trackWidth || 4000;
+    const nodes = (spec.nodes || []).map((n) => ({ dataset: { tlI: String(n.i) },
+      querySelector: (sel) => (sel === ".tl_dot" ? { getBoundingClientRect: () => rectOf(`node:${n.i}`, n.x - 6, 12) } : null) }));
+    const bands = (spec.bands || []).map((b) => {
+      const band = { id: b.id, dataset: { from: String(b.from), to: String(b.to) }, hidden: false, style: styleOf(`band:${b.id}`), classList: cls(),
+        querySelector: (sel) => (sel === "small" ? band.word : null),
+        querySelectorAll: (sel) => (sel === ".tl_gap" ? band.gaps : []),
+        getBoundingClientRect: () => rectOf(`band:${b.id}`, trackLeft + (parseFloat(band.style.left) || 0), parseFloat(band.style.width) || 0) };
+      band.word = { style: styleOf(`word:${b.id}`), getBoundingClientRect: () => rectOf(`word:${b.id}`, trackLeft, b.textWidth || 0) };
+      band.gaps = (b.gaps || []).map(([g1, g2], k) => ({ dataset: { from: String(g1), to: String(g2) }, hidden: false, style: styleOf(`gap:${b.id}:${k}`) }));
+      return band;
+    });
+    const track = { scrollWidth: trackWidth, style: styleOf("track"), getBoundingClientRect: () => rectOf("track", trackLeft, trackWidth),
+      querySelector: (sel) => (sel === ".tl_now i" ? { querySelector: () => null, getBoundingClientRect: () => rectOf("now", spec.nowX - 4, 9) } : null),
+      querySelectorAll: (sel) => (sel === "[data-tl-i]" ? nodes : sel === ".tl_band" ? bands : []) };
+    const jobEls = (spec.lit ? ["j1", "j2"] : []).map((job) => ({ dataset: { tlJob: job }, classList: cls() }));
+    const root = { classList: cls(), querySelectorAll: (sel) => (sel === "[data-tl-job]" ? jobEls : []) };
+    const scroller = { view: { left: spec.viewLeft || 0, width: spec.viewWidth || 400 },
+      getBoundingClientRect: () => rectOf("view", scroller.view.left, scroller.view.width),
+      querySelector: (sel) => (sel === ".tl_track" ? track : null),
+      closest: (sel) => (sel === ".tl" ? root : sel === ".tl_scroll" ? scroller : null) };
+    globalThis.__query = (s) => (s === ".tl_scroll" ? scroller : null);
+    const snap = () => ({ bands: bands.map((b) => ({ id: b.id, hidden: b.hidden, left: b.style.left, width: b.style.width,
+        word: b.word.style.left, gaps: b.gaps.map((g) => ({ hidden: g.hidden, left: g.style.left, width: g.style.width })) })),
+      root: [...root.classList.on], els: jobEls.map((e) => [...e.classList.on]) });
+    const fire = (type, event = {}) => __listeners.filter(([t]) => t === type).forEach(([, fn]) => fn(event));
+    if (spec.lit) { lightTimeline(spec.lit, root); out.litBefore = snap(); }
+    layoutBands(scroller);
+    out.layout = snap();
+    out.log = [...log];
+    if (spec.scrollTo != null) {
+      log.length = 0;
+      scroller.view.left = spec.scrollTo;
+      fire("scroll", { target: scroller });
+      out.frames = __frames.length;
+      out.scrollBefore = [...log];
+      __flush();
+      out.scrolled = snap();
+      out.scrollLog = [...log];
+    }
+    if (spec.resizes) {
+      log.length = 0;
+      for (let i = 0; i < spec.resizes; i++) fire("resize");
+      out.resizeFrames = __frames.length;
+      out.resizeLog = [...log];
+      __flush();
+      out.resized = snap();
+    }
+  }
 } catch (e) { out.error = String((e && e.stack) || e); }
 process.stdout.write(JSON.stringify(out));
 """
@@ -195,6 +261,8 @@ class TimelineNodeTest(TimelineCase):
             ("stop", {"by": "系统"}, "系统停止"),
             ("restart_resume", {}, "服务重启后接着跑"),
             ("restart_resume", {"by": "系统"}, "服务重启后接着跑"),  # 词本身已经说了是服务做的
+            ("restart_resume", {"by": "系统", "note": "paused"}, "服务重启后带回（暂停中）"),
+            ("restart_resume", {"note": "paused"}, "服务重启后带回（暂停中）"),
             ("platform_login", {"platform": "mooc"}, "登录职教云"),
             ("platform_login", {"platform": "zhs"}, "登录智慧树"),
             ("platform_login", {"platform": "zyk"}, "登录资源库"),
@@ -377,7 +445,7 @@ class TimelineBandTest(TimelineCase):
 
     def test_time_words(self):
         for seconds, word in ((30, "不到 1 分钟"), (59, "不到 1 分钟"), (60, "1 分钟"), (50 * 60, "50 分钟"),
-                              (60 * 60, "1 小时 0 分钟"), (2 * 3600 + 5 * 60, "2 小时 5 分钟")):
+                              (60 * 60, "1 小时"), (2 * 3600, "2 小时"), (2 * 3600 + 5 * 60, "2 小时 5 分钟")):
             with self.subTest(seconds=seconds):
                 res = self._run(self._job(start=0, end=seconds))
                 self.assertEqual(self._band(res)["text"], word)
@@ -459,6 +527,106 @@ class TimelineBandTest(TimelineCase):
         self.assertTrue(res["light"]["dimmed"])
         self.assertEqual(res["lightOff"]["lit"], [False, False, False])
         self.assertFalse(res["lightOff"]["dimmed"])
+
+    def test_stopped_replay_without_an_end_ends_at_its_stop(self):
+        """回放被停掉：没有 run、也没有 replay_ok/replay_failed，最后一个动作是 停止 —— 括号画到它。"""
+        events = [dict(_action({"at": self.T0}, kind="start", course="大学英语", job_id="j1"), id="j1-s"),
+                  dict(_action({"at": self.T0 + 20 * 60}, kind="stop", course="大学英语", job_id="j1"), id="j1-x")]
+        res = self._run(events)
+        band = self._band(res)
+        self.assertEqual(band["to"], 1)  # 画到 停止 那个节点
+        self.assertEqual(band["text"], "20 分钟")  # 用时照写
+        self.assertEqual(band["tone"], "ok")  # 颜色中性
+        self.assertIn('data-to="1"', res["bandHtml"][0]["attrs"])
+
+    def test_a_task_whose_last_action_is_not_stop_draws_nothing(self):
+        """没有结束事件、也不在 active 里，最后一个动作又不是 停止：什么都不画，不猜。"""
+        events = [dict(_action({"at": self.T0}, kind="start", course="大学英语", job_id="j1"), id="j1-s"),
+                  dict(_action({"at": self.T0 + 20 * 60}, kind="pause", course="大学英语", job_id="j1"), id="j1-p")]
+        res = self._run(events)
+        self.assertEqual(res["bands"], [])
+        self.assertNotIn('<div class="tl_band ', res["html"])
+
+    def test_a_stop_after_the_end_does_not_move_the_bracket(self):
+        """已经跑完（有 run）的任务后面又记了 停止：括号还是画到 run。"""
+        events = self._job() + [dict(_action({"at": self.T0 + 60 * 60}, kind="stop", course="大学英语", job_id="j1"), id="j1-x")]
+        band = self._band(self._run(events))
+        self.assertEqual(band["to"], 1)
+        self.assertEqual(band["text"], "50 分钟")
+
+    def test_restart_resume_is_where_a_bracket_starts(self):
+        """服务重启带回来的任务从 restart_resume 画起，用时从它算。"""
+        events = [dict(_action({"at": self.T0}, kind="restart_resume", by="系统", course="大学英语", job_id="j1"), id="j1-s"),
+                  _done_run(at=self.T0 + 30 * 60, id="j1-r", job_id="j1")]
+        band = self._band(self._run(events))
+        self.assertEqual(band["from"], 0)
+        self.assertEqual(band["text"], "30 分钟")
+
+
+class TimelineLayoutTest(TimelineCase):
+    """括号排版：先读完再统一写、resize 合并、重画后高亮清掉、括号上的字跟着可视区域走。"""
+
+    # 节点 0..5 在 x = 100, 200 … 600；现在 在 700。
+    NODES = [{"i": i, "x": 100 + i * 100} for i in range(6)]
+
+    def _layout(self, **spec):
+        spec.setdefault("nodes", self.NODES)
+        spec.setdefault("nowX", 700)
+        spec.setdefault("bands", [{"id": "b1", "from": "0", "to": "3", "gaps": [["1", "2"]], "textWidth": 80}])
+        return self._run([], layout=spec)
+
+    def test_every_x_is_read_before_any_style_is_written(self):
+        res = self._layout(bands=[{"id": f"b{i}", "from": str(i), "to": str(i + 2), "gaps": [[str(i), str(i + 1)]], "textWidth": 60}
+                                for i in range(4)])
+        log = res["log"]
+        first_write = next(i for i, op in enumerate(log) if op.startswith("write:"))
+        reads = [i for i, op in enumerate(log) if op.startswith("read:node:") or op in ("read:track", "read:now")]
+        self.assertTrue(reads, log)
+        self.assertLess(max(reads), first_write, log)  # 读全部在前，写全部在后
+        self.assertEqual(len([op for op in log if op.startswith("read:node:")]), 6)  # 每个节点只读一次
+
+    def test_brackets_and_gaps_sit_where_their_nodes_are(self):
+        res = self._layout()
+        band = res["layout"]["bands"][0]
+        self.assertFalse(band["hidden"])
+        self.assertEqual(band["left"], "100px")
+        self.assertEqual(band["width"], "300px")
+        self.assertEqual(band["gaps"], [{"hidden": False, "left": "100px", "width": "100px"}])
+
+    def test_a_bracket_with_a_missing_node_is_hidden(self):
+        res = self._layout(bands=[{"id": "b1", "from": "0", "to": "9", "textWidth": 60}])
+        self.assertTrue(res["layout"]["bands"][0]["hidden"])
+
+    def test_resize_is_merged_into_one_frame(self):
+        res = self._layout(resizes=3)
+        self.assertEqual(res["resizeLog"], [])  # 还没到下一帧：什么都没做
+        self.assertEqual(res["resizeFrames"], 1)  # 三次 resize 只排了一帧
+        self.assertEqual(res["resized"]["bands"][0]["left"], "100px")
+
+    def test_redrawing_the_line_clears_what_was_lit(self):
+        res = self._layout(lit="j1")
+        self.assertEqual(res["litBefore"]["root"], ["has_job"])
+        self.assertEqual(res["litBefore"]["els"], [["tl_on"], []])
+        self.assertEqual(res["layout"]["root"], [])  # 重画之后不再有淡化的
+        self.assertEqual(res["layout"]["els"], [[], []])
+
+    def test_word_sits_in_the_middle_of_the_part_on_screen(self):
+        res = self._layout(viewLeft=0, viewWidth=400, scrollTo=300)
+        # 括号 100–400，视口 0–400：露出 100–400，字宽 80 → 居中在 250（括号内 110）。
+        self.assertEqual(res["layout"]["bands"][0]["word"], "110px")
+        # 滚到 300–700：露出 300–400，字跟着走到 350（括号内 210）。
+        self.assertEqual(res["scrolled"]["bands"][0]["word"], "210px")
+
+    def test_word_too_wide_for_the_visible_part_hugs_its_left_end(self):
+        res = self._layout(bands=[{"id": "b1", "from": "0", "to": "5", "textWidth": 200}], viewLeft=450, viewWidth=400)
+        # 括号 100–600，露出 450–600 只有 150，放不下 200 宽的字 → 贴着露出部分的左端 450（括号内 350）。
+        self.assertEqual(res["layout"]["bands"][0]["word"], "350px")
+
+    def test_scrolling_moves_the_word_in_the_next_frame(self):
+        res = self._layout(viewLeft=0, viewWidth=400, scrollTo=300)
+        self.assertEqual(res["scrollBefore"], [])  # 滚动当帧不排版
+        self.assertEqual(res["frames"], 1)
+        self.assertIn("write:word:b1.left", res["scrollLog"])
 
 
 class TimelineSourceTest(unittest.TestCase):

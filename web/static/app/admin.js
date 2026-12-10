@@ -70,6 +70,8 @@ function actionWord(e) {
   const word = e.kind === "start" ? `开始${/^[A-Za-z0-9]/.test(title) ? " " : ""}${title}`
     : e.kind === "timer" ? `定时 ${e.note || ""} 暂停`.replace(/\s+/g, " ")
     : e.kind === "platform_login" ? `登录${platform}` : e.kind === "platform_logout" ? `退出${platform}`
+    // 带回时还暂停着的任务：note 是 "paused"，词要说清楚它现在是停着的。
+    : e.kind === "restart_resume" && e.note === "paused" ? "服务重启后带回（暂停中）"
     : ACTION_WORD[e.kind] || "操作";
   // 服务重启后接着跑 already says the service did it, so 系统 is not put in front of it.
   const system = e.by === "系统" && e.kind === "restart_resume";
@@ -131,11 +133,13 @@ const hm = (t) => {
   const d = new Date(t * 1000), two = (n) => String(n).padStart(2, "0");
   return `${two(d.getHours())}:${two(d.getMinutes())}`;
 };
-// 不到 1 分钟 / N 分钟 / N 小时 M 分钟
+// 不到 1 分钟 / N 分钟 / N 小时 M 分钟（整小时就只写「N 小时」）
 function spanWord(seconds) {
   const s = Math.max(0, Math.floor(seconds)), m = Math.floor(s / 60);
   if (s < 60) return "不到 1 分钟";
-  return m < 60 ? `${m} 分钟` : `${Math.floor(m / 60)} 小时 ${m % 60} 分钟`;
+  if (m < 60) return `${m} 分钟`;
+  const hours = Math.floor(m / 60), rest = m % 60;
+  return rest ? `${hours} 小时 ${rest} 分钟` : `${hours} 小时`;
 }
 /* rows: what is on the line. active: the tasks that have not ended yet. all: everything loaded for the range, so a
    start node hidden by the search is told apart from one that began before the range. Returns one band per task:
@@ -151,7 +155,7 @@ function timelineBands(rows, { active = [], all = rows, now = Date.now() / 1000 
     if (!id) return;
     const job = jobs.get(id) || { id, from: -1, to: -1, startAt: null, endAt: null, end: null, head: null, acts: [] };
     if (e.type === "action") {
-      job.acts.push({ kind: e.kind, at: e.at, i });
+      job.acts.push({ kind: e.kind, at: e.at, i, e });
       if ((e.kind === "start" || e.kind === "restart_resume") && job.from < 0) { job.from = i; job.startAt = e.at; job.head = e; }
     } else if (job.to < 0) { job.to = i; job.endAt = e.at; job.end = e; }
     jobs.set(id, job);
@@ -161,7 +165,13 @@ function timelineBands(rows, { active = [], all = rows, now = Date.now() / 1000 
   const bands = [];
   for (const job of jobs.values()) {
     const running = job.end ? null : live.get(job.id);
-    if (!job.end && !running) continue;  // nothing says how it ended: draw nothing rather than guess
+    if (!job.end && !running) {
+      // A task that was stopped leaves nothing behind (a replay stopped midway: no run, no replay_ok/replay_failed).
+      // If its last action was the 停止, that is how it ended; otherwise nothing says how it did — draw nothing.
+      const last = job.acts[job.acts.length - 1];
+      if (last?.kind !== "stop") continue;
+      job.to = last.i; job.endAt = last.at; job.end = last.e;
+    }
     if (job.from < 0 && started.has(job.id)) continue;  // its start node is only filtered out
     const endAt = job.end ? job.endAt : now;
     // Paused time: each pause up to the next continue, the last one up to the end.
@@ -222,29 +232,60 @@ function timelineHtml(rows, reportOf, statusOf = newestReportStatus(rows), opts 
   return `<div class="tl" style="--rows:${bandRows}"><div class="tl_scroll"><div class="tl_track"><i class="tl_line"></i>${parts.join("")}<span class="tl_now"><i></i><small>现在</small></span><div class="tl_bands">${bandHtml(bands)}</div></div></div>
     <div class="legend tl_legend">${["ok", "warn", "err", "pass"].map((k) => `<span><i class="tl_key ${k}"></i>${TONE_WORD[k]}</span>`).join("")}</div></div>`;
 }
-/* The brackets are placed once the nodes are on the page: x comes from where the nodes really sit. */
+/* The brackets are placed once the nodes are on the page: x comes from where the nodes really sit. Every x the
+   brackets and their gaps point at is read once into a map first, then all the styles are written, so a long line
+   costs one layout instead of one per bracket. */
 function layoutBands(scroller) {
   const track = $(".tl_track", scroller);
   if (!track) return;
-  tlLit = "";  // the line was drawn anew: nothing is lit on it yet
+  clearLit(scroller.closest?.(".tl") || scroller);  // the line was drawn anew: nothing is lit on it, nor dimmed
   const base = track.getBoundingClientRect().left;
   const middle = (el) => { const r = ($(".tl_dot", el) || el).getBoundingClientRect(); return r.left - base + r.width / 2; };
   const nodes = new Map([...track.querySelectorAll("[data-tl-i]")].map((el) => [el.dataset.tlI, el]));
   const nowDot = $(".tl_now i", track);
-  const xAt = (key) => (key === "edge" ? 0 : key === "now" ? (nowDot ? middle(nowDot) : track.scrollWidth) : (nodes.has(key) ? middle(nodes.get(key)) : null));
-  for (const band of track.querySelectorAll(".tl_band")) {
-    const a = xAt(band.dataset.from), b = xAt(band.dataset.to);
+  const bands = [...track.querySelectorAll(".tl_band")];
+  const keys = new Set(["edge", "now"]);
+  for (const band of bands) {
+    keys.add(band.dataset.from); keys.add(band.dataset.to);
+    for (const gap of band.querySelectorAll(".tl_gap")) { keys.add(gap.dataset.from); keys.add(gap.dataset.to); }
+  }
+  // Reads only from here to the end of this statement.
+  const x = new Map([...keys].map((key) => [key, key === "edge" ? 0 : key === "now" ? (nowDot ? middle(nowDot) : track.scrollWidth)
+    : (nodes.has(key) ? middle(nodes.get(key)) : null)]));
+  for (const band of bands) {
+    const a = x.get(band.dataset.from), b = x.get(band.dataset.to);
     if (a === null || b === null || b <= a) { band.hidden = true; continue; }
     band.hidden = false;
     band.style.left = `${a}px`;
     band.style.width = `${b - a}px`;
     for (const gap of band.querySelectorAll(".tl_gap")) {
-      const g1 = xAt(gap.dataset.from), g2 = xAt(gap.dataset.to);
+      const g1 = x.get(gap.dataset.from), g2 = x.get(gap.dataset.to);
       if (g1 === null || g2 === null || g2 <= g1) { gap.hidden = true; continue; }
       gap.hidden = false;
       gap.style.left = `${g1 - a}px`;
       gap.style.width = `${g2 - g1}px`;
     }
+  }
+  placeBandWords(scroller);
+}
+/* 括号上的字跟着可视区域走: the word sits in the middle of the part of its bracket that is on screen, so a long
+   bracket still says what it is while it is scrolled; when that part is too narrow for the word, the word hugs the
+   left end of it. Reads first, then writes, as in layoutBands. */
+function placeBandWords(scroller) {
+  const track = $(".tl_track", scroller);
+  if (!track) return;
+  const view = scroller.getBoundingClientRect(), reads = [];
+  for (const band of track.querySelectorAll(".tl_band")) {
+    const word = $("small", band);
+    if (band.hidden || !word) continue;
+    const r = band.getBoundingClientRect();
+    reads.push([word, r.left, r.right, word.getBoundingClientRect().width]);
+  }
+  for (const [word, left, right, width] of reads) {
+    const from = Math.max(left, view.left), to = Math.min(right, view.right);
+    if (to <= from) continue;  // off screen: it will be placed when it scrolls in
+    const x = Math.max(from, Math.min(to - width, (from + to) / 2 - width / 2));
+    word.style.left = `${x - left}px`;
   }
 }
 // Lighting one task: all of its nodes and its bracket together, the rest of the line a little dimmer.
@@ -255,7 +296,24 @@ function lightTimeline(jobId, root = $(".tl")) {
   root.classList.toggle("has_job", Boolean(jobId));
   for (const el of root.querySelectorAll("[data-tl-job]")) el.classList.toggle("tl_on", Boolean(jobId) && el.dataset.tlJob === jobId);
 }
-addEventListener("resize", () => { const scroller = $(".tl_scroll"); if (scroller) layoutBands(scroller); });
+// The line was drawn anew: nothing is lit on it yet, so the dimming goes too (lightTimeline("") alone would be
+// turned away as "already lit nothing").
+function clearLit(root = $(".tl")) {
+  tlLit = "";
+  if (!root) return;
+  root.classList.remove("has_job");
+  for (const el of root.querySelectorAll("[data-tl-job]")) el.classList.remove("tl_on");
+}
+// A burst of resizes or scrolls costs one layout: they wait for the next frame.
+let tlFrame = 0;
+function nextFrame(fn) {
+  if (tlFrame) return;
+  tlFrame = requestAnimationFrame(() => { tlFrame = 0; fn(); });
+}
+addEventListener("resize", () => nextFrame(() => { const scroller = $(".tl_scroll"); if (scroller) layoutBands(scroller); }));
+document.addEventListener("scroll", (event) => {
+  if (event.target?.closest?.(".tl_scroll")) nextFrame(() => { const scroller = $(".tl_scroll"); if (scroller) placeBandWords(scroller); });
+}, true);
 /* Drawn in like the rest of Studia: the line is swept out left to right across what is in view, and each node in
    view is inked as it passes (its dot pressed in, the stem drawn, the label filled from the left). Hundreds of
    nodes stay cheap: only the ones on screen are animated, the rest are simply there. */
@@ -1039,4 +1097,4 @@ async function adminView(refresh = false, tab = state.adminTab) {
   });
 }
 
-export { actionWord, adminCache, adminView, closeFacet, lightTimeline, pageHead, reportCount, timelineBands, timelineFacets, timelineHtml, timelineText };
+export { actionWord, adminCache, adminView, closeFacet, layoutBands, lightTimeline, pageHead, placeBandWords, reportCount, timelineBands, timelineFacets, timelineHtml, timelineText };
