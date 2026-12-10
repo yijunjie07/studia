@@ -29,6 +29,7 @@ from ai.client import AIClient, AIError, AIServiceError
 from mooc.answer import AnswerRunner
 from core.api_client import RequestRateLimited
 from core.auth import AuthenticationExpired, PlatformUnavailable
+from cx.api import CxCaptchaRequired
 from core.issue_check import build_issue_check, make_finding, should_report_failure
 from core.observability.runs import PAPER_DONE, build_run, trail_add, unit_add
 from mooc.oauth_login import oauth_login
@@ -773,7 +774,7 @@ class Studia:
                 state, summary = "stopped", "已停止"
         except KeyboardInterrupt:
             state, summary = "stopped", "已停止"
-        except (CaptchaRequired, StudyTimeLimit, NeedsRetry) as exc:
+        except (CaptchaRequired, CxCaptchaRequired, StudyTimeLimit, NeedsRetry) as exc:
             # Only the user can clear these: solve the captcha on the platform, or come back tomorrow.
             state, summary = "waiting", str(exc) or "平台要求验证"
         except AuthenticationExpired:

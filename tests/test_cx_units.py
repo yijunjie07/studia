@@ -61,7 +61,8 @@ class UnitsTest(unittest.TestCase):
             {"type": "document", "jobid": "d1", "property": {"name": "已读"}, "isPassed": True},
         ])
         units = CxHandler(client).course_units({"courseId": "1", "clazzId": "2"})[0]["units"]
-        self.assertEqual(units[0], {"id": "w1", "name": "未提交", "kind": "work", "state": "queued"})
+        # M1 does not answer assignments: they remain visible and are explicitly skipped.
+        self.assertEqual(units[0], {"id": "w1", "name": "未提交", "kind": "work", "state": "skipped"})
         self.assertEqual(units[1]["state"], "done")
 
     def test_course_id_needs_both_parts(self):

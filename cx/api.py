@@ -1,4 +1,5 @@
-"""Chaoxing passport and read-only course/chapter requests."""
+"""Chaoxing passport, read-only course requests and the M1 study writes."""
+import hashlib
 import json
 import re
 import time
@@ -7,8 +8,15 @@ import requests
 
 from core.api_client import READ_PAUSES, BaseAPIClient, RequestRateLimited
 from core.auth import AuthenticationExpired, PlatformUnavailable
+from core.exam_errors import PlatformRefusal
 from core.log import Logger
 from cx.decode import decode_cards, decode_chapters, decode_course_list
+
+
+# A write refused this way needs the person, not another attempt: picture code, face check,
+# double login or the platform's generic "操作异常". Never resend the request behind it.
+class CxCaptchaRequired(RuntimeError):
+    pass
 
 
 logger = Logger(__name__).get_log()
@@ -58,7 +66,7 @@ class CxApi(BaseAPIClient):
             for c in self.session.cookies
         ], ensure_ascii=False)
 
-    def _request(self, method, url, *, allow_login=False, **kwargs):
+    def _request(self, method, url, *, allow_login=False, write=False, **kwargs):
         response = None
         try:
             response = self.session.request(
@@ -66,6 +74,9 @@ class CxApi(BaseAPIClient):
             if response.status_code == 429:
                 raise RequestRateLimited("平台请求过于频繁，请稍后重试")
             if response.status_code in (401, 403):
+                if write:
+                    # A 403 on a write is the study rate guard; resending would dig deeper.
+                    raise CxCaptchaRequired("学习通拒绝了这次学习写入，请到学习通 App 处理验证后再试")
                 raise AuthenticationExpired("学习通登录已过期或无权访问")
             if response.status_code != 200:
                 raise PlatformUnavailable("学习通返回 HTTP %s" % response.status_code)
@@ -229,6 +240,87 @@ class CxApi(BaseAPIClient):
             if not added:
                 break
         return defaults, cards
+
+    # ------------------------------------------------------------ M1 study writes
+
+    @staticmethod
+    def video_enc(clazz_id, user_id, jobid, object_id, playing_time, duration):
+        """Documented §4.4 formula; the platform may still reject it, which only a real run can confirm."""
+        raw = "[%s][%s][%s][%s][%d][d_yHJ!$pdA~5][%d][0_%s]" % (
+            clazz_id, user_id, jobid, object_id, int(playing_time) * 1000,
+            int(duration) * 1000, int(duration))
+        return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+    def video_status(self, object_id, fid=None):
+        """Media status before any write: no dtoken/duration, no report."""
+        params = {"k": fid or "1024", "flag": "normal"}
+        payload = self._write_payload("视频状态", "GET", "%s/ananas/status/%s" % (VISIT, object_id), params=params)
+        if payload.get("status") != "success":
+            raise PlatformUnavailable("视频状态读取失败：%s" % (payload.get("status") or "未知"))
+        if not payload.get("dtoken") or not payload.get("duration"):
+            raise PlatformUnavailable("视频状态缺少播放凭据或时长")
+        return payload
+
+    def video_progress(self, course, job, dtoken, playing_time, dtype="Video", isdrag=0, rt="0.9"):
+        """One progress report; writes are never repeated, so a lost answer is rechecked elsewhere."""
+        duration = int(job.get("duration") or 0)
+        params = {
+            "clazzId": course["clazzId"], "playingTime": int(playing_time), "duration": duration,
+            "clipTime": "0_%d" % duration, "objectId": job["objectId"],
+            "otherInfo": job.get("otherInfo") or "", "courseId": course["courseId"],
+            "jobid": job["jobid"], "userid": self.user_id, "isdrag": isdrag, "view": "pc",
+            "enc": self.video_enc(course["clazzId"], self.user_id, job["jobid"], job["objectId"],
+                                  playing_time, duration),
+            "dtype": dtype, "rt": rt, "_t": int(time.time() * 1000),
+        }
+        for key in ("videoFaceCaptureEnc", "attDuration", "attDurationEnc"):
+            if job.get(key):
+                params[key] = job[key]
+        return self._write_payload(
+            "视频进度", "GET", "%s/mooc-ans/multimedia/log/a/%s/%s" % (VISIT, course.get("cpi") or "", dtoken),
+            params=params, write=True)
+
+    def _complete(self, kind, path, job, knowledge, jtoken):
+        params = {
+            "jobid": job["jobid"], "knowledgeid": knowledge, "courseid": job.get("courseid") or "",
+            "clazzid": job.get("clazzId") or "", "jtoken": jtoken, "_dc": int(time.time() * 1000),
+        }
+        return self._write_payload("%s完成" % kind, "GET", VISIT + path, params=params, write=True)
+
+    def complete_document(self, job, knowledge, jtoken):
+        return self._complete("文档", "/ananas/job/document", job, knowledge, jtoken)
+
+    def complete_read(self, job, knowledge, jtoken):
+        return self._complete("阅读", "/ananas/job/readv2", job, knowledge, jtoken)
+
+    def complete_book(self, job, knowledge, jtoken):
+        return self._complete("图书", "/ananas/job", job, knowledge, jtoken)
+
+    def unit_passed(self, course, job):
+        """Read the card again after a write: only a platform `isPassed` confirms the unit."""
+        _, cards = self.cards_for(course, {"id": job["knowledgeid"]})
+        for card in cards:
+            if str(card.get("jobid")) == str(job["jobid"]) and card.get("type") == job.get("type"):
+                return card.get("isPassed") is True
+        return False
+
+    def _write_payload(self, what, method, url, **kwargs):
+        """One HTTP attempt, then parse; no read retries and no write retries."""
+        response = self._request(method, url, **kwargs)
+        try:
+            payload = response.json()
+        except (ValueError, AttributeError) as exc:
+            raise PlatformUnavailable("%s响应无法解析" % what) from exc
+        finally:
+            response.close()
+        if not isinstance(payload, dict):
+            raise PlatformUnavailable("%s响应格式不对" % what)
+        if payload.get("status") is False:
+            message = str(payload.get("msg") or "")
+            if any(word in message for word in ("验证码", "人脸", "操作异常")):
+                raise CxCaptchaRequired("学习通要求人工处理：%s" % message)
+            raise PlatformRefusal("学习通拒绝了%s：%s" % (what, message or "未知原因"))
+        return payload
 
     def shared_exam_sso(self):
         return None

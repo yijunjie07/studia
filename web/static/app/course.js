@@ -22,6 +22,7 @@ function studyActions(p, c) {
   const f = c.features || {};
   const study = p.id === "zhs" ? (c.kind === "shared" ? "1.5 倍速看完剩下的视频，弹题自动答" : "完成文档、课件和视频")
     : p.id === "zyk" ? "完成文档、课件、音频和视频"
+    : p.id === "cx" ? "学完任务点"
     : "学完课件和视频，自动讨论和评价";
   return [...(p.features?.study === false ? [] : [["study", ICON.play, "自动学习", study]]),
     ...(f.review ? [["review", ICON.repeat, "每日复习", "每天重看 30 分钟"]] : [])];
@@ -369,5 +370,5 @@ function rereadPapers(pid, cid) {
 
 export {
   STAMP, courseTab, coverHtml, earnedErrors, earnedRetry, loadEarned, loadPapers, loadingEarned, renderCourse,
-  rereadPapers, stalePapers,
+  rereadPapers, stalePapers, studyActions,
 };

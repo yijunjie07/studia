@@ -27,6 +27,7 @@ PLATFORMS = {
     "zyk": {"name": "资源库", "short": "资源库", "login": "browser", "api": ZykApi,
             "handler": ZykHandler, "units": zyk_units, "answer": True, "review": False, "needs_ai": False},
     "cx": {"name": "学习通", "short": "学习通", "login": "qr", "api": CxApi,
+           "handler": CxHandler,
            "units": lambda client, row: CxHandler(client).course_units(row),
            "answer": False, "review": False, "needs_ai": False},
 }

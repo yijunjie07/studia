@@ -25,13 +25,10 @@ class CxM0ServerTest(unittest.TestCase):
         self.assertIsNotNone(platform.client)
         self.assertIsNotNone(self.app.store.session("cx"))
 
-    def test_read_only_platform_refuses_study_before_queueing(self):
-        with self.assertRaises(HttpError) as raised:
-            self.app.start_job({"platform": "cx", "type": "study", "course": "101:202"})
-        self.assertEqual(raised.exception.status, 400)
-        self.assertIn("学习通暂不支持自动学习", str(raised.exception))
-        self.assertEqual(self.app.jobs, {})
-        self.assertEqual(self.app.history, [])
+    def test_m1_registers_serial_study_but_never_answering(self):
+        self.assertIsNotNone(self.app.platforms["cx"].spec.get("handler"))
+        self.assertFalse(self.app.platforms["cx"].spec["answer"])
+        self.assertFalse(self.app.platforms["cx"].spec["needs_ai"])
 
     def test_course_id_has_one_algorithm_even_without_clazz_id(self):
         for row in ({"courseId": "101"}, {"courseId": "101", "clazzId": "202"}):

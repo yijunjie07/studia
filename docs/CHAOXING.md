@@ -1,6 +1,7 @@
 # 超星学习通（Chaoxing）接入调查与设计
 
-> 本文是调查记录 + 接入设计，不是实现。本次只新增这一份文档，仓库里没有超星代码。
+> 本文是调查记录 + 接入设计。**M0 只读发现与 M1 任务点自动学习已落地**（视频/音频、文档、阅读、图书），答题仍关闭。
+> 下述协议仍主要来自公开参考实现，尚未用真实账号验证；尤其视频 `enc`、风控响应和完成回查必须在真实环境复核。
 >
 > 标记约定：
 > - **【参考】**：七个公开参考项目里实际这么写的（附文件名），未在真实账号上验证；
@@ -768,7 +769,10 @@ C 的补充：作业页非预览模式有多个干扰的 `type` input，取名�
 
 - `cx/api.py` 增：`video_status(object_id, fid)`、`video_progress(course, job, dtoken, playing_time, dtype, isdrag, rt)`（含 §4.4 参数表与 `enc` 待验证公式）、`complete_document/read/book(job, knowledge, jtoken)`。
 - `cx/rules.py`：`handle_video`（1 倍速节奏、`reportTimeInterval`、`isdrag=3/0/4`、写后回查 `isPassed`）、`handle_document/read/book`（`status` 判据 + 回查）；`clone()` 只复制认证状态。
-- 接口约定：写入不自动重试；结果说不清 → `unverified_unit`；403/验证码 → 停止并交人；视频串行。
+- 接口约定：写入不自动重试；结果说不清 → `unverified_unit` 并继续后续单元；403/验证码/人脸/操作异常 → 停止整个任务并交人；视频串行。
+- **M1 落地状态**：`web/platforms.py` 已登记 `CxHandler`；复用 `core/study.run_resources` 与 `Reporter`。已完成任务点不写入并上报 `done`，未知/不支持类型分别记 `unknown_type` / `skipped_unit`。写后平台未确认记 `unverified_unit`，不自动重发。`web/server.py` 将学习写入验证码/风控异常映射为「等你操作」。
+- 离线测试落在平铺的 `tests/test_cx_study.py`、`tests/test_cx_study_web.py`：参数与 `enc`、假时钟节奏、`isdrag`、回查、超时不重发、HTTP 200 + `status:false`、风控停止，以及真实 `Studia._run_job` 的 finding / `issue_check` 链路和 Node 执行真实 `course.js`。
+- **待真实验证**：当前 `enc` 是否仍有效、平台实际回查字段、视频 403 与业务拒绝的完整响应形态；离线通过不代表这些协议已验证。
 - 离线测试：`tests/cx/test_video_report.py`（参数组装、`enc` 公式按 §4.4 原文锁定、`isdrag` 序列）、`tests/cx/test_write_guard.py`（不重发：模拟超时后不再发第二次请求）、`tests/cx/test_complete_judgement.py`（HTTP 200 + `status:false` 不算成功）。
 
 **M2 章节测验**
@@ -795,5 +799,5 @@ C 的补充：作业页非预览模式有多个干扰的 `type` input，取名�
 ## 11. 文档状态
 
 - 本文基于三份调查资料的合并去重、**七个**公开参考项目的源码回查（分歧点均已核实并注明行号；扫码登录部分依据用户补充的 RRRRUDDDD_chaoxing-gui / MeTerminator_ChaoYuHelper / AneryCoft_course_helper 三个项目，均为 GPL-3.0）与 Studia 仓库阅读写成；**没有真实超星账号**，未联网验证任何接口。
-- 本文不包含实现代码；本次只新增 `docs/CHAOXING.md` 一个文件。
-- 所有「参考实现」都可能是旧代际；凡与当前平台不一致之处，以真实账号验证为准。实现阶段先补 §8 的验证记录，再按 §10.3 分阶段交付。
+- 本文保留调查与设计记录；M0/M1 的实现与落地状态见 §10.3，协议参考与待验证标记不因代码落地而自动变成已验证。
+- 所有「参考实现」都可能是旧代际；凡与当前平台不一致之处，以真实账号验证为准。真实验证时按 §8 补记录，并更新裁决表，不在代码里盲目兼容两套。
