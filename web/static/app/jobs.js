@@ -280,6 +280,8 @@ function handleEvent(event) {
     reportCount(Number(event.count) || 0);
   } else if (event.type === "account") {
     refreshState().then(repaint);
+  } else if (event.type === "missed") {
+    resync();  // the server dropped events this tab didn't read in time: reread jobs, progress and the grids
   } else if (event.type === "progress" || event.type === "log") {
     const job = state.jobs.find((j) => j.id === event.job);
     // Progress of a job this page never heard start: its event was lost, so reread the jobs.

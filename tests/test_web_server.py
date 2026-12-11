@@ -1,5 +1,6 @@
 import http.client
 import json
+import queue
 import tempfile
 import threading
 import time
@@ -60,6 +61,33 @@ class WebServerTest(unittest.TestCase):
         self.addCleanup(conn.close)
         conn.request("GET", "/api/events?t=" + self.app.token, headers={"Host": "127.0.0.1:%d" % self.port})
         self.assertEqual(conn.getresponse().getheader("X-Accel-Buffering"), "no")
+
+    def test_a_tab_that_fell_behind_is_told_to_catch_up(self):
+        full = queue.Queue(maxsize=1)
+        self.app.subscribers.add(full)
+        self.app.publish({"type": "account"})
+        self.app.publish({"type": "account"})  # the tab stopped reading: this one is dropped
+        self.assertTrue(full.missed)
+        self.app.subscribers.discard(full)
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/api/events?t=" + self.app.token, headers={"Host": "127.0.0.1:%d" % self.port})
+        response = conn.getresponse()
+        deadline = time.monotonic() + 5
+        while not self.app.subscribers and time.monotonic() < deadline:
+            time.sleep(0.01)
+        tab = next(iter(self.app.subscribers))
+        self.assertFalse(tab.missed)
+        tab.missed = True
+        self.app.publish({"type": "account"})
+        said = []
+        while len(said) < 2:
+            line = response.readline()
+            if line.startswith(b"data: "):
+                said.append(json.loads(line[6:]))
+        self.assertEqual(said, [{"type": "account"}, {"type": "missed"}])
+        self.assertFalse(tab.missed)  # told once
 
     def test_static_files_stay_inside_the_bundle(self):
         self.assertEqual(self.request("GET", "/")[0], 200)

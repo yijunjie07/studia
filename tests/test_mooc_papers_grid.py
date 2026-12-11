@@ -27,16 +27,42 @@ class PapersTest(unittest.TestCase):
 
 
 class GridTest(unittest.TestCase):
-    def test_finished_units_reach_the_cached_grid_and_leave_the_bar(self):
+    def test_finished_units_reach_the_grid_and_leave_the_bar(self):
         app = Studia(SettingsStore(tempfile.mkdtemp()), oauth=Mock(return_value=None))
         grid = [{"name": "第一章", "units": [{"id": "u1", "state": "queued"}, {"id": "u2", "state": "queued"}]}]
-        app.platforms["mooc"].cache[("units", "c")] = (0, grid)
         job = {"id": "j", "platform": "mooc", "course": "c", "lines": []}
         app.jobs["j"] = job
         for status in ("running", "done"):
             app.publish({"type": "progress", "kind": "unit", "job": "j", "key": "u1", "name": "视频", "status": status})
-        self.assertEqual([u["state"] for u in grid[0]["units"]], ["done", "queued"])
+        self.assertEqual([u["state"] for u in app.courses.with_marks("mooc", "c", grid)[0]["units"]], ["done", "queued"])
+        self.assertEqual(grid[0]["units"][0]["state"], "queued")  # the platform's read stays as it was read
+        self.assertIs(app.courses.with_marks("mooc", "other", grid), grid)
         self.assertNotIn("unit", job["progress"])  # the bar now shows what comes next, not the last unit
+
+    def test_a_grid_read_again_mid_run_keeps_what_the_job_finished(self):
+        # 2026-12-11: after a night of 学习通 study the page showed 4/94 while the bar said 88/94. The marks lived in
+        # the cached grid only; once it was read again (10-minute expiry, another task's end), they were gone.
+        app = Studia(SettingsStore(tempfile.mkdtemp()), oauth=Mock(return_value=None))
+        platform = app.platforms["cx"]
+        platform.client = Mock()
+        reads = []
+
+        def read(client, row):  # what the platform (or 学习通's kept chapter cards) says: older than the job's work
+            reads.append(row)
+            return [{"name": "第一章", "units": [{"id": "u1", "state": "queued"}, {"id": "u2", "state": "done"},
+                                               {"id": "u3", "state": "queued"}]}]
+        platform.spec = dict(platform.spec, units=read)
+        app.courses.find_row = Mock(return_value={"id": "c"})
+        states = lambda **kw: [u["state"] for u in app.courses.units("cx", "c", **kw)["chapters"][0]["units"]]
+        self.assertEqual(states(), ["queued", "done", "queued"])
+        app.jobs["j"] = {"id": "j", "platform": "cx", "course": "c", "lines": []}
+        app.publish({"type": "progress", "kind": "unit", "job": "j", "key": "u1", "name": "视频", "status": "done"})
+        app.publish({"type": "progress", "kind": "unit", "job": "j", "key": "u2", "name": "文档", "status": "failed"})
+        self.assertEqual(states(), ["done", "done", "queued"])  # the cached read; the platform's done stays done
+        self.assertEqual(states(fresh=True), ["done", "done", "queued"])  # read again
+        self.assertEqual(len(reads), 2)
+        del app.jobs["j"]  # once the task is over the platform's word is the grid again (its end reads afresh)
+        self.assertEqual(states(), ["queued", "done", "queued"])
 
     def test_a_running_unit_stays_on_the_bar(self):
         progress = {}
