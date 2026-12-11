@@ -289,12 +289,27 @@ class Courses:
         row = self.find_row(platform, course_id)
         client = self.app.client(platform)
         try:
-            return {"chapters": self.cached(platform, ("units", course_id), fresh,
-                                             lambda: platform.spec["units"](client, row))}
+            chapters = self.cached(platform, ("units", course_id), fresh, lambda: platform.spec["units"](client, row))
         except AuthenticationExpired:
             raise self.app.expire(platform)
         except (CaptchaRequired, CxCaptchaRequired) as exc:
             raise HttpError(409, str(exc))
+        return {"chapters": self.with_marks(pid, course_id, chapters)}
+
+    def with_marks(self, pid, course_id, chapters):
+        """The grid as last read, with what this course's tasks have finished since laid over it (Studia._mark_unit).
+        That read may predate their work: it is cached, and 学习通 builds it from chapter cards kept since earlier.
+        A unit the platform already counts as done stays done. The cached grid itself is left as read."""
+        marks = {}
+        for job in list(getattr(self.app, "jobs", {}).values()):
+            if job.get("platform") == pid and job.get("course") == course_id:
+                marks.update(job.get("unit_marks") or {})
+        if not marks:
+            return chapters
+        return [dict(chapter, units=[dict(unit, state=marks[unit.get("id")])
+                                     if unit.get("id") in marks and unit.get("state") != "done" else unit
+                                     for unit in chapter.get("units", [])])
+                for chapter in chapters]
 
     def forget(self, platform, course_id):
         """The job changed this course's progress and papers; read them afresh next time."""

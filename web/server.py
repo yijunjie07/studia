@@ -189,19 +189,19 @@ class Studia:
             try:
                 subscriber.put_nowait(event)
             except queue.Full:
-                pass
+                # A tab that stopped reading (a sleeping Mac, a frozen tab) while its stream stayed open: it is told
+                # once it reads again (_events), since it never sees a reconnect that would make it catch up.
+                subscriber.missed = True
         if event.get("type") == "job" and self.on_job:
             self.on_job()
 
-    def _mark_unit(self, job, unit_id, unit_state):
-        """Carry a finished unit into the cached grid. The cache holds the platform's answer from when the job
-        began, so a page reloaded mid-run showed every unit learned since then as not started again."""
-        platform = self.platforms.get(job["platform"])
-        hit = platform and platform.cache.get(("units", job["course"]))
-        for chapter in (hit[1] if hit else []):
-            for unit in chapter.get("units", []):
-                if unit.get("id") == unit_id:
-                    unit["state"] = unit_state
+    @staticmethod
+    def _mark_unit(job, unit_id, unit_state):
+        """Keep a finished unit on the job; Courses.units lays these marks over every read of the grid while the job
+        lasts. Written into the cached grid instead, they were lost once that cache expired (10 minutes) or another
+        task's end cleared it: 学习通 then rebuilt the grid from chapter cards read before those units were learned,
+        and a page opened after a night of study showed nearly the whole course as not started."""
+        job.setdefault("unit_marks", {})[unit_id] = unit_state
 
     def progress_of(self, job):
         """The on_progress callback for one job's business code."""
@@ -1643,7 +1643,7 @@ def make_handler(access):
         def _events(self, ctx):
             app, alive = ctx["app"], ctx.get("alive") or (lambda: True)
             subscriber = queue.Queue(maxsize=500)
-            subscriber.opened, subscriber.evicted = time.monotonic(), False
+            subscriber.opened, subscriber.evicted, subscriber.missed = time.monotonic(), False, False
             with STREAMS_LOCK:
                 # A few tabs per person; opening more ends the oldest instead of holding threads without limit.
                 # That tab is told why, so it waits until it is looked at again instead of reconnecting at once
@@ -1678,6 +1678,9 @@ def make_handler(access):
                     except queue.Empty:
                         # A real message, not an SSE comment, so the page can tell a live stream from a dead one.
                         chunk = 'data: {"type": "ping"}\n\n'
+                    if subscriber.missed:  # events were dropped while this tab wasn't reading: it reads the state again
+                        subscriber.missed = False
+                        chunk += 'data: {"type": "missed"}\n\n'
                     self.wfile.write(chunk.encode("utf-8"))
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
