@@ -68,7 +68,14 @@ async function loadUnits(pid, cid, force = false) {
   const k = key(pid, cid);
   if (loadingUnits.has(k) || (state.units[k] && !force)) return;
   loadingUnits.add(k);
-  try { state.units[k] = { chapters: (await api(`/api/platforms/${pid}/units?course=${encodeURIComponent(cid)}${force ? "&fresh=1" : ""}`)).chapters }; markLive(k); }
+  try {
+    const read = await api(`/api/platforms/${pid}/units?course=${encodeURIComponent(cid)}${force ? "&fresh=1" : ""}`);
+    state.units[k] = { chapters: read.chapters };
+    markLive(k);
+    // 学习通 has no progress in its course list; the server works it out from these task points.
+    const course = read.progress != null && (state.courses[pid] || []).find((c) => c.id === cid);
+    if (course) course.progress = read.progress;
+  }
   catch (error) { if (!state.units[k]?.chapters) state.units[k] = { error: error.message }; }
   finally { loadingUnits.delete(k); }
   repaint();

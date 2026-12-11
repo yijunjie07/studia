@@ -70,6 +70,14 @@ def _cx_catalog(client, row):
             for item in items]
 
 
+def _task_point_progress(chapters):
+    """学习通's own measure: finished task points over all of them (its course list carries no progress)."""
+    units = [unit for chapter in chapters for unit in chapter.get("units", [])]
+    if not units:
+        return None
+    return sum(unit.get("state") == "done" for unit in units) * 100 // len(units)
+
+
 def _course(pid, row, shares=None):
     z = row.get("zhs") or {}
     progress = row.get("studySpeed", z.get("progress"))
@@ -78,7 +86,9 @@ def _course(pid, row, shares=None):
     except (TypeError, ValueError):
         progress = None
     return {"id": _course_id(pid, row), "platform": pid, "name": row.get("courseName") or "未命名课程",
-            "type": row.get("courseInfoName") or "", "kind": z.get("kind") or pid, "progress": progress,
+            # 学习通 has no course type; its course list names the teacher instead.
+            "type": row.get("courseInfoName") or (row.get("teacher") if pid == "cx" else "") or "",
+            "kind": z.get("kind") or pid, "progress": progress,
             "features": course_features(pid, row, shares), "shares": shares}
 
 
@@ -101,6 +111,12 @@ class Courses:
         if not isinstance(rows, list):
             raise PlatformUnavailable("课程列表读取失败，请稍后重试")
         shares = self._score_shares(platform, client, rows)
+        if pid == "cx":  # the progress last worked out from the course's task points (units below)
+            with platform.cache_lock:
+                for row in rows:
+                    known = platform.cache.get(("progress", _course_id(pid, row)))
+                    if row.get("studySpeed") is None and known:
+                        row["studySpeed"] = known[1]
         with self.app.lock:
             platform.rows = rows
         return {"courses": [_course(pid, row, shares.get(_course_id(pid, row))) for row in rows]}
@@ -294,7 +310,14 @@ class Courses:
             raise self.app.expire(platform)
         except (CaptchaRequired, CxCaptchaRequired) as exc:
             raise HttpError(409, str(exc))
-        return {"chapters": self.with_marks(pid, course_id, chapters)}
+        chapters = self.with_marks(pid, course_id, chapters)
+        if pid != "cx":
+            return {"chapters": chapters}
+        progress = _task_point_progress(chapters)
+        with platform.cache_lock:
+            platform.cache[("progress", course_id)] = (time.time(), progress)
+        row["studySpeed"] = progress
+        return {"chapters": chapters, "progress": progress}
 
     def with_marks(self, pid, course_id, chapters):
         """The grid as last read, with what this course's tasks have finished since laid over it (Studia._mark_unit).
