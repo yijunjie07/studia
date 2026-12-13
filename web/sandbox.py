@@ -122,6 +122,7 @@ class MoocExams:
 class MoocCourse:
     """Stands in for mooc.api.AIMoocApi under AIMoocHandler and mooc.main.course_units: one chapter holding the
     kept nodes; a study record marks its node learned."""
+    ignored = 0  # kept nodes the study code rightly leaves alone (see CxCourse)
 
     def __init__(self, nodes, course_name):
         self.lock = threading.Lock()
@@ -232,6 +233,10 @@ class CxCourse:
         self.nodes = copy.deepcopy(nodes)
         self.done = set()
         self.writes = []
+        from cx.rules import card_state
+        # Kept cards the code now reads as page content, not task points (pictures in the chapter text): handled
+        # by being left alone, so they never show up as units.
+        self.ignored = sum(1 for node in self.nodes if card_state(node) == "excluded")
 
     def chapters(self, course):
         return [{"name": "回放", "chapters": [{"id": CHAPTER_ID, "name": "回放", "available": True}]}]

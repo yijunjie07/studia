@@ -44,6 +44,7 @@ class CxHandler:
             self.catalog_cache = {}
             setattr(client, "_catalog_cache", self.catalog_cache)
         self.study_record_list = ()  # done ids observed while reading the catalog
+        self.cards_read = 0
         self._course_failed = False
         self._course_processed = False
         self._current_course_name = ""
@@ -83,6 +84,8 @@ class CxHandler:
             cached = (chapter_data,)
             self.catalog_cache[key] = cached
         chapter_data = cached[0]
+        # Cards read at all, task points or not: a course of pictures and chapter tests only is not an empty read.
+        self.cards_read = sum(len(cards) for group in chapter_data for _, _, cards in group["chapters"])
         groups, work = [], []
         seen = set()
         for chapter_group in chapter_data:
@@ -138,7 +141,7 @@ class CxHandler:
     def resources(self, course):
         """Study runner: one full node per task point, carrying the card the write needs."""
         groups, work = self._discover(course)
-        if not work and not any(group["units"] for group in groups):
+        if not work and not any(group["units"] for group in groups) and not self.cards_read:
             self._record_finding(
                 "empty_units", name=course.get("courseName") or "未知课程", kind="cx",
                 detail="未读取到课程章节或任务点",

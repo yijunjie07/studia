@@ -452,7 +452,7 @@ class Studia:
                 target = lambda: self._answer_replay(platform, exams, job)
             else:
                 course = (sandbox.CxCourse if platform.id == "cx" else sandbox.MoocCourse)(replay["nodes"], course_name)
-                job.update(minutes=0, replay_units=len(course.nodes))
+                job.update(minutes=0, replay_units=len(course.nodes), replay_ignored=course.ignored)
                 key = (platform.id, course_id)
                 self.sandboxes[key] = course
                 active = {key} | {(job["platform"], job["course"]) for job in self.jobs.values() if job.get("replay_of")}
@@ -1383,9 +1383,10 @@ def _replay_outcome(job, state, summary, findings):
     else:
         total = job.get("replay_units") or 0
         counts = job.get("unit_counts") or {}
-        done = (counts.get("done") or 0) + (counts.get("skipped") or 0)
+        ignored = min(job.get("replay_ignored") or 0, total)  # not task points: nothing to study is right
+        done = (counts.get("done") or 0) + (counts.get("skipped") or 0) + ignored
         failed = counts.get("failed") or 0
-        tally = "%d/%d 个资源处理完" % (done, total)
+        tally = "%d/%d 个资源处理完" % (done, total) + ("（%d 个不是任务点）" % ignored if ignored else "")
     if state == "done" and not findings and not failed and total and done >= total:
         return True, tally
     found = [f for f in findings if isinstance(f, dict) and f.get("code") != "job_error"]
