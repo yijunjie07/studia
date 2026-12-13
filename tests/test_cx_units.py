@@ -79,6 +79,21 @@ class UnitsTest(unittest.TestCase):
         self.assertIn("d1", [u["id"] for u in units])
         self.assertFalse([f for f in handler.findings if "专题一" in str(f)])
 
+    def test_a_course_of_pictures_and_chapter_tests_is_not_an_empty_read(self):
+        client = Client()
+        client.chapter = {"chapterList": [{"id": "8001", "name": "专题一", "available": True}]}
+        client.cards = {"8001": ({"knowledgeid": "8001"}, [
+            {"jobid": "1765", "property": {"module": "insertimage", "name": "专题一.png"}},
+            {"type": "workid", "jobid": "work-9", "job": True, "property": {"title": "专题一测验"}},
+        ])}
+        handler = CxHandler(client)
+        self.assertEqual(list(handler.resources({"courseId": "1", "clazzId": "2", "courseName": "形势与政策"})), [])
+        self.assertEqual(handler.findings, [])
+        client.cards = {"8001": ({"knowledgeid": "8001"}, [])}
+        handler = CxHandler(client)
+        list(handler.resources({"courseId": "3", "clazzId": "4", "courseName": "空课"}))
+        self.assertEqual([f["code"] for f in handler.findings], ["empty_units"])
+
     def test_course_id_needs_both_parts(self):
         self.assertEqual(course_id({"courseId": 1, "clazzId": 2}), "1:2")
         self.assertEqual(course_id({"courseId": "1"}), "1")

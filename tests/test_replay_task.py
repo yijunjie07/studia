@@ -204,6 +204,20 @@ class ReplayTaskTest(unittest.TestCase):
         (line,) = self.lines(report_id)
         self.assertEqual((line["event"], line["note"]), ("replay_ok", "1/1 个资源处理完"))
 
+    def test_kept_pictures_that_are_not_task_points_pass_the_study_replay(self):
+        # 2026-12-13: 形势与政策's report kept only mind-map pictures (insertimage); once the code reads them as
+        # page content there is nothing to study, which is the fix working, not 「未读取到课程章节或任务点」.
+        card = {"aid": 1, "jobid": "1765", "begins": 0, "ends": 0, "mid": "m", "otherInfo": "o",
+                "name": "专题一.png", "property": {"module": "insertimage", "name": "专题一.png", "objectid": "obj"}}
+        report_id = self.file([make_finding("unknown_type", name="专题一.png", kind="unknown", detail="未知类型",
+                                            evidence={"stage": "read_units", "unit": {"parser": "cx.unit", "data": card}})],
+                              platform="cx", kind="study")
+        job = self.replay(report_id, "study")
+        self.assertEqual((job["state"], job["summary"]), ("done", "1/1 个资源处理完（1 个不是任务点）"))
+        self.assertFalse(job.get("findings"))
+        (line,) = self.lines(report_id)
+        self.assertEqual(line["event"], "replay_ok")
+
     def test_a_unit_type_the_code_still_does_not_know_fails_the_replay(self):
         report_id = self.file_unit()
         job = self.replay(report_id, "study")
