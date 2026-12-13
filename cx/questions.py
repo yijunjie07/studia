@@ -5,17 +5,23 @@ accepted.  The raw dictionaries are also the fixture format (parser cx.work).
 """
 from __future__ import annotations
 
+import logging
 import re
 from html import escape, unescape
 from typing import Any
 
 from core.text import clean_html_text
 from cx.decode import _Node, _tree
+from cx.font import page_font, read_font
 
+logger = logging.getLogger(__name__)
 FONT_ERROR = "字体加密，暂无法读题"
 TYPE_IDS = {0: 1, 1: 2, 3: 3}
 TYPE_NAMES = {0: "单选", 1: "多选", 3: "判断"}
 _ANSWER_NAME = re.compile(r"answer")
+# An option's aria-label reads "A. 文字" in older layouts and "C 文字选择" on the real page (2026-12-13):
+# its letter is the answer value, and the page may list options out of letter order.
+_OPTION_LETTER = re.compile(r"^([A-Za-z])(?:\s*[.、．:：]\s*|\s+)")
 
 
 def _children(node: _Node, tag="", cls=""):
@@ -27,10 +33,14 @@ def _children(node: _Node, tag="", cls=""):
         yield from _children(child, tag, cls)
 
 
-def _option(node: _Node, index: int):
+def _option(node: _Node, index: int, font=None, lettered=True):
     aria = unescape(node.attrs.get("aria-label", "")).strip()
     text = clean_html_text(aria or node.text())
-    match = re.match(r"^([A-Za-z])\s*[.、．]\s*", text)
+    if font is not None:
+        text = font.decode(text)
+    if aria and text.endswith("选择"):
+        text = text[:-2].rstrip()  # the screen-reader suffix, not part of the option
+    match = _OPTION_LETTER.match(text) if lettered else None
     label = match.group(1).upper() if match else chr(65 + index)
     body = text[match.end():].strip() if match else text
     value = ""
@@ -38,7 +48,7 @@ def _option(node: _Node, index: int):
         value = child.attrs.get("value", "")
         if value:
             break
-    return {"label": label, "value": value or label, "text": body or aria}
+    return {"label": label, "value": value or label, "text": body or text}, bool(match)
 
 
 def _html(node):
@@ -56,6 +66,7 @@ def decode_work_page(page: str):
         if name and not _ANSWER_NAME.search(name) and name not in fields:
             fields[name] = node.attrs.get("value", "")
     encrypted = 'id="cxSecretStyle"' in (page or "") or "font-cxsecret" in (page or "")
+    font = _secret_font(page) if encrypted else None
     questions = []
     for node in _children(root, "div", "singleQuesId"):
         qid = str(node.attrs.get("data") or node.attrs.get("id") or "").strip()
@@ -70,11 +81,44 @@ def decode_work_page(page: str):
         title_node = next(_children(timu, "div", "Zy_TItle"), None)
         title = clean_html_text(title_node.text() if title_node is not None else timu.text())
         raw_html = _html(title_node) if title_node is not None else _html(timu)
-        options = [_option(li, i) for i, li in enumerate(_children(node, "li"))]
-        questions.append({"id": qid, "cxQuestionId": qid, "typeId": type_id,
-                          "title": title, "raw_html": raw_html, "options": options,
-                          "error": FONT_ERROR if encrypted else ""})
+        items = list(_children(node, "li"))
+        options, lettered = zip(*[_option(li, i, font) for i, li in enumerate(items)]) if items else ((), ())
+        if not all(lettered) or len({o["label"] for o in options}) != len(options):
+            # Not one distinct letter each: a leading letter is option text ("X 射线"), not its label.
+            options = [_option(li, i, font, lettered=False)[0] for i, li in enumerate(items)]
+        else:
+            # The page may shuffle them; in letter order the AI's A is the platform's A, and an option
+            # such as "A和B都对" still points at the right ones.
+            options = sorted(options, key=lambda option: option["label"])
+        options = list(options)
+        question = {"id": qid, "cxQuestionId": qid, "typeId": type_id,
+                    "title": title, "raw_html": raw_html, "options": options, "error": ""}
+        if encrypted:
+            # raw_html keeps what the page sent; title and options become what the page shows.
+            sent = title + "".join(clean_html_text(unescape(li.attrs.get("aria-label", "")) or li.text())
+                                   for li in items)
+            unreadable = font.unreadable(sent) if font is not None else ""
+            if font is None or unreadable:
+                question["error"] = FONT_ERROR
+                question["cxFont"] = {"unreadable": unreadable}
+            else:
+                question["title"] = font.decode(title)
+                question["cxFont"] = {"decoded": sum(ch in font.chars for ch in sent)}
+        questions.append(question)
     return fields, questions
+
+
+def _secret_font(page):
+    """The page's encrypted font, read; None when it is missing or unreadable (every question then stops)."""
+    data = page_font(page)
+    if not data:
+        logger.warning("学习通章节测验字体加密，但页面里没有找到加密字体")
+        return None
+    try:
+        return read_font(data)
+    except (ValueError, OSError) as exc:
+        logger.warning("学习通章节测验字体加密：%s", exc)
+        return None
 
 
 def prepare_question(raw: dict[str, Any], index: int = 1, parent_title="", parent_sublist=None):

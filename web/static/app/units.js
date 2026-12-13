@@ -17,6 +17,7 @@ const KIND_WORD = {
   link: "链接", url: "链接", 网页: "链接",
   swf: "动画", flash: "动画",
   read: "阅读", book: "图书", work: "章节测验", workid: "章节测验", live: "直播", vote: "投票", questionnaire: "问卷",
+  discussion: "讨论",
 };
 // A type the table cannot name reads as 其他, never as the platform's English word; a type the platform already
 // writes in Chinese (资源库's 资源 …) is kept.

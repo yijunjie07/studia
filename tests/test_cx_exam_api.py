@@ -195,6 +195,17 @@ class CxExamTest(unittest.TestCase):
         self.assertNotIn("张三", line)
         self.assertNotIn("123456", line)
 
+    def test_platform_message_box_says_why(self):
+        # 2026-12-13: record-list answered with a message box titled 「提交失败」; its words are the clue.
+        self.api._papers["work-1"]["item"] = OPENED
+        self.client.session.records = ("<html><head><title>提交失败</title></head><body>"
+                                       "<div class='AlertCon02 clearfix'><div class='con02 no fl'>"
+                                       "<p>作业已过期 2026-12-01</p></div></div></body></html>")
+        with self.assertLogs("cx.exam_api", "WARNING") as logs:
+            with self.assertRaises(Exception):
+                self.api.records("work-1")
+        self.assertIn("提示：作业已过期 ####-##-##", logs.output[0])
+
     def test_result_page_is_never_answered(self):
         self.client.session.work = ('<div class="TiMu singleQuesId" data="100"><div class="TiMu" data="0">'
                                     '<div class="Zy_TItle">最高处是？</div></div>'

@@ -58,9 +58,11 @@ class CxHandler:
 
     def _finding(self, name, card, state="unknown"):
         code = "unknown_type" if state == "unknown" else "skipped_unit"
+        kind = str(card.get("type") or card_kind(card))
         self.findings.append(make_finding(
-            code, name=name, kind=str(card.get("type") or "unknown"),
-            detail="只读目录中的任务类型或字段尚不支持" if state == "unknown" else "这类任务点暂不支持自动完成",
+            code, name=name, kind=kind,
+            detail=("只读目录中的任务类型或字段尚不支持" if state == "unknown"
+                    else "讨论任务点要自己去回帖" if kind == "discussion" else "这类任务点暂不支持自动完成"),
             evidence={"stage": "read_units", "title": name,
                       "unit": {"parser": "cx.unit", "data": card}, "snapshot": fixture(card)},
         ))
