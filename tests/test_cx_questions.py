@@ -18,21 +18,21 @@ WORK_HTML = r"""
 
 
 class CxQuestionTest(unittest.TestCase):
-    def test_decodes_form_and_keeps_option_order(self):
+    def test_decodes_form_and_puts_options_in_letter_order(self):
         fields, raw = decode_work_page(WORK_HTML)
         self.assertEqual(fields["workId"], "9001")
         self.assertNotIn("answer100", fields)
         self.assertEqual([q["typeId"] for q in raw], [0, 1, 3])
-        self.assertEqual([o["value"] for o in raw[1]["options"]], ["C", "A"])
+        self.assertEqual([o["value"] for o in raw[1]["options"]], ["A", "C"])
         converted = runner_questions(raw)
         self.assertEqual([q["typeId"] for q in converted], [1, 2, 3])
-        self.assertEqual([o["Content"] for o in converted[1]["dataJson"]], ["蓝", "红"])
+        self.assertEqual([o["Content"] for o in converted[1]["dataJson"]], ["红", "蓝"])
         self.assertEqual(prepare_question(raw[2])["type_name"], "判断")
 
     def test_answer_formats(self):
         _, raw = decode_work_page(WORK_HTML)
         self.assertEqual(answer_record(raw[0], "A"), {"paperId": "100", "answer": "0"})
-        self.assertEqual(answer_record(raw[1], "C,A"), {"paperId": "200", "answer": "0,1"})
+        self.assertEqual(answer_record(raw[1], "C,A"), {"paperId": "200", "answer": "1,0"})
         self.assertEqual(answer_record(raw[2], "true"), {"paperId": "300", "answer": "1"})
         self.assertEqual(answer_record(raw[2], "错"), {"paperId": "300", "answer": "0"})
 

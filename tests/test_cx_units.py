@@ -79,6 +79,26 @@ class UnitsTest(unittest.TestCase):
         self.assertIn("d1", [u["id"] for u in units])
         self.assertFalse([f for f in handler.findings if "专题一" in str(f)])
 
+    def test_discussions_are_read_for_what_they_are(self):
+        # 2026-12-13 (毛概): a topic to read (isJob false) and one to reply to (job true) both came back as
+        # 「未适配资源类型」. The first is page content; the second is a task point Studia leaves to the student.
+        client = Client()
+        client.cards["8001"] = ({"knowledgeid": "8001"}, [
+            {"aid": 1, "jobid": "b1", "job": True, "name": "马克思主义为何要中国化时代化",
+             "property": {"module": "insertbbs", "isJob": True, "title": "马克思主义为何要中国化时代化"}},
+            {"aid": 2, "jobid": "b2", "name": "马克思主义何以中国化时代化",
+             "property": {"module": "insertbbs", "isJob": False, "title": "马克思主义何以中国化时代化"}},
+            {"aid": 3, "jobid": "b3", "name": "已回帖的讨论", "property": {"module": "insertbbs", "isJob": True}},
+        ])
+        handler = CxHandler(client)
+        units = {u["id"]: u for u in handler.course_units({"courseId": "1", "clazzId": "2"})[0]["units"]}
+        self.assertEqual(sorted(u for u in units if u.startswith("b")), ["b1", "b3"])
+        self.assertEqual((units["b1"]["kind"], units["b1"]["state"]), ("discussion", "skipped"))
+        self.assertEqual(units["b3"]["state"], "done")
+        [finding] = [f for f in handler.findings if "中国化" in str(f)]
+        self.assertEqual((finding["code"], finding["kind"], finding["detail"]),
+                         ("skipped_unit", "discussion", "讨论任务点要自己去回帖"))
+
     def test_a_course_of_pictures_and_chapter_tests_is_not_an_empty_read(self):
         client = Client()
         client.chapter = {"chapterList": [{"id": "8001", "name": "专题一", "available": True}]}

@@ -22,12 +22,16 @@ KNOWN = frozenset(KINDS) | SKIPPED
 # Pictures placed in a chapter's text: a jobid, but no type and no job mark (seen 2026-12-12, 形势与政策
 # mind maps). Page content, not task points.
 CONTENT_MODULES = {"insertimage"}
+# A discussion topic (seen 2026-12-13, 毛概): no type either. property.isJob says whether replying is a task point.
+DISCUSSION_MODULE = "insertbbs"
 
 
 def card_kind(card):
     prop = card.get("property") if isinstance(card.get("property"), dict) else {}
     if prop.get("bookname"):
         return "book"
+    if prop.get("module") == DISCUSSION_MODULE:
+        return "discussion"
     if card.get("type") == "read" and prop.get("read"):
         return "skipped"
     return KINDS.get(card.get("type"), "unknown")
@@ -41,12 +45,16 @@ def card_state(card):
     if prop.get("module") in CONTENT_MODULES and not card.get("type") and card.get("job") is not True:
         return "excluded"
     kind = card_kind(card)
+    if kind == "discussion" and card.get("job") is not True and prop.get("isJob") is not True:
+        return "excluded"  # a topic to read, not to reply to
     if card.get("type") in SKIPPED or kind == "skipped":
         return "skipped"
     if kind == "unknown":
         return "unknown"
     if card_passed(card):
         return "done"
+    if kind == "discussion":
+        return "skipped"  # replying isn't done for 学习通 yet: no reference client posts one, protocol unverified
     return "queued"
 
 

@@ -86,7 +86,7 @@ def replay_unit(capture):
         rule = resolve_zhs_course_rule(data.get("kind"))
         return (False, "还不支持这种课程") if rule is None else (True, rule.label)
     if parser == "cx.unit":
-        from cx.rules import card_state
+        from cx.rules import card_kind, card_state
         if (data or {}).get("type") == "workid":
             # Chapter quizzes belong to the answering task, not study progress.
             return True, "章节测验（由答题处理）"
@@ -96,7 +96,8 @@ def replay_unit(capture):
         if state == "unknown":
             return False, "还不支持这种任务点"
         if state == "skipped":
-            return False, "这类任务点暂不支持自动完成"
+            return False, ("讨论任务点要自己去回帖" if card_kind(data) == "discussion"
+                           else "这类任务点暂不支持自动完成")
         return True, str(data.get("type") or "任务点")
     raise ValueError("unknown parser %r" % (parser,))
 
@@ -111,6 +112,9 @@ def replay_item(item, *, papers=(), units=None):
     evidence = item.get("evidence") if isinstance(item.get("evidence"), dict) else {}
     if item.get("code") in ("paper_error", "paper_skipped", "paper_unknown"):
         if evidence.get("stage") != "parse_question" and not evidence.get("fixture"):
+            return None
+        if item.get("reason_key") == "font_decrypt_failed" or item.get("detail") == "字体加密，暂无法读题":
+            # A report keeps the question, not the page's font: only the course's next real run can tell.
             return None
         paper = next((p for p in papers if p.get("name") == item.get("name") and p.get("failed_then")), None)
         if paper is not None:

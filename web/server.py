@@ -1166,10 +1166,13 @@ class Studia:
                            if isinstance(runner.api, CxExamAPI) else [])
                     encrypted = [question for question in raw if question.get("error") == "字体加密，暂无法读题"]
                     if encrypted:
+                        # Questions whose font was read went on as usual; only the unreadable ones are font findings.
                         by_id = {str(question["id"]): question for question in encrypted}
                         for finding in result.get("findings") or []:
                             evidence = finding.get("evidence") or {}
                             qid = str((evidence.get("snapshot") or {}).get("id", ""))
+                            if qid not in by_id and len(encrypted) < len(raw):
+                                continue
                             finding.update(code="paper_error", detail="字体加密，暂无法读题",
                                            reason_key="font_decrypt_failed")
                             if qid in by_id:

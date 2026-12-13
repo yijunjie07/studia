@@ -81,9 +81,14 @@ def page_shape(response):
         for name in value.split():
             if name not in classes:
                 classes.append(name)
-    return "HTTP %s %s · 标题「%s」· %d 字 · class：%s" % (
+    shape = "HTTP %s %s · 标题「%s」· %d 字 · class：%s" % (
         getattr(response, "status_code", "?"), path, clean_html_text(title.group(1))[:40] if title else "",
         len(text), " ".join(classes[:15]) or "无")
+    if any(name.startswith("AlertCon") for name in classes):
+        # The platform's message box (seen 2026-12-13 titled 「提交失败」): its words say why, digits masked.
+        body = re.sub(r"<(script|style|title)\b.*?</\1>", " ", text, flags=re.I | re.S)
+        shape += " · 提示：%s" % (re.sub(r"\d", "#", " ".join(clean_html_text(body).split()))[:80] or "空")
+    return shape
 
 
 def submitted_attempt(rows, result, before, baseline):
@@ -271,6 +276,15 @@ class CxExamAPI:
         fields, raw = decode_work_page(response.text)
         if not raw:
             raise TaskUnavailableError("没有读到可作答的章节测验题目", failure_class="adaptation")
+        secret = [question["cxFont"] for question in raw if question.get("cxFont")]
+        stuck = [font for font in secret if "decoded" not in font]
+        if stuck:
+            chars = "".join(dict.fromkeys("".join(font.get("unreadable", "") for font in stuck)))
+            logger.warning("学习通章节测验字体加密：%d/%d 题读不出（%s）", len(stuck), len(raw),
+                           "认不出的字：" + chars[:20] if chars else "页面里的加密字体读不出来")
+        elif secret:
+            logger.info("学习通章节测验字体加密：%d 题按思源黑体还原了 %d 个字", len(raw),
+                        sum(font["decoded"] for font in secret))
         # Keep the form's own IDs/answerwqbid when supplied; only fill the two documented fallbacks.
         fields.setdefault("workId", item.get("workId", ""))
         fields.setdefault("workAnswerId", fields.get("workAnswerId", ""))
