@@ -38,6 +38,12 @@ class DecodeCoursesTest(unittest.TestCase):
         self.assertEqual(cards[1]["name"], "章节测验")
         self.assertTrue(cards[2]["isPassed"])
 
+    def test_chapter_test_cards_take_their_name_from_the_title(self):
+        page = 'mArg = {"defaults": {"knowledgeid": "1"}, "attachments": [' \
+               '{"type": "workid", "jobid": "work-9", "job": true, "property": {"title": "专题一测验", "workid": "9"}}]};'
+        _, cards = decode_cards(page)
+        self.assertEqual(cards[0]["name"], "专题一测验")
+
     def test_duplicate_card_pages_are_deduplicated(self):
         defaults, cards = decode_cards(fixture("cards.html") + fixture("cards.html"))
         self.assertEqual(len(cards), 3)

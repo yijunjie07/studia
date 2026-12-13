@@ -19,6 +19,9 @@ KINDS = {"video": "video", "audio": "video", "document": "document", "workid": "
          "read": "read", "book": "book"}
 SKIPPED = {"live", "vote", "questionnaire", "insertdocument"}
 KNOWN = frozenset(KINDS) | SKIPPED
+# Pictures placed in a chapter's text: a jobid, but no type and no job mark (seen 2026-12-12, 形势与政策
+# mind maps). Page content, not task points.
+CONTENT_MODULES = {"insertimage"}
 
 
 def card_kind(card):
@@ -33,6 +36,9 @@ def card_kind(card):
 def card_state(card):
     """Cards without a visible job are attachments, not tasks waiting to be learned."""
     if card.get("job") is False:
+        return "excluded"
+    prop = card.get("property") if isinstance(card.get("property"), dict) else {}
+    if prop.get("module") in CONTENT_MODULES and not card.get("type") and card.get("job") is not True:
         return "excluded"
     kind = card_kind(card)
     if card.get("type") in SKIPPED or kind == "skipped":

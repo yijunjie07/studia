@@ -9,6 +9,9 @@ from cx.exam_api import CxExamAPI
 from mooc.answer import AnswerRunner
 from tests.test_cx_questions import WORK_HTML
 
+# The opened work page names this attempt (its workAnswerId field); record-list is asked about that attempt.
+WORK_PAGE = WORK_HTML.replace("</form>", '<input name="workAnswerId" value="cx-work-work-1"></form>')
+
 
 class Response:
     def __init__(self, text="", payload=None):
@@ -23,11 +26,14 @@ class FakeSession:
         self.records = "作答记录 暂无记录"
         self.detail = "第1次作答 我的答案 正确答案"
         self.timeout_writes = 0
+        self.work = WORK_PAGE
+        self.record_reads = []
 
     def request(self, method, url, **kwargs):
         if url.endswith("/api/work"):
-            return Response(WORK_HTML)
+            return Response(self.work)
         if url.endswith("/work/record-list"):
+            self.record_reads.append(dict(kwargs.get("params") or {}))
             if isinstance(self.records, list):
                 return Response(self.records.pop(0) if len(self.records) > 1 else (self.records[0] if self.records else ""))
             return Response(self.records)
@@ -55,6 +61,7 @@ class Client:
 ITEM = {"id": "work-1", "name": "章节测验", "workId": "9001", "courseId": "101",
         "clazzId": "202", "cpi": "42", "knowledgeid": "303", "ktoken": "kt", "enc": "enc",
         "originJobId": "work-1"}
+OPENED = dict(ITEM, workAnswerId="88")  # an attempt the work page has handed out
 COURSE = {"id": "101:202", "courseId": "101", "clazzId": "202", "cpi": "42"}
 
 
@@ -106,21 +113,31 @@ class CxExamTest(unittest.TestCase):
         self.assertEqual(report["status"], "submission_unknown")
         self.assertEqual(len(calls), 1)
 
-    def test_three_completion_states(self):
-        self.assertEqual(self.api.completion_status(ITEM), "not_started")
-        self.client.session.records = "第1次作答 成绩 80 <input name='workAnswerId' value='cx-work-work-1'> 已提交"
-        self.assertEqual(self.api.completion_status(ITEM), "submitted")
+    def test_unopened_work_takes_its_state_from_the_card(self):
+        # Before the work page is opened there is no attempt for record-list to answer about.
+        self.assertEqual(self.api.completion_status(dict(ITEM, jobid="work-1", job=True)), "not_started")
+        self.assertEqual(self.api.completion_status(dict(ITEM, jobid="work-1")), "submitted")
+        self.assertEqual(self.api.completion_status(dict(ITEM, isPassed=True)), "submitted")
+        self.assertEqual(self.client.session.record_reads, [])
+
+    def test_opened_attempt_states_come_from_the_record_list(self):
+        self.client.session.records = "第1次作答 成绩 80 <input name='workAnswerId' value='88'> 已提交"
+        self.assertEqual(self.api.completion_status(OPENED), "submitted")
         self.client.session.records = "作答记录 暂无记录"
+        self.assertEqual(self.api.completion_status(OPENED), "not_started")
         self.api._papers["work-1"] = {"draft": True, "task_id": "cx-work-work-1"}
         self.assertEqual(self.api.completion_status(ITEM), "draft")
+        self.assertEqual(self.client.session.record_reads[0]["workAnswerId"], "88")
 
     def test_draft_record_is_not_handed_in(self):
+        self.api._papers["work-1"]["item"] = OPENED
         self.client.session.records = "第1次作答 <input name='workAnswerId' value='88'> 未提交 草稿"
         rows = self.api.records("work-1")
         self.assertEqual([r["status"] for r in rows], [0, 0])
-        self.assertEqual(self.api.completion_status(ITEM), "draft")
+        self.assertEqual(self.api.completion_status(OPENED), "draft")
 
     def test_draft_paper_opens_for_more_answers(self):
+        self.client.session.work = WORK_HTML.replace("</form>", '<input name="workAnswerId" value="88"></form>')
         self.client.session.records = "第1次作答 <input name='workAnswerId' value='88'> 未提交 草稿"
         self.api.records("work-1")
         paper = self.api.paper("work-1")
@@ -129,11 +146,62 @@ class CxExamTest(unittest.TestCase):
         self.assertGreaterEqual(len(paper["questions"]), 1)
 
     def test_current_draft_stays_answerable_after_an_older_submission(self):
+        self.client.session.work = WORK_HTML.replace("</form>", '<input name="workAnswerId" value="88"></form>')
         self.client.session.records = "第1次作答 已提交 <input name='workAnswerId' value='88'> 未提交 草稿"
         self.api.records("work-1")
         paper = self.api.paper("work-1")
         self.assertEqual(paper["taskExamRecord"]["status"], 0)
         self.assertEqual(paper["taskExamRecord"]["id"], "88")
+
+    def test_record_list_is_never_asked_before_the_page_names_the_attempt(self):
+        # 2026-12-12 (形势与政策): asking record-list with an empty workAnswerId got a page that is no
+        # record list, and the whole paper stopped before it was even opened.
+        self.client.session.records = "<html><body><div class='main'>别的页面</div></body></html>"
+        self.assertEqual(self.api.records("work-1"), [])
+        self.assertEqual(self.client.session.record_reads, [])
+        self.client.session.records = ["作答记录 暂无记录", "草稿", "第1次作答 <input name='workAnswerId' value='cx-work-work-1'> 已提交"]
+        report = self.run_paper(True)
+        self.assertEqual(report["status"], "submitted")
+        self.assertTrue(all(read["workAnswerId"] == "cx-work-work-1" for read in self.client.session.record_reads))
+
+    def test_score_list_confirms_the_attempt_updated_in_place(self):
+        # The layout the reference clients read: span.viewNum 「第N次」 + span.viewScore 「N分」; opening the page
+        # makes a 0-score row, the submit updates that same row.
+        def page(score):
+            return ('<ul class="recordList"><li><span class="viewNum">第1次</span>'
+                    '<span class="viewScore">%s分</span></li></ul>' % score)
+        self.client.session.records = [page(0), page(0), page(80)]
+        report = self.run_paper(True)
+        self.assertEqual(report["status"], "submitted")
+        self.assertEqual([w["pyFlag"] for w in self.client.session.writes], ["1", ""])
+
+    def test_unchanged_score_list_is_never_taken_as_handed_in(self):
+        page = '<li><span class="viewNum">第1次</span><span class="viewScore">0分</span></li>'
+        self.client.session.records = page
+        report = self.run_paper(True)
+        self.assertEqual(report["status"], "submission_unknown")
+        self.assertEqual(len([w for w in self.client.session.writes if w["pyFlag"] == ""]), 1)
+
+    def test_unknown_record_page_logs_its_shape_not_its_text(self):
+        self.api._papers["work-1"]["item"] = OPENED
+        self.client.session.records = ("<html><head><title>出错了</title></head>"
+                                       "<body><div class='errorBox tip'>张三 123456</div></body></html>")
+        with self.assertLogs("cx.exam_api", "WARNING") as logs:
+            with self.assertRaisesRegex(Exception, "作答记录页面结构未知"):
+                self.api.records("work-1")
+        line = logs.output[0]
+        self.assertIn("出错了", line)
+        self.assertIn("errorBox", line)
+        self.assertNotIn("张三", line)
+        self.assertNotIn("123456", line)
+
+    def test_result_page_is_never_answered(self):
+        self.client.session.work = ('<div class="TiMu singleQuesId" data="100"><div class="TiMu" data="0">'
+                                    '<div class="Zy_TItle">最高处是？</div></div>'
+                                    '<span>我的答案：</span><div class="answerCon">A</div></div>')
+        report = self.run_paper(True)
+        self.assertEqual(report["status"], "skipped")
+        self.assertEqual(self.client.session.writes, [])
 
     def test_work_heartbeat_is_a_safe_noop(self):
         self.assertEqual(self.api.heartbeat(COURSE, "work-1", "cx-work-work-1", 30), {"status": True})

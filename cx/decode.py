@@ -209,7 +209,9 @@ def decode_cards(text):
             jobid = card.get("jobid") or prop.get("_jobid")
             if jobid not in (None, ""):
                 card["jobid"] = str(jobid)
-            card["name"] = prop.get("name") or card.get("name") or "未命名任务"
+            # Chapter-test cards name themselves in property.title, not property.name (seen 2026-12-12).
+            card["name"] = (prop.get("name") or prop.get("title") or card.get("name") or card.get("title")
+                            or "未命名任务")
             key = (str(page_defaults.get("knowledgeid") or page_defaults.get("knowledgeId") or ""),
                    str(card.get("type") or ""),
                    str(card.get("jobid")) if card.get("jobid") not in (None, "") else "position:%d" % position)
