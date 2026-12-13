@@ -8,7 +8,7 @@ import json
 import logging
 import re
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import requests
 
@@ -17,10 +17,88 @@ from core.exam_errors import ExamError, ExamServiceError, PlatformRefusal, TaskU
 from core.issue_check import make_finding
 from core.text import clean_html_text
 from cx.questions import FONT_ERROR, answer_record, decode_work_page, runner_questions
+from cx.rules import card_passed
 
 logger = logging.getLogger(__name__)
 ROOT = "https://mooc1.chaoxing.com"
 ANSWER_URL = ROOT + "/mooc-ans/work/addStudentWorkNew"
+_EMPTY_RECORDS = re.compile(r"暂无(?:作答|答题|提交)?记录|没有作答记录")
+_SCORE = re.compile(r"viewScore[^>]*>\s*(\d+(?:\.\d+)?)\s*分")
+
+
+def parse_records(text):
+    """record-list rows. Each attempt is a 「第N次」 (`span.viewNum` on the page the reference clients read)
+    with its score (`span.viewScore`, "N分") once there is one; older layouts may also name workAnswerIds."""
+    headings = [(m.group(1), m.start()) for m in re.finditer(r"viewNum[^>]*>\s*第\s*(\d+)\s*次", text)]
+    if not headings:
+        headings = [(m.group(1), m.start()) for m in re.finditer(r"第\s*(\d+)\s*次", text)]
+    rows, seen = [], set()
+    for index, (number, start) in enumerate(headings):
+        end = headings[index + 1][1] if index + 1 < len(headings) else len(text)
+        if number in seen:
+            continue
+        seen.add(number)
+        block = text[start:end]
+        score = _SCORE.search(block)
+        # A numbered heading is not proof of a hand-in: the platform makes the row when the page opens.
+        status = 2 if "已提交" in block else 0
+        rows.append({"id": str(number), "taskExamRecordId": str(number), "times": int(number), "status": status,
+                     "score": float(score.group(1)) if score else None,
+                     "totalScore": float(score.group(1)) if score else 0.0, "name": "第%s次作答" % number})
+    answer_ids = []
+    for tag in re.findall(r"<input\b[^>]*>", text, re.I):
+        name = re.search(r'\bname=["\']([^"\']+)', tag, re.I)
+        value = re.search(r'\bvalue=["\']([^"\']*)', tag, re.I)
+        if name and value and name.group(1) == "workAnswerId":
+            answer_ids.append((value.group(1), tag))
+    for value, tag in answer_ids:
+        nearby = text[max(0, text.find(tag) - 1000):text.find(tag) + len(tag) + 1000]
+        if any(marker in nearby for marker in ("未提交", "草稿", "暂存")):
+            status = 0
+        elif "已提交" in nearby:
+            status = 2
+        else:
+            raise ExamError("作答记录状态无法识别，停止交卷")
+        rows.append({"id": value, "workAnswerId": value, "taskExamRecordId": value,
+                     "status": status, "totalScore": 0.0, "name": "本轮作答"})
+    if not rows and not (_EMPTY_RECORDS.search(text)
+                         or any(marker in text for marker in ("作答记录", "record-list", "暂存", "草稿"))):
+        raise ExamError("作答记录页面结构未知，无法确认交卷状态")
+    return rows
+
+
+def page_shape(response):
+    """What an unrecognised page looked like without its contents: path, title, size and CSS classes."""
+    text = getattr(response, "text", "") or ""
+    path = urlsplit(getattr(response, "url", "") or "").path or "?"
+    title = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+    if "<" not in text:
+        # A bare answer (JSON or a sentence) is usually an error message; digits masked.
+        return "HTTP %s %s · %d 字 · 内容：%s" % (getattr(response, "status_code", "?"), path, len(text),
+                                               re.sub(r"\d", "#", " ".join(text.split()))[:80] or "空")
+    classes = []
+    for value in re.findall(r'\bclass=["\']([^"\']+)', text, re.I):
+        for name in value.split():
+            if name not in classes:
+                classes.append(name)
+    return "HTTP %s %s · 标题「%s」· %d 字 · class：%s" % (
+        getattr(response, "status_code", "?"), path, clean_html_text(title.group(1))[:40] if title else "",
+        len(text), " ".join(classes[:15]) or "无")
+
+
+def submitted_attempt(rows, result, before, baseline):
+    """The attempt number this submit handed in, or None when the record list cannot tell."""
+    numbered = [row["times"] for row in rows if row.get("times") is not None]
+    current = [row for row in rows if str(row.get("workAnswerId")) == str(result)]
+    if current and str(current[-1].get("status")) == "2" and max(numbered, default=0) > before:
+        return max(numbered)
+    # The list as the reference clients read it: opening the page makes a 0-score row and the submit
+    # updates it in place, so exactly one attempt must appear or change its score after the baseline.
+    if baseline is None:
+        return None
+    changed = [row["times"] for row in rows if row.get("times") is not None and (
+        row["times"] not in baseline or (row.get("score") is not None and baseline[row["times"]] != row["score"]))]
+    return changed[0] if len(changed) == 1 else None
 
 
 def _value(item, *names):
@@ -146,37 +224,21 @@ class CxExamAPI:
         return response
 
     def _records(self, item):
+        if not str(item.get("workAnswerId") or ""):
+            # record-list answers for one attempt, named by the opened work page's workAnswerId field (both
+            # reference clients pass it). Asked without one, it answered with a page that is no record list
+            # (seen 2026-12-12), so before the page is opened there is nothing to ask.
+            self._last_records[str(item["id"])] = []
+            return []
         params = {"courseId": item.get("courseId", ""), "classId": _value(item, "clazzId", "classId"),
                   "workId": item.get("workId", ""), "workAnswerId": item.get("workAnswerId", ""),
                   "cpi": item.get("cpi", ""), "api": "1", "mooc2": "1", "ut": "s"}
         response = self._request("GET", ROOT + "/mooc-ans/work/record-list", params=params)
-        text = response.text
-        headings = [(m.group(1), m.start()) for m in re.finditer(r"第\s*(\d+)\s*次", text)]
-        rows = []
-        for index, (number, start) in enumerate(headings):
-            end = headings[index + 1][1] if index + 1 < len(headings) else len(text)
-            # A numbered heading is not proof of a hand-in: the first attempt may itself be a draft.
-            status = 2 if "已提交" in text[start:end] else 0
-            rows.append({"id": str(number), "taskExamRecordId": str(number), "status": status,
-                         "totalScore": 0.0, "name": "第%s次作答" % number})
-        answer_ids = []
-        for tag in re.findall(r"<input\b[^>]*>", text, re.I):
-            name = re.search(r'\bname=["\']([^"\']+)', tag, re.I)
-            value = re.search(r'\bvalue=["\']([^"\']*)', tag, re.I)
-            if name and value and name.group(1) == "workAnswerId":
-                answer_ids.append((value.group(1), tag))
-        for value, tag in answer_ids:
-            nearby = text[max(0, text.find(tag) - 1000):text.find(tag) + len(tag) + 1000]
-            if any(marker in nearby for marker in ("未提交", "草稿", "暂存")):
-                status = 0
-            elif "已提交" in nearby:
-                status = 2
-            else:
-                raise ExamError("作答记录状态无法识别，停止交卷")
-            rows.append({"id": value, "workAnswerId": value, "taskExamRecordId": value,
-                         "status": status, "totalScore": 0.0, "name": "本轮作答"})
-        if not rows and not any(marker in text for marker in ("作答记录", "record-list", "暂无记录", "暂无作答", "暂存", "草稿")):
-            raise ExamError("作答记录页面结构未知，无法确认交卷状态")
+        try:
+            rows = parse_records(response.text)
+        except ExamError:
+            logger.warning("学习通作答记录页认不出：%s", page_shape(response))
+            raise
         self._last_records[str(item["id"])] = rows
         return rows
 
@@ -203,6 +265,9 @@ class CxExamAPI:
         response = self._request("GET", ROOT + "/mooc-ans/api/work", params=params)
         if "教师未创建完成该测验" in response.text:
             raise TaskUnavailableError("教师未创建完成该测验", failure_class="eligibility")
+        if "我的答案" in response.text and "answerwqbid" not in response.text:
+            # A handed-in work opens on its result page, not the answer form; never answer that.
+            raise TaskUnavailableError("这次章节测验已经交过", failure_class="eligibility")
         fields, raw = decode_work_page(response.text)
         if not raw:
             raise TaskUnavailableError("没有读到可作答的章节测验题目", failure_class="adaptation")
@@ -217,12 +282,26 @@ class CxExamAPI:
         task_id = (fields.get("workAnswerId")
                    or next((row.get("workAnswerId") for row in submitted if row.get("workAnswerId")), None)
                    or "cx-work-" + exam_id)
-        self._papers[exam_id].update(item=dict(item, **fields), fields=fields, raw=raw,
+        opened = dict(item, **fields)
+        self._papers[exam_id].update(item=opened, fields=fields, raw=raw,
                                      task_id=task_id, draft=not handed_in,
-                                     known_attempts=max((int(r["id"]) for r in submitted if str(r.get("id", "")).isdigit()), default=0))
+                                     known_attempts=max((int(r["id"]) for r in submitted if str(r.get("id", "")).isdigit()), default=0),
+                                     baseline=self._baseline(opened))
         return {"taskExamRecord": {"id": task_id, "status": 1 if handed_in else 0,
                                     "totalScore": 0.0},
                 "questions": runner_questions(raw)}
+
+    def _baseline(self, item):
+        """The record list right after the page opened (with this attempt's row): what a submit must change."""
+        try:
+            rows = self._records(item) if str(item.get("workAnswerId") or "") else None
+        except ExamServiceError:
+            raise
+        except ExamError:
+            return None  # answering may go on; the pre-submit check reads the list again and stops there
+        if rows is None:
+            return None
+        return {row["times"]: row.get("score") for row in rows if row.get("times") is not None}
 
     def _payload(self, exam_id, records):
         paper = self._papers[str(exam_id)]
@@ -282,15 +361,11 @@ class CxExamAPI:
         return result
 
     def verify_submitted(self, exam_id, result):
-        """Require a new record-list attempt and a readable record-detail page."""
-        before = self._papers[str(exam_id)].get("known_attempts", 0)
+        """Require record-list to show this submit (see submitted_attempt) and a readable record-detail page."""
+        paper = self._papers[str(exam_id)]
         rows = self._records(self._item(exam_id))
-        current = [row for row in rows if str(row.get("workAnswerId")) == str(result)]
-        if not current or str(current[-1].get("status")) != "2":
-            return False
-        numbered = [int(row["id"]) for row in rows if str(row.get("id", "")).isdigit()]
-        latest = max(numbered, default=0)
-        if latest <= before:
+        latest = submitted_attempt(rows, result, paper.get("known_attempts", 0), paper.get("baseline"))
+        if latest is None:
             return False
         current = self._item(exam_id)
         params = {"courseId": current.get("courseId", ""), "classId": _value(current, "clazzId", "classId"),
@@ -306,6 +381,10 @@ class CxExamAPI:
         exam_id = str(item.get("id", "")) if isinstance(item, dict) else str(exam_id)
         if item is None:
             raise ExamError("未知章节测验")
+        if not str(item.get("workAnswerId") or "") and not self._papers.get(str(item["id"]), {}).get("draft"):
+            # Not opened here, so record-list has no attempt to ask about (see _records): the card's own
+            # task-point mark decides — 学习通 drops `"job": true` once the task point counts as done.
+            return "submitted" if card_passed(item) else "not_started"
         rows = self._records(item)
         if any(str(row.get("status")) == "2" for row in rows):
             return "submitted"

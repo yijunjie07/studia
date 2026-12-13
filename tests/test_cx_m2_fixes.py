@@ -11,7 +11,7 @@ from cx.exam_api import CxExamAPI
 from cx.questions import decode_work_page, runner_questions
 from mooc.answer import AnswerRunner, attempt_state
 from tests.test_cx_answer_web import Client
-from tests.test_cx_exam_api import AI, COURSE, ITEM, Client as ExamClient, Response
+from tests.test_cx_exam_api import AI, COURSE, ITEM, OPENED, Client as ExamClient, Response
 from tests.test_cx_questions import WORK_HTML
 from web.server import Studia
 
@@ -70,22 +70,22 @@ class CxM2AdapterTest(unittest.TestCase):
     def test_historical_submission_does_not_turn_current_draft_into_submitted(self):
         client = Client()
         api = CxExamAPI(client)
-        api.register(ITEM)
+        api.register(OPENED)
         client.session.request = lambda *a, **k: SimpleNamespace(
             text="第1次作答 已提交 <input value='88' name='workAnswerId'> 未提交 草稿",
             status_code=200, url="")
         rows = api.records(ITEM["id"])
         current = [row for row in rows if row.get("workAnswerId") == "88"]
         self.assertEqual(current[0]["status"], 0)
-        self.assertEqual(api.completion_status(ITEM), "submitted")
+        self.assertEqual(api.completion_status(OPENED), "submitted")
         client.session.request = lambda *a, **k: SimpleNamespace(
             text="<input value='88' name='workAnswerId'> 未提交 草稿", status_code=200, url="")
-        self.assertEqual(api.completion_status(ITEM), "draft")
+        self.assertEqual(api.completion_status(OPENED), "draft")
 
     def test_record_read_rejects_login_and_unknown_pages(self):
         client = Client()
         api = CxExamAPI(client)
-        api.register(ITEM)
+        api.register(OPENED)
         client.session.request = lambda *a, **k: SimpleNamespace(
             text='<a href="https://passport2.chaoxing.com">登录</a>', status_code=200, url="")
         with self.assertRaises(AuthenticationExpired):
@@ -97,14 +97,14 @@ class CxM2AdapterTest(unittest.TestCase):
     def test_completion_read_never_turns_a_bad_page_into_not_started(self):
         client = Client()
         api = CxExamAPI(client)
-        api.register(ITEM)
+        api.register(OPENED)
         client.session.request = lambda *a, **k: SimpleNamespace(
             text='<a href="https://passport2.chaoxing.com">登录</a>', status_code=200, url="")
         with self.assertRaises(AuthenticationExpired):
-            api.completion_status(ITEM)
+            api.completion_status(OPENED)
         client.session.request = lambda *a, **k: SimpleNamespace(text="<html>未知页面</html>", status_code=200, url="")
         with self.assertRaises(ExamError):
-            api.completion_status(ITEM)
+            api.completion_status(OPENED)
 
 
 class CxM2WebTest(unittest.TestCase):

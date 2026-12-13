@@ -65,6 +65,20 @@ class UnitsTest(unittest.TestCase):
         self.assertNotIn("w1", [u["id"] for u in units])
         self.assertEqual(next(u for u in units if u["id"] == "d1")["state"], "done")
 
+    def test_pictures_in_the_chapter_text_are_not_task_points(self):
+        # 2026-12-12 (形势与政策): mind-map pictures came back as 13 「未适配资源类型」 findings.
+        client = Client()
+        client.cards["8001"] = ({"knowledgeid": "8001"}, [
+            {"aid": 1, "jobid": "1765", "begins": 0, "ends": 0, "mid": "m", "otherInfo": "o",
+             "property": {"module": "insertimage", "name": "专题一.png", "objectid": "obj", "size": 1}},
+            {"type": "document", "jobid": "d1", "job": True, "property": {"name": "讲义"}},
+        ])
+        handler = CxHandler(client)
+        units = handler.course_units({"courseId": "1", "clazzId": "2"})[0]["units"]
+        self.assertNotIn("1765", [u["id"] for u in units])
+        self.assertIn("d1", [u["id"] for u in units])
+        self.assertFalse([f for f in handler.findings if "专题一" in str(f)])
+
     def test_course_id_needs_both_parts(self):
         self.assertEqual(course_id({"courseId": 1, "clazzId": 2}), "1:2")
         self.assertEqual(course_id({"courseId": "1"}), "1")

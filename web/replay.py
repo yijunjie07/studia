@@ -91,6 +91,8 @@ def replay_unit(capture):
             # Chapter quizzes belong to the answering task, not study progress.
             return True, "章节测验（由答题处理）"
         state = card_state(data if isinstance(data, dict) else {})
+        if state == "excluded":
+            return True, "不是任务点"
         if state == "unknown":
             return False, "还不支持这种任务点"
         if state == "skipped":
