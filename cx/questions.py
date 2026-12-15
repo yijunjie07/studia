@@ -57,6 +57,24 @@ def _html(node):
     return "<%s%s>%s</%s>" % (node.tag, attrs, content, node.tag)
 
 
+def _has_secret_class(node):
+    if not isinstance(node, _Node):
+        return False
+    if "font-cxsecret" in node.classes:
+        return True
+    return any(_has_secret_class(child) for child in node.children)
+
+
+def _single_questions(node, inherited=False):
+    if not isinstance(node, _Node):
+        return
+    in_secret = inherited or "font-cxsecret" in node.classes
+    if node.tag == "div" and "singleQuesId" in node.classes:
+        yield node, in_secret
+    for child in node.children:
+        yield from _single_questions(child, in_secret)
+
+
 def decode_work_page(page: str):
     """Return (write-safe hidden fields, raw questions) from getWorkThird HTML."""
     root = _tree(page or "")
@@ -67,8 +85,9 @@ def decode_work_page(page: str):
             fields[name] = node.attrs.get("value", "")
     encrypted = 'id="cxSecretStyle"' in (page or "") or "font-cxsecret" in (page or "")
     font = _secret_font(page) if encrypted else None
+    any_secret_class = _has_secret_class(root) if encrypted else False
     questions = []
-    for node in _children(root, "div", "singleQuesId"):
+    for node, ancestor_secret in _single_questions(root):
         qid = str(node.attrs.get("data") or node.attrs.get("id") or "").strip()
         timu = next(_children(node, "div", "TiMu"), None)
         if not qid or timu is None:
@@ -82,10 +101,19 @@ def decode_work_page(page: str):
         title = clean_html_text(title_node.text() if title_node is not None else timu.text())
         raw_html = _html(title_node) if title_node is not None else _html(timu)
         items = list(_children(node, "li"))
-        options, lettered = zip(*[_option(li, i, font) for i, li in enumerate(items)]) if items else ((), ())
+        # When the secret font is decoded, scope it to elements that actually carry (or inherit)
+        # font-cxsecret so unencrypted questions on the same page don't get plain chars rewritten.
+        title_secret = encrypted and (font is None or ancestor_secret or not any_secret_class
+                                      or _has_secret_class(title_node if title_node is not None else timu))
+        opt_secrets = [encrypted and (font is None or ancestor_secret or not any_secret_class
+                                      or _has_secret_class(li))
+                       for li in items]
+        options, lettered = zip(*[_option(li, i, font if secret else None)
+                                  for i, (li, secret) in enumerate(zip(items, opt_secrets))]) if items else ((), ())
         if not all(lettered) or len({o["label"] for o in options}) != len(options):
             # Not one distinct letter each: a leading letter is option text ("X 射线"), not its label.
-            options = [_option(li, i, font, lettered=False)[0] for i, li in enumerate(items)]
+            options = [_option(li, i, font if secret else None, lettered=False)[0]
+                       for i, (li, secret) in enumerate(zip(items, opt_secrets))]
         else:
             # The page may shuffle them; in letter order the AI's A is the platform's A, and an option
             # such as "A和B都对" still points at the right ones.
@@ -93,16 +121,18 @@ def decode_work_page(page: str):
         options = list(options)
         question = {"id": qid, "cxQuestionId": qid, "typeId": type_id,
                     "title": title, "raw_html": raw_html, "options": options, "error": ""}
-        if encrypted:
+        if encrypted and (font is None or title_secret or any(opt_secrets)):
             # raw_html keeps what the page sent; title and options become what the page shows.
-            sent = title + "".join(clean_html_text(unescape(li.attrs.get("aria-label", "")) or li.text())
-                                   for li in items)
+            sent = ((title if title_secret else "")
+                    + "".join(clean_html_text(unescape(li.attrs.get("aria-label", "")) or li.text())
+                              for li, secret in zip(items, opt_secrets) if secret))
             unreadable = font.unreadable(sent) if font is not None else ""
             if font is None or unreadable:
                 question["error"] = FONT_ERROR
                 question["cxFont"] = {"unreadable": unreadable}
             else:
-                question["title"] = font.decode(title)
+                if title_secret:
+                    question["title"] = font.decode(title)
                 question["cxFont"] = {"decoded": sum(ch in font.chars for ch in sent)}
         questions.append(question)
     return fields, questions
