@@ -236,7 +236,8 @@ class CxExamAPI:
             self._last_records[str(item["id"])] = []
             return []
         params = {"courseId": item.get("courseId", ""), "classId": _value(item, "clazzId", "classId"),
-                  "workId": item.get("workId", ""), "workAnswerId": item.get("workAnswerId", ""),
+                  "workId": _value(item, "workId", "workRelationId"),
+                  "workAnswerId": item.get("workAnswerId", ""),
                   "cpi": item.get("cpi", ""), "api": "1", "mooc2": "1", "ut": "s"}
         response = self._request("GET", ROOT + "/mooc-ans/work/record-list", params=params)
         try:
@@ -285,8 +286,10 @@ class CxExamAPI:
         elif secret:
             logger.info("学习通章节测验字体加密：%d 题按思源黑体还原了 %d 个字", len(raw),
                         sum(font["decoded"] for font in secret))
-        # Keep the form's own IDs/answerwqbid when supplied; only fill the two documented fallbacks.
-        fields.setdefault("workId", item.get("workId", ""))
+        # Keep the form's own IDs/answerwqbid when supplied; only fill the documented fallbacks.
+        # Record lookup follows docs/CHAOXING.md §1.3: form workId → workRelationId → card workId.
+        form_work_id = _value(fields, "workId", "workRelationId")
+        fields.setdefault("workId", form_work_id or item.get("workId", ""))
         fields.setdefault("workAnswerId", fields.get("workAnswerId", ""))
         fields.setdefault("answerwqbid", "".join(str(q["id"]) + "," for q in raw))
         submitted = self._last_records.get(exam_id, [])
@@ -297,6 +300,7 @@ class CxExamAPI:
                    or next((row.get("workAnswerId") for row in submitted if row.get("workAnswerId")), None)
                    or "cx-work-" + exam_id)
         opened = dict(item, **fields)
+        opened["workId"] = form_work_id or item.get("workId", "")
         self._papers[exam_id].update(item=opened, fields=fields, raw=raw,
                                      task_id=task_id, draft=not handed_in,
                                      known_attempts=max((int(r["id"]) for r in submitted if str(r.get("id", "")).isdigit()), default=0),
@@ -383,7 +387,8 @@ class CxExamAPI:
             return False
         current = self._item(exam_id)
         params = {"courseId": current.get("courseId", ""), "classId": _value(current, "clazzId", "classId"),
-                  "workId": current.get("workId", ""), "workAnswerId": current.get("workAnswerId", ""),
+                  "workId": _value(current, "workId", "workRelationId"),
+                  "workAnswerId": current.get("workAnswerId", ""),
                   "times": str(latest), "cpi": current.get("cpi", ""), "ut": "s",
                   "isdisplaytable": "0", "firstHeader": "2", "isWork": "false",
                   "workSystem": "0", "api": "1", "archive": "false", "mooc2": "1"}

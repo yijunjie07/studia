@@ -32,6 +32,7 @@ MIN_GAP = 0.0010
 HAN = ((0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF))
 
 _STYLE = re.compile(r"<style\b[^>]*\bid\s*=\s*['\"]?cxSecretStyle\b[^>]*>(.*?)</style>", re.I | re.S)
+_ANY_STYLE = re.compile(r"<style\b[^>]*>(.*?)</style>", re.I | re.S)
 _BASE64 = re.compile(r"base64,([A-Za-z0-9+/=\s]+)")
 _lock = threading.Lock()
 _reference = None
@@ -130,9 +131,14 @@ class SecretFont:
 
 
 def page_font(page):
-    """The TrueType bytes in the page's style#cxSecretStyle, or None."""
-    style = _STYLE.search(page or "")
-    match = _BASE64.search(style.group(1)) if style else None
+    """The TrueType bytes in the page's style#cxSecretStyle (or a font-cxsecret <style>), or None."""
+    text = page or ""
+    style = _STYLE.search(text)
+    block = style.group(1) if style else next(
+        (m.group(1) for m in _ANY_STYLE.finditer(text) if "font-cxsecret" in m.group(1)),
+        None,
+    )
+    match = _BASE64.search(block) if block else None
     if not match:
         return None
     try:

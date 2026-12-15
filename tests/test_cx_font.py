@@ -85,10 +85,32 @@ class CxFontTest(unittest.TestCase):
 
     def test_font_is_read_from_the_style_only(self):
         self.assertEqual(page_font(page(Q1)), FONT)
+        no_id_style = STYLE.replace(' id="cxSecretStyle"', ' type="text/css"') % base64.b64encode(FONT).decode()
+        self.assertEqual(page_font(no_id_style), FONT)
+        self.assertIsNone(page_font("<style>@font-face{font-family:'other';src:url('data:x;base64,AAAA')}</style>"))
         self.assertIsNone(page_font("<p>base64,AAAA</p>"))
         font = read_font(FONT)
         self.assertEqual(font.decode("憺憽"), "人民")
         self.assertEqual(font.unknown, {"戀"})
+
+    def test_plain_question_on_encrypted_page_is_not_rewritten(self):
+        # 形势与政策 (2026-12-13): Q1-11 encrypted, Q12-30 plain. Plain questions without font-cxsecret
+        # must keep chars like 宪/忆/戀 as written instead of mapping them through the secret font.
+        plain_q = ('<div class="singleQuesId" data="405725999"><div class="TiMu" data="0">'
+                   '<div class="Zy_TItle clearfix"><i class="fl">12</i>'
+                   '<div class="clearfix fontLabel"><span class="newZy_TItle">【单选题】</span>'
+                   '<p>回顾宪法与回忆中的戀字。</p></div></div></div>'
+                   '<ul class="Zy_ulTop">'
+                   '<li aria-label="A 回忆宪法选择"><span>A</span><a>回忆宪法</a></li>'
+                   '<li aria-label="B 保持原样选择"><span>B</span><a>保持原样</a></li>'
+                   '</ul></div>')
+        _, raw = decode_work_page(page(Q1, plain_q))
+        self.assertEqual(raw[0]["error"], "")
+        self.assertIn("毛泽东", raw[0]["title"])
+        self.assertEqual(raw[1]["error"], "")
+        self.assertEqual(raw[1]["title"], "12 【单选题】 回顾宪法与回忆中的戀字。")
+        self.assertEqual([o["text"] for o in raw[1]["options"]], ["回忆宪法", "保持原样"])
+        self.assertNotIn("cxFont", raw[1])
 
     def test_ai_is_given_the_plain_question_and_the_platform_its_letters(self):
         client = Client()

@@ -223,6 +223,36 @@ class CxExamTest(unittest.TestCase):
         report = self.run_paper(True)
         self.assertEqual(report["status"], "submission_unknown")
 
+    def test_record_reads_use_form_work_relation_id_when_work_id_absent_or_empty(self):
+        detail_reads = []
+        original = self.client.session.request
+        def request(method, url, **kwargs):
+            if url.endswith("/work/record-detail"):
+                detail_reads.append(dict(kwargs.get("params") or {}))
+            return original(method, url, **kwargs)
+        self.client.session.request = request
+        for idx, snippet in enumerate(('<input name="workRelationId" value="48712345">',
+                                       '<input name="workId" value=""><input name="workRelationId" value="48712345">')):
+            with self.subTest(snippet=snippet):
+                self.client.session.record_reads.clear()
+                detail_reads.clear()
+                self.client.session.work = (WORK_HTML.replace('<input name="workId" value="9001">', snippet)
+                                            .replace("</form>", '<input name="workAnswerId" value="88"></form>'))
+                self.client.session.records = [
+                    "作答记录 暂无记录",
+                    "草稿",
+                    "第1次作答 <input name='workAnswerId' value='88'> 已提交",
+                ]
+                eid = "work-hex-%d" % idx
+                hex_item = dict(ITEM, id=eid, workId="3d6da5e1c992453bb433d1423d601e3c", originJobId=eid)
+                self.api.register(hex_item)
+                runner = AnswerRunner(self.api, AI(), output_dir=self.temp.name, auto_submit=True, max_workers=1)
+                report = runner.run_paper(COURSE, hex_item, 1)
+                self.assertEqual(report["status"], "submitted")
+                self.assertTrue(self.client.session.record_reads)
+                self.assertTrue(all(r["workId"] == "48712345" for r in self.client.session.record_reads))
+                self.assertEqual([r["workId"] for r in detail_reads], ["48712345"])
+
 
 if __name__ == "__main__":
     unittest.main()
