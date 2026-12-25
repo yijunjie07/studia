@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -14,7 +15,7 @@ from core.auth import PlatformUnavailable
 from core.exam_errors import ExamError, TaskUnavailableError
 from core.task_capabilities import task_availability
 from mooc.memory import learn
-from mooc.answer import attempt_state
+from mooc.answer import AnswerRunner, attempt_state
 from web.replay import replay_unit
 from web.sandbox import icve_course, study_nodes
 from zjy.api import ZjyApi, encrypt_param
@@ -176,6 +177,11 @@ class ExamTest(unittest.TestCase):
         self.api.session.request.side_effect = self.serve
         self.records, self.items, self.calls, self.body = [], [], [], None
         self.makes = [{"id": "real", "status": 1}]
+        self.beat_reply = {"code": 200, "data": {"time": 100}}
+        self.exam = {"name": "期末", "duration": "60", "surplusSecond": 3000, "signId": "a+b", "groupId": "g", "optionDisorder": 1,
+                     "taskExamRecord": {"id": "real", "status": 0},
+                     "questions": [QUESTION, {"id": "q2", "typeId": 11, "title": "读", "questionSubList": [
+                         {"id": "s1", "typeId": 6, "title": "谈谈", "knowledgePointsId": "kp2"}]}]}
         patcher = patch("zjy.exam_api.time.sleep")
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -188,7 +194,16 @@ class ExamTest(unittest.TestCase):
         if path == "/spoc/exam/record/list":
             return reply({"code": 200, "total": len(self.records), "rows": list(self.records)})
         if path == "/spoc/exam/paper":
+            self.assertEqual((kwargs["params"]["classId"], kwargs["params"]["device"]), ("k", "1"))
             return reply({"name": "作业", "duration": "0", "questions": [QUESTION, {"id": "q2", "typeId": 6, "title": "谈谈"}]})
+        if path == "/spoc/exam/loadExamPaper":
+            self.assertEqual(kwargs["json"], {"device": "1", "id": "e", "resitId": None, "classId": "k"})
+            return reply({"code": 200, "data": self.exam})
+        if path == "/spoc/exam/record/saveInfo":
+            return reply({"code": 200, "data": {"id": "made"}})
+        if path == "/spoc/exam/record/updateExamTime":
+            self.beat = kwargs["json"]
+            return reply(self.beat_reply)
         if (method, path) == ("POST", "/spoc/exam/record"):
             self.body = json.loads(unquote(base64.b64decode(kwargs["data"]).decode()))
             self.records.extend(self.makes)
@@ -203,12 +218,80 @@ class ExamTest(unittest.TestCase):
                             "questionSettingMethod": "1", "status": None}, **item)]
         return self.api.catalog(COURSE, category)[0]
 
-    def test_exams_are_listed_but_never_opened(self):
+    def hand_in(self, paper):
+        self.api.submit({"examId": "e", "categoryId": 2, "courseId": "c", "courseInfoId": "ci", "examTime": 30,
+                         "id": paper["taskExamRecord"]["id"], "examName": "期末", "taskExamProblemRecordList": [
+                             {"questionNo": 0, "paperId": "q1", "answer": "1", "optionSort": "[]"},
+                             {"questionNo": "[1, 0]", "paperId": "q2", "paperSubId": "s1", "answer": "好"}]})
+
+    def test_an_exam_goes_in_under_its_own_record_and_signature(self):
         item = self.listed(2)
-        self.assertFalse(task_availability(item, 2).available)
+        self.assertTrue(task_availability(item, 2).available)
+        self.assertTrue(item["_start"])
+        paper = self.api.paper("e")
+        self.assertEqual((paper["taskExamRecord"]["id"], paper["surplusSecond"]), ("real", 3000))
+        self.hand_in(paper)
+        self.assertEqual({k: self.body[k] for k in ("id", "sid", "groupId", "classId", "categoryId", "isAuto", "device")},
+                         {"id": "real", "sid": "a+b", "groupId": "g", "classId": "k", "categoryId": 2, "isAuto": 0, "device": "1"})
+        self.assertEqual(self.body["examTime"], 60 * 60 - 3000 + 30)  # what was used before it was opened here counts
+        self.assertEqual(self.body["taskExamProblemRecordList"], [
+            {"answer": "1", "paperId": "q1", "knowledgePointsId": "kp", "questionNo": 1, "typeId": "1", "optionSort": "[]"},
+            {"answer": "好", "paperId": "q2", "paperSubId": "s1", "knowledgePointsId": "kp2", "questionNo": 2, "typeId": "6",
+             "fileInfo": "[]"}])
+        self.assertTrue(self.api.verify_submitted("e", "real"))
+
+    def test_the_shared_runner_takes_an_exam_from_opening_to_confirmed(self):
+        item = self.listed(2)
+        self.exam["questions"] = [QUESTION, {"id": "q3", "typeId": "3", "title": "对吗"}]
+        ai = Mock()
+        ai.config.model = "m"
+        ai.answer.side_effect = lambda q: {"answer": True if q["type"] == "判断题" else "B", "confidence": 1, "explanation": ""}
+        with tempfile.TemporaryDirectory() as directory:
+            report = AnswerRunner(self.api, ai, output_dir=directory, auto_submit=True).run_paper(dict(COURSE, id="ci"), item, 2)
+        self.assertEqual(report["status"], "submitted", report.get("message"))
+        self.assertEqual([(r["questionNo"], r["answer"]) for r in self.body["taskExamProblemRecordList"]], [(1, "1"), (2, "1")])
+        self.assertEqual(sum(path == "/spoc/exam/loadExamPaper" for _, path in self.calls), 1)
+
+    def test_an_exam_left_open_goes_on_and_a_handed_in_one_does_not(self):
+        self.listed(2)
+        self.records = [{"id": "real", "status": 0}]
+        self.assertEqual(self.api.paper("e")["taskExamRecord"]["id"], "real")
+        self.exam["taskExamRecord"]["status"] = 1
         with self.assertRaises(TaskUnavailableError):
             self.api.paper("e")
-        self.assertNotIn(("GET", "/spoc/exam/paper"), self.calls)
+        self.calls.clear()
+        self.records = [{"id": "real", "status": 2}]
+        with self.assertRaises(TaskUnavailableError):
+            self.api.paper("e")
+        self.assertNotIn(("POST", "/spoc/exam/loadExamPaper"), self.calls)
+
+    def test_an_exam_without_a_record_gets_one(self):
+        self.listed(2)
+        self.exam.update(taskExamRecord=None, surplusSecond=None)
+        paper = self.api.paper("e")
+        self.assertEqual((paper["taskExamRecord"]["id"], paper["surplusSecond"]), ("made", None))
+
+    def test_the_exam_clock_is_reported_and_only_a_real_end_stops_it(self):
+        self.listed(2)
+        self.api.paper("e")
+        self.api.heartbeat(dict(COURSE, id="ci"), "e", "real", 10)
+        self.assertEqual((self.beat["taskId"], self.beat["examTime"], self.beat["sid"]), ("real", 10, "a%2Bb"))
+        self.beat_reply = {"code": 500, "msg": "内部服务器错误"}
+        self.api.heartbeat(dict(COURSE, id="ci"), "e", "real", 10)
+        self.beat_reply = {"code": 500, "msg": "您已在另一台设备作答"}
+        with self.assertRaises(ExamError):
+            self.api.heartbeat(dict(COURSE, id="ci"), "e", "real", 10)
+
+    def test_a_paper_that_is_over_says_so_instead_of_sending_people_to_the_platform(self):
+        over = {"startTime": "2026-12-01 08:00:00", "endTime": "2026-12-02 08:00:00"}
+        for category, extra in ((2, {}), (2, {"typeId": "2"}), (1, {"typeId": "3"}), (1, {"questionSettingMethod": "3"})):
+            self.assertEqual(task_availability(self.listed(category, **dict(over, **extra)), category).label, "已截止")
+        self.assertEqual(task_availability(self.listed(1, typeId="3"), 1).label, "暂不支持")
+
+    def test_the_list_itself_tells_what_was_handed_in(self):
+        for status in (1, 2):
+            self.assertTrue(self.listed(2, status=status)["_handed_in"])
+        self.assertNotIn("_handed_in", self.listed(2))
 
     def test_only_question_bank_papers_are_offered(self):
         self.assertTrue(task_availability(self.listed(), 1).available)

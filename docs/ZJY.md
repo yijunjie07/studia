@@ -10,8 +10,8 @@
 | --- | --- |
 | 课件：视频、音频、文档、图片、链接、知识点讲解 | 自动学习，学完回查一次，没到 100% 记为失败 |
 | 题库组卷的作业、测验 | AI 答题（取卷、交卷未实测） |
-| 考试 | 只列出，不打开，请在平台完成 |
-| 登分、数字教材、文档作业 | 只列出 |
+| 题库组卷的考试 | AI 作答并交卷（未实测）。打开就开始计时，所以不能「仅生成答案」，也不会自动勾选 |
+| 登分、附件、数字教材、文档作业和考试 | 只列出 |
 | 快速课（`isCriteria=0`） | 没有课件目录，只能答题 |
 | 课堂讨论 | 不支持 |
 
@@ -25,8 +25,14 @@
   - 进度按 `actualNum / totalNum` 算；学习时长每次上报最多计 5 秒。
   - 知识点讲解按附件逐个上报，多带 `resourceId` 和 `resourceTotalNum`。
 - **时长和页数**：目录里没有，要读 `https://urc.icve.com.cn/stage-api/{url}/status` 的 `args.duration`、`args.page_count`。读不到就报错，不猜。
-- **取卷**：`GET /spoc/exam/paper`，直接返回试卷对象，没有 `code` / `data` 外壳。
-- **交卷**：`POST /spoc/exam/record`，请求体是 `btoa(encodeURIComponent(JSON))`。作答记录由平台在交卷时生成，所以交卷前用一个本地临时 ID，交卷后按「多出来的那条记录」确认。已有记录或草稿的不再打开。
+- **作业取卷**：`GET /spoc/exam/paper`（`id`、`classId`、`groupId`、`device=1`），直接返回试卷对象，没有 `code` / `data` 外壳。
+- **作业交卷**：`POST /spoc/exam/record`，请求体是 `btoa(encodeURIComponent(JSON))`，题号从 0 起。作答记录由平台在交卷时生成，所以交卷前用一个本地临时 ID，交卷后按「多出来的那条记录」确认。已有记录或草稿的不再打开。
+- **考试**（官网 `/spoctest` 页，`chunk-4dd0f475`）：
+  1. `POST /spoc/exam/loadExamPaper`（`device`、`id`、`resitId`、`classId`）取卷。平台同时建好作答记录、开始计时，并给出设备签名 `signId`；没交的考试再取一次会接着做。没有计时的考试可能不带记录，要用 `/spoc/exam/record/saveInfo` 补建。
+  2. 每 10 秒 `POST /spoc/exam/record/updateExamTime`。只有「已交卷」「另一台设备」「接口传参异常」才停。
+  3. 交卷同作业的接口和编码，但要带记录 `id` 和签名 `sid`，题号从 1 起，每题带 `typeId`。
+- **列表**：`status` 1、2 是已交。考试结束后平台仍会列出，要自己按 `endTime` 判断。
+- 官网学习端的脚本要从 `/study/v2/` 下当前路由指向的文件里读；同名页面有旧版（`/test`、`/awaitexam`），流程不一样。
 
 ## 代码
 

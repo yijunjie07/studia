@@ -60,11 +60,16 @@ def task_availability(item, category, *, now=None):
     comparisons additionally catch tasks expiring while waiting in a queue.
     Naive platform timestamps are Beijing time, regardless of host timezone.
     """
+    timing = _timing(item, now)
+    closed = timing if timing and timing.label == "已截止" else None
+    # Over is over: "do it on the platform" would send people to a paper nobody can open any more.
     if is_attachment_task(item, category):
-        return TaskAvailability(False, "暂不支持", "附件作业请在平台完成。", failure_class="adaptation")
+        return closed or TaskAvailability(False, "暂不支持", "附件作业请在平台完成。", failure_class="adaptation")
     unavailable = item.get("_unavailable")
     if unavailable:
         label = unavailable[0]
+        if closed and label == "暂不支持":
+            return closed
         return TaskAvailability(
             False,
             label,
@@ -73,6 +78,11 @@ def task_availability(item, category, *, now=None):
         )
     if str(item.get("answerCount")) == "-1":  # the catalog's "no attempt left", for every category
         return TaskAvailability(False, "次数用完", "答题次数已用完。", failure_class="eligibility")
+    return timing or TaskAvailability(True)
+
+
+def _timing(item, now):
+    """Why the paper's own dates keep it shut, or None while it is open."""
     server_label = {"-1": "未开始", "-2": "已截止"}.get(str(item.get("status")))
     if server_label:
         return TaskAvailability(
@@ -94,7 +104,7 @@ def task_availability(item, category, *, now=None):
         return TaskAvailability(False, "未开始", "未开始；" + task_time_hint(item), failure_class="eligibility")
     if end and now > end:
         return TaskAvailability(False, "已截止", "已截止；" + task_time_hint(item), failure_class="eligibility")
-    return TaskAvailability(True)
+    return None
 
 
 def is_attachment_task(item, category):
