@@ -87,7 +87,7 @@ def course_features(pid, row, shares=None):
     (zhs.api.course_offers)."""
     spec = PLATFORMS[pid]
     offers = course_offers(row, shares) if pid == "zhs" else {"review": False, "qa": False}
-    return {"study": not (site_of(row) == "zjy" and is_fast(row)),
+    return {"study": not (site_of(row) == "zjy" and (is_fast(row) or row.get("_bare"))),
             "answer": bool(spec["answer"]),
             "review": bool(spec["review"]) and offers["review"],
             "qa": bool(spec.get("qa")) and offers["qa"]}

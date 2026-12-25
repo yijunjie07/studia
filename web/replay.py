@@ -76,7 +76,7 @@ def replay_unit(capture):
     if parser == "zjy.unit":
         from zjy.rules import resolve_zjy_rule
 
-        rule = resolve_zjy_rule(data.get("fileType"))
+        rule = resolve_zjy_rule(data.get("fileType"), data.get("fileUrl"))
         return rule.known, rule.label
     if parser == "zhs.ai_unit":
         from zhs.rules import resolve_zhs_ai_rule

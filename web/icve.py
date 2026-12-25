@@ -13,7 +13,7 @@ from mooc.exam_api import ExamAPI
 from mooc.main import AIMoocHandler, course_units as mooc_units
 from zjy.api import ZjyApi
 from zjy.exam_api import ZjyExamAPI
-from zjy.main import ZjyHandler, course_units as zjy_units
+from zjy.main import ZjyHandler, course_units as zjy_units, mark_bare
 from zyk.api import ZykApi
 from zyk.exam_api import ZykExamAPI
 from zyk.main import ZykHandler, course_units as zyk_units
@@ -122,7 +122,10 @@ class IcveApi:
                 rows = rows.get("rows") if isinstance(rows, dict) else None
                 if not isinstance(rows, list):
                     raise PlatformUnavailable("课程列表读取失败，请稍后重试")
-                return [dict(row, _site=site) for row in rows]
+                rows = [dict(row, _site=site) for row in rows]
+                if site == "zjy":
+                    mark_bare(self.site(site), rows)
+                return rows
             except Exception as exc:
                 return exc
 

@@ -12,7 +12,7 @@ import { examCode, repaint, startJob } from "./jobs.js";
 // A course's cover is its own answer sheet: one cell per unit, estimated from the progress until the units arrive.
 function coverHtml(p, c) {
   const units = (unitsOf(key(p.id, c.id)) || []).flatMap((ch) => ch.units).map((u) => u.state);
-  const cells = units.length ? units : Array.from({ length: 40 }, (_, i) => (i < Math.round((Number(c.progress) || 0) * 0.4) ? "done" : "queued"));
+  const cells = units.length ? units : c.bare ? [] : Array.from({ length: 40 }, (_, i) => (i < Math.round((Number(c.progress) || 0) * 0.4) ? "done" : "queued"));
   return `<span class="cover" aria-hidden="true">${cells.slice(0, 72).map((x) => `<i class="cell ${x}"></i>`).join("")}</span>`;
 }
 
@@ -24,8 +24,7 @@ function studyActions(p, c) {
     : ["zyk", "zjy"].includes(c.kind) ? "完成文档、课件、音频和视频"
     : p.id === "cx" ? "学完任务点"
     : "学完课件和视频，自动讨论和评价";
-  // 职教云: the teacher put no courseware in this course.
-  const none = c.kind === "zjy" && unitsOf(key(p.id, c.id))?.length === 0;
+  const none = c.bare || (c.kind === "zjy" && unitsOf(key(p.id, c.id))?.length === 0);
   return [...(p.features?.study === false || f.study === false || none ? [] : [["study", ICON.play, "自动学习", study]]),
     ...(f.review ? [["review", ICON.repeat, "每日复习", "每天重看 30 分钟"]] : [])];
 }

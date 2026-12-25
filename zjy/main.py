@@ -14,7 +14,7 @@ from core.observability.redact import snapshot
 from core.reporting import Reporter
 from core.study import check_study_response, run_resources
 from core.util import parse_duration
-from zjy.rules import CONTAINERS, file_of, file_total, is_done, resolve_zjy_rule
+from zjy.rules import CONTAINERS, file_of, file_total, is_done, opens_at, resolve_zjy_rule
 
 _logger = Logger(__name__).get_log()
 MAX_LEVEL = 5  # 父节点 1、子节点 2、课件 3; deeper than any course seen, and an end to a directory that loops
@@ -28,12 +28,29 @@ def is_fast(course: Dict[str, Any]) -> bool:
     return str(course.get("isCriteria")) == "0"
 
 
-def _leaves(nodes):
+def mark_bare(client, rows) -> None:
+    """Flag the courses with no courseware at all, so they do not read as 0 % learned. Only those the platform puts at
+    0 are asked about, one request each; a course that cannot be read is left as it is."""
+    def look(row):
+        try:
+            row["_bare"] = is_fast(row) or not client.study_nodes(row)
+        except AuthenticationExpired:
+            raise
+        except Exception as exc:
+            _logger.info("职教云 · 课程「%s」有没有课件没查到：%s", row.get("courseName") or "未知课程", exc)
+
+    with ThreadPoolExecutor(INTERACTIVE_WORKERS) as pool:
+        list(pool.map(look, [row for row in rows if not row.get("studySpeed")]))
+
+
+def _leaves(nodes, opens=""):
+    """The courseware under these nodes; one in a chapter still to open carries `_opens`, the time it does."""
     for node in nodes or ():
+        later = max(opens, opens_at(node))
         if node.get("children"):
-            yield from _leaves(node["children"])
+            yield from _leaves(node["children"], later)
         elif node.get("fileType") not in CONTAINERS:
-            yield node
+            yield dict(node, _opens=later) if later else node
 
 
 def _unread(nodes):
@@ -68,7 +85,7 @@ def course_units(client, course):
         units = []
         for node in _leaves([chapter]):
             kind = node.get("fileType") or ""
-            rule = resolve_zjy_rule(kind)
+            rule = resolve_zjy_rule(kind, node.get("fileUrl"))
             if rule.action == "answered":
                 continue
             if not rule.known and kind not in unknown:
@@ -76,8 +93,10 @@ def course_units(client, course):
                 _logger.warning("职教云 · 课程「%s」发现未适配学习单元类型「%s」· 节点「%s」· 原始字段：%s",
                                 course.get("courseName") or "未知课程", kind, node.get("name") or "资源",
                                 summarize_fields(node, keys=FIELDS))
-            units.append({"id": str(node.get("id")), "name": node.get("name") or "资源", "kind": kind or "资源",
-                          "state": "done" if is_done(node) else "queued"})
+            note = node["_opens"][:16] + " 开放" if node.get("_opens") else rule.label if rule.action == "unsupported" else ""
+            units.append(dict({"id": str(node.get("id")), "name": node.get("name") or "资源", "kind": kind or "资源",
+                               "state": "done" if is_done(node) else "skipped" if note else "queued"},
+                              **({"note": note} if note else {})))
         if units:
             chapters.append({"name": chapter.get("name") or "未命名章节", "units": units})
     return chapters
@@ -137,8 +156,11 @@ class ZjyHandler:
         if self.cancel_event.is_set():
             return "cancelled"
         name, kind = node.get("name") or "资源", node.get("fileType") or ""
-        rule = resolve_zjy_rule(kind)
+        rule = resolve_zjy_rule(kind, node.get("fileUrl"))
         if rule.action != "study" or is_done(node):
+            return "skipped"
+        if node.get("_opens"):
+            self.logging.info("职教云 · 课程「%s」·「%s」%s 才开放，跳过", self._current_course_name, name, node["_opens"])
             return "skipped"
         self.progress.detail(name)
         if not rule.known:
