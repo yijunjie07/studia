@@ -176,6 +176,18 @@ class IcveTest(unittest.TestCase):
             self.app.start_job({"platform": "mooc", "type": "study", "course": course["id"]})
         self.assertEqual(caught.exception.status, 400)
 
+    def test_a_school_exam_is_never_opened_just_for_a_look(self):
+        self.sign_in()
+        course = self.app.courses.list("mooc")["courses"][-1]["id"]
+        exam = {"id": "e", "name": "期末", "_start": True}
+        row = self.app.platforms["mooc"].rows[-1]
+        self.app._ai = Mock()
+        with patch.object(self.app, "_selected", return_value=[(row, exam, 2)]):
+            with self.assertRaises(HttpError) as caught:
+                self.app.start_job({"platform": "mooc", "type": "answer", "course": course, "tasks": ["e"]})
+        self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(self.app.jobs, {})
+
     def test_two_offerings_of_one_school_course_stay_apart(self):
         rows = [dict(ROWS["zjy"], _site="zjy"), dict(ROWS["zjy"], _site="zjy", courseInfoId="i4")]
         self.assertEqual([_course_id("mooc", row) for row in rows], ["zjy-i3", "zjy-i4"])

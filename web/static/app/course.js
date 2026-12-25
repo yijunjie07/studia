@@ -24,7 +24,9 @@ function studyActions(p, c) {
     : ["zyk", "zjy"].includes(c.kind) ? "完成文档、课件、音频和视频"
     : p.id === "cx" ? "学完任务点"
     : "学完课件和视频，自动讨论和评价";
-  return [...(p.features?.study === false || f.study === false ? [] : [["study", ICON.play, "自动学习", study]]),
+  // 职教云: the teacher put no courseware in this course.
+  const none = c.kind === "zjy" && unitsOf(key(p.id, c.id))?.length === 0;
+  return [...(p.features?.study === false || f.study === false || none ? [] : [["study", ICON.play, "自动学习", study]]),
     ...(f.review ? [["review", ICON.repeat, "每日复习", "每天重看 30 分钟"]] : [])];
 }
 // "#/course/p/c/<tab>": the Q&A tab only exists on courses whose assessment counts it.
@@ -221,7 +223,7 @@ function renderCourse(p, c, tab, full = false) {
         : sheet || !x.available ? ""
         : x.redo_left != null ? `<span class="pill blue">可重做 · 剩 ${esc(x.redo_left)} 次</span>`
         : x.redo ? '<span class="pill blue">可重做</span>'
-        : x.start ? '<span class="pill blue">输验证码开考</span>'
+        : x.start && !x.done ? `<span class="pill blue">${x.captcha ? "输验证码开考" : "打开就计时"}</span>`
         : x.done ? `<span class="pill">已提交</span>` : "";
       const note = x.reason || (x.available ? x.status : "");
       return `<button class="paper ${on ? "on" : ""} ${r?.state === "running" ? "now" : ""} ${x.available && !(sheet && !r) ? "" : "off"}" data-key="${esc(x.id)}" data-paper="${esc(x.id)}">

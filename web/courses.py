@@ -46,10 +46,10 @@ def _mooc_catalog(client, row):
         listed = [(row, item, category) for category, items
                   in zip(categories, pool.map(lambda category: api.catalog(row, category), categories)) for item in items]
         open_ids = list(dict.fromkeys(paper_exam_id(item) for _, item, category in listed
-                                      if task_availability(item, category).available))
+                                      if task_availability(item, category).available and not item.get("_handed_in")))
         statuses = dict(zip(open_ids, pool.map(status, open_ids)))
     # Papers not checked (closed, attempts used up) still count as handed in when they carry a score.
-    return [(course, dict(item, _completion_status=completion_with_score(item, statuses.get(paper_exam_id(item), "unknown"))), category)
+    return [(course, dict(item, _completion_status=completion_with_score(item, "submitted" if item.get("_handed_in") else statuses.get(paper_exam_id(item), "unknown"))), category)
             for course, item, category in listed]
 
 
@@ -281,7 +281,8 @@ class Courses:
                 "score": score,
                 "available": availability.available,
                 "done": done and not item.get("_redo"),
-                "reason": availability.reason,
+                # Handed in already: no need to send anyone to the platform for it.
+                "reason": "已提交" if done and availability.label == "暂不支持" else availability.reason,
                 # Opened on the platform, not here: the page reads the list again when the student comes back.
                 "waiting": bool(item.get("_waiting")),
                 # Entered with the platform's picture code: the page asks for it before starting the job.

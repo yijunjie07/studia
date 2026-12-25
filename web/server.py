@@ -411,6 +411,10 @@ class Studia:
                 selected = self._selected(platform, course_id, body.get("tasks") or [])
                 job["papers"] = [(item.get("name") if platform.id == "zhs" else paper_display_name(item)) or "试卷"
                                  for _, item, _ in selected]
+                if not body.get("auto_submit") and any(
+                        item.get("_start") for _, item, _ in selected if icve.site_of(row) == "zjy"):
+                    # Opening it starts its clock and ties it to this server: it cannot be finished in the browser.
+                    raise HttpError(400, "考试打开就开始计时，只能选「AI 作答并交卷」")
                 target = lambda: self._answer(platform, selected, bool(body.get("auto_submit")), job)
             elif kind == "qa":
                 options = answer_options(body)

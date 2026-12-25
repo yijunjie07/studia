@@ -40,7 +40,7 @@ function gridHtml(k) {
   const data = state.units[k];
   if (!data) return `<div class="grid loading">正在读取学习单元…</div>`;
   if (data.error) return `<div class="grid loading">${esc(data.error)} · <button class="link" data-units-retry="${esc(k)}">重试</button></div>`;
-  if (!data.chapters.length) return `<div class="grid loading">这门课没有可学习的单元</div>`;
+  if (!data.chapters.length) return `<div class="empty">${state.units[k].bare ? "老师没有在这门课放课件" : "这门课没有可学习的单元"}</div>`;
   const t = tally(data.chapters);
   const legend = [["done", "完成"], ["running", "进行中"], ["queued", "待学"], ["waiting", "等你操作"], ["failed", "失败"], ["skipped", "跳过"]]
     .filter(([s]) => t[s] || s === "done" || s === "queued");
@@ -71,7 +71,7 @@ async function loadUnits(pid, cid, force = false) {
   loadingUnits.add(k);
   try {
     const read = await api(`/api/platforms/${pid}/units?course=${encodeURIComponent(cid)}${force ? "&fresh=1" : ""}`);
-    state.units[k] = { chapters: read.chapters };
+    state.units[k] = { chapters: read.chapters, bare: (state.courses[pid] || []).find((c) => c.id === cid)?.kind === "zjy" };
     markLive(k);
     // 学习通 has no progress in its course list; the server works it out from these task points.
     const course = read.progress != null && (state.courses[pid] || []).find((c) => c.id === cid);
