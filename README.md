@@ -101,9 +101,13 @@ uv run StartWork.py
 - 打开试卷可能会在平台上开始计时。
 - 交卷结果不确定时不会自动重交，请到平台核对。
 
-## 来源
+## 许可与来源
 
-部分早期代码源自 [11273/mooc-work-answer](https://github.com/11273/mooc-work-answer)（含 tooplick 的题目导出贡献）；上游未声明许可证，再分发前请确认授权。
+本项目未附带开源许可证，保留所有权利。代码仅供个人学习、自用与技术研究参考，按现状提供，不提供任何明示或暗示的担保；不授权用于商业用途或未经许可的二次分发。
+
+部分早期代码源自 [11273/mooc-work-answer](https://github.com/11273/mooc-work-answer)（含 tooplick 的题目导出贡献），上游未声明许可证，这也是本项目不对整仓授予开源许可的原因之一；涉及再分发前请确认相关授权。
+
+测试样本 `tests/fixtures/cx-secret-font.ttf` 由 Adobe 思源黑体 CN Normal 1.004 提取字形生成，遵循 [SIL Open Font License 1.1](https://openfontlicense.org)。
 
 ## 友情链接
 
