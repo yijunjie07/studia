@@ -29,7 +29,7 @@ def course_units(client, course):
     The platform takes seconds per list, so the chapter list, the completion record and
     every chapter's cells are requested at the same time (reads only). A list that cannot be read
     raises: taken as empty, the course showed no units (or lost a chapter) until the cache ran out."""
-    info_id, course_id = course.get("id"), course.get("courseId")
+    info_id, course_id = course.get("id") or course.get("courseInfoId"), course.get("courseId")
     course_name = course.get("courseName") or "未知课程"
     with ThreadPoolExecutor(INTERACTIVE_WORKERS) as pool:
         records = pool.submit(client.study_record_list, info_id, course_id)
@@ -172,7 +172,7 @@ class AIMoocHandler:
         course_info_name = course.get("courseInfoName", "未知课程信息")
         study_speed = course.get("studySpeed", "未知")  # 适配新字段：学习进度
         final_score = course.get("finalScore", "未知")
-        course_info_id = course.get("id")
+        course_info_id = course.get("id") or course.get("courseInfoId")
         course_id = course.get("courseId")
 
         self.logging.info(

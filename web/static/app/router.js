@@ -124,7 +124,7 @@ function showAuth(mode = "login") {
       <div class="auth_pitch"><h1>课程、视频、作业，<br>一格一格替你涂满。</h1>
         <p>自动学完没学的单元，AI 帮你作答试卷。</p></div>
       <div class="auth_grid" aria-hidden="true">${authGrid()}</div>
-      <div class="auth_foot"><span>MOOC · 智慧树</span>${repoTag()}</div>
+      <div class="auth_foot"><span>智慧职教 · 智慧树 · 学习通</span>${repoTag()}</div>
     </section>
     <section class="auth_side">
       <form class="auth_card" data-auth novalidate>

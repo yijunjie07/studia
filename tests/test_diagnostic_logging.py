@@ -127,7 +127,7 @@ class RequestAndJobContextLoggingTest(unittest.TestCase):
 
         joined = "\n".join(handler.messages)
         self.assertIn("任务开始", joined)
-        self.assertIn("MOOC", joined)
+        self.assertIn("智慧职教", joined)
         self.assertIn("大学英语", joined)
         self.assertIn("附件作业1", joined)
         self.assertIn("任务结束", joined)
@@ -162,7 +162,7 @@ class RequestAndJobContextLoggingTest(unittest.TestCase):
         warnings = [r.getMessage() for r in handler.records if r.levelno >= logging.WARNING]
         self.assertTrue(warnings, f"Expected warning for attachment task, got: {handler.messages}")
         msg = "\n".join(warnings)
-        self.assertIn("MOOC", msg)
+        self.assertIn("智慧职教", msg)
         self.assertIn("职业素养", msg)
         self.assertIn("实践报告提交", msg)
         self.assertIn("暂不支持", msg)

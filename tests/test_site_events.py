@@ -213,12 +213,10 @@ class SiteEventsTest(unittest.TestCase):
     def test_platform_login_and_logout_events(self):
         app = self.ctx_alice["app"]
         login = Login(app)
-        mooc = app.platform("mooc")
 
         def connected(platform, token):
             platform.client = Mock()
-        with patch.object(login, "_connect_browser", side_effect=connected), \
-                patch.object(login, "_browser_platforms", return_value=[mooc]):
+        with patch.object(login, "_connect_browser", side_effect=connected):
             login.finish_browser("mooc", "token")
         qr = Mock()
         qr.access_token = "token"

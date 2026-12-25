@@ -73,6 +73,11 @@ def replay_unit(capture):
         if rule.action == "study":
             compute_study_total(rule, data, mp3_duration=lambda _url: 1)  # what it raises is the answer
         return True, rule.label
+    if parser == "zjy.unit":
+        from zjy.rules import resolve_zjy_rule
+
+        rule = resolve_zjy_rule(data.get("fileType"))
+        return rule.known, rule.label
     if parser == "zhs.ai_unit":
         from zhs.rules import resolve_zhs_ai_rule
 

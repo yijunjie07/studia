@@ -22,8 +22,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import core.log
-from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, TaskUnavailableError
-from zyk.exam_api import ZykExamAPI
+from mooc.exam_api import ExamError, ExamServiceError, TaskUnavailableError
 from cx.exam_api import CxExamAPI
 from mooc.paper import paper_display_name
 from ai.client import AIClient, AIError, AIServiceError
@@ -43,10 +42,10 @@ from web.courses import Courses, _course, _task_id
 from web.errors import HttpError, NeedsRetry
 from web.exam_entry import ExamEntry
 from web.login import PASSPORT_LAPSED, Login
-from web.platforms import PLATFORMS, Platform, course_features
+from web.platforms import OLD_IDS, PLATFORMS, Platform, course_features
 from web.preferences import Preferences
 from web.qa import Qa, answer_options, ask_texts
-from web import sandbox
+from web import icve, sandbox
 from mooc.memory import MoocAnswerMemory
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -149,7 +148,9 @@ class Studia:
         self.public_endpoints_only = False  # hosted mode: members' model URLs may not point inside the server's network
         self.jobs = {}
         self.timers = {}  # job id -> the Event that calls off its 定时暂停 (see _arm)
-        saved = self._saved()
+        if icve.drop_partial_session(self.store):
+            self.platforms["mooc"].lapsed = True
+        saved = icve.adopt_old_jobs(self._saved())
         self.history = saved.get("history", [])[:HISTORY]
         # When each course last ran ("platform:course" -> time). The history keeps only the last HISTORY jobs
         # across every course, so a course left alone a while lost its "上次" line on the course cards.
@@ -214,7 +215,7 @@ class Studia:
     # ------------------------------------------------------------ state
 
     def platform(self, pid):
-        platform = self.platforms.get(pid)
+        platform = self.platforms.get(OLD_IDS.get(pid, pid))
         if platform is None:
             raise HttpError(404, "不支持这个平台")
         return platform
@@ -223,7 +224,8 @@ class Studia:
         return platform.client is not None or bool(self.store.session(platform.id))
 
     def state(self):
-        return {"platforms": [p.public(self.logged_in(p), *self.passport(p)) for p in self.platforms.values()],
+        return {"platforms": [p.public(self.logged_in(p), *self.passport(p))
+                              for p in self.platforms.values()],
                 "jobs": self._running(), "history": [_job_public(j) for j in self.history], "last": dict(self.last),
                 "job_limit": self.job_limit(), "zhs_parallel": self.zhs_parallel(),
                 "issue_report": self.issue_report(), "build": static_build()}
@@ -248,6 +250,7 @@ class Studia:
                 platform.client.close()
             with platform.cache_lock:
                 platform.client, platform.rows, platform.entries, platform.cache = None, [], {}, {}
+                platform.unread = []
                 platform.score_reads = {}
                 if platform.id == "cx":
                     platform.epoch += 1
@@ -383,17 +386,17 @@ class Studia:
         platform = self.platform(str(body.get("platform", "")))
         kind = body.get("type")
         course_id = str(body.get("course", ""))
-        allowed = ({"study"} if platform.spec.get("handler") else set()) | \
+        allowed = ({"study"} if platform.spec["study"] else set()) | \
                   ({"review"} if platform.spec["review"] else set()) | \
                   ({"answer"} if platform.spec["answer"] else set()) | \
                   ({"qa", "ask"} if platform.spec.get("qa") else set())
         if kind not in allowed:
-            if kind == "study" and not platform.spec.get("handler"):
-                raise HttpError(400, "%s暂不支持自动学习" % platform.spec["name"])
             raise HttpError(400, "这个平台暂不支持该操作")
         row = self.courses.find_row(platform, course_id)
         room = self.qa.room(platform, row) if kind in ("qa", "ask") else None  # reads the score: before the lock
         shares = (platform.cache.get(("shares", (row.get("zhs") or {}).get("courseId"))) or (0, None))[1]
+        if kind == "study" and not course_features(platform.id, row)["study"]:
+            raise HttpError(400, "这门课是快速课，没有课件可学")
         if kind in ("review", "qa", "ask"):
             if not course_features(platform.id, row, shares)["qa" if kind == "ask" else kind]:
                 raise HttpError(400, "这门课的考核里没有%s，不用%s" % (
@@ -451,7 +454,8 @@ class Studia:
                 job["papers"] = [item["name"] for _, item, _ in exams.entries()]
                 target = lambda: self._answer_replay(platform, exams, job)
             else:
-                course = (sandbox.CxCourse if platform.id == "cx" else sandbox.MoocCourse)(replay["nodes"], course_name)
+                course = (sandbox.CxCourse if platform.id == "cx" else sandbox.icve_course(replay["nodes"]))(
+                    replay["nodes"], course_name)
                 job.update(minutes=0, replay_units=len(course.nodes), replay_ignored=course.ignored)
                 key = (platform.id, course_id)
                 self.sandboxes[key] = course
@@ -1037,8 +1041,10 @@ class Studia:
         return ai
 
     def _study(self, platform, row, minutes, job):
-        spec = platform.spec
-        kwargs = {"client": self.client(platform), "course_rows": [row], "on_progress": self.progress_of(job),
+        # Which study code a 智慧职教 course runs is up to the site it is on.
+        spec = icve.SITES[icve.site_of(row)] if platform.id == "mooc" else platform.spec
+        client = self.client(platform)
+        kwargs = {"client": icve.client_of(client, row), "course_rows": [row], "on_progress": self.progress_of(job),
                   "cancel_event": job["cancel"], "max_workers": self.store.concurrency()["study"]}
         ai = None
         captcha_ai = None
@@ -1085,7 +1091,7 @@ class Studia:
                 "client": course, "course_rows": [course.row], "on_progress": self.progress_of(job),
                 "cancel_event": job["cancel"], "max_workers": 1}, job)
             return "学习完成"
-        self._run_handler(PLATFORMS["mooc"]["handler"], {
+        self._run_handler(icve.SITES[icve.site_of(course.row)]["handler"], {
             "client": course, "course_rows": [course.row], "on_progress": self.progress_of(job),
             "cancel_event": job["cancel"], "max_workers": self.store.concurrency()["study"],
             "mp3_duration": sandbox.no_download}, job)
@@ -1122,11 +1128,11 @@ class Studia:
                     self.client(platform), ai, auto_submit=auto_submit, on_progress=on_progress,
                     cancel_event=cancel, max_workers=workers, fast=self.answer_pace() == "fast",
                     memory=self.memory or ZhsAnswerMemory(Path(self.store.path).parent / "zhs-answers.json"))
-            elif platform.id in ("cx", "zyk", "mooc"):
+            else:
                 # No manual-answer or confirm callbacks: unanswerable papers stay unsubmitted.
-                exam_api = (CxExamAPI(self.client(platform)) if platform.id == "cx"
-                            else ZykExamAPI(self.client(platform)) if platform.id == "zyk"
-                            else ExamAPI(self.client(platform)))
+                course = selected[0][0] if selected else {}  # a task answers one course's papers
+                exam_api = (CxExamAPI(self.client(platform)) if platform.id == "cx" else
+                            icve.SITES[icve.site_of(course)]["exams"](icve.client_of(self.client(platform), course)))
                 runner = AnswerRunner(exam_api, ai, output_dir=self.reports_dir,
                                       auto_submit=auto_submit, on_progress=on_progress, max_workers=workers,
                                       cancel_event=cancel,
@@ -1150,15 +1156,14 @@ class Studia:
         for (course, item, category), name in zip(selected, names):
             if cancel.is_set():
                 break
-            if platform.id == "zyk":
-                # The shared runner takes course["id"] as courseInfoId; a 资源库 row's id may be the enrollment.
-                course = dict(course, id=course.get("courseInfoId") or course.get("id"))
+            if platform.id == "mooc":
+                course = icve.exam_course(course)
             elif platform.id == "cx":
                 identity = course.get("id") or "%s:%s" % (course.get("courseId"), course.get("clazzId"))
                 course = dict(course, id=identity)
             runner.capture = None
             try:
-                if platform.id == "cx":
+                if platform.id == "cx" or icve.site_of(course) == "zjy":
                     runner.api.register(item)
                 result = runner.run_paper(course, item, category)
                 if platform.id == "cx":
@@ -1215,7 +1220,7 @@ class Studia:
                     field_keys = (
                         ("id", "examId", "categoryId", "typeId", "questionSettingMethod", "status", "answerCount",
                          "minSubmitDuration")
-                        if platform.id in ("mooc", "zyk")
+                        if platform.id == "mooc"
                         else ("id", "answerCount", "frequency", "zhs")
                     )
                     fields = core.log.summarize_fields(item, keys=field_keys)
@@ -1284,7 +1289,7 @@ class Studia:
 class _EventLogHandler(logging.Handler):
     """Forward course and answer log lines (already redacted at the source) to the page."""
 
-    PREFIXES = ("zhs.", "mooc.", "zyk.", "cx.", "core.log", "core.answer_memory", "ai.")
+    PREFIXES = ("zhs.", "mooc.", "zyk.", "zjy.", "cx.", "core.log", "core.answer_memory", "ai.")
 
     def __init__(self, app=None):
         super().__init__(logging.INFO)

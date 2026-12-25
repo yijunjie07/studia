@@ -1,0 +1,39 @@
+# 职教云校内课（`zjy`）支持说明
+
+[返回开发说明](DEVELOPMENT.md)
+
+职教云（`zjy2.icve.com.cn`）是「智慧职教」平台里的一站，和 MOOC、资源库共用一次登录和一张课表（`web/icve.py`）。登录是三站一体的：登录时有一站没登上就算没登录；任何一站过期，整个平台重新登录。某一站只是暂时打不开时不算过期，其余两站照常用。下面的接口 2026-12-25 在真实账号上核对过，标了「未实测」的除外。
+
+## 能做什么
+
+| 内容 | 支持 |
+| --- | --- |
+| 课件：视频、音频、文档、图片、链接、知识点讲解 | 自动学习，学完回查一次，没到 100% 记为失败 |
+| 题库组卷的作业、测验 | AI 答题（取卷、交卷未实测） |
+| 考试 | 只列出，不打开，请在平台完成 |
+| 登分、数字教材、文档作业 | 只列出 |
+| 快速课（`isCriteria=0`） | 没有课件目录，只能答题 |
+| 课堂讨论 | 不支持 |
+
+## 接口
+
+根地址 `https://zjy2.icve.com.cn/prod-api`，登录票据换令牌用 `/auth/passLogin?token=`。
+
+- **账号**：`/system/user/getInfo` 的 `data` 是 `null`，账号在外层 `user`。
+- **空课表**：返回 `rows: null, total: 0`，表示没有课，不是读取失败。
+- **学习记录**：`POST /spoc/studyRecord`，请求体 `{"param": …}`。`param` 是记录 JSON 经 AES-128-ECB + PKCS7 + Base64，密钥取令牌 MD5 的前 16 位；Base64 里的 `+` 要写成 `%2B`，否则答「参数解析失败」。
+  - 进度按 `actualNum / totalNum` 算；学习时长每次上报最多计 5 秒。
+  - 知识点讲解按附件逐个上报，多带 `resourceId` 和 `resourceTotalNum`。
+- **时长和页数**：目录里没有，要读 `https://urc.icve.com.cn/stage-api/{url}/status` 的 `args.duration`、`args.page_count`。读不到就报错，不猜。
+- **取卷**：`GET /spoc/exam/paper`，直接返回试卷对象，没有 `code` / `data` 外壳。
+- **交卷**：`POST /spoc/exam/record`，请求体是 `btoa(encodeURIComponent(JSON))`。作答记录由平台在交卷时生成，所以交卷前用一个本地临时 ID，交卷后按「多出来的那条记录」确认。已有记录或草稿的不再打开。
+
+## 代码
+
+| 文件 | 内容 |
+| --- | --- |
+| `zjy/api.py` | 课程、目录、课件详情、学习记录 |
+| `zjy/rules.py` | 课件类型怎么算学完 |
+| `zjy/main.py` | 自动学习和课程单元 |
+| `zjy/exam_api.py` | 作业、测验的列表、取卷、交卷、回查 |
+| `tests/test_zjy.py` | 离线测试，样本是编的 |

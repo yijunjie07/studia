@@ -13,6 +13,7 @@ from mooc.answer import AnswerRunner, attempt_state
 from tests.test_cx_answer_web import Client
 from tests.test_cx_exam_api import AI, COURSE, ITEM, OPENED, Client as ExamClient, Response
 from tests.test_cx_questions import WORK_HTML
+from web.icve import SITES
 from web.server import Studia
 
 
@@ -124,7 +125,7 @@ class CxM2WebTest(unittest.TestCase):
         job = {"cancel": threading.Event()}
         app = self.app()
         with patch("web.server.ZHSAnswerRunner") as zhs, patch("web.server.AnswerRunner") as shared, \
-                patch("web.server.ExamAPI") as mooc, patch("web.server.CxExamAPI") as cx:
+                patch.dict(SITES["mooc"], {"exams": Mock()}), patch("web.server.CxExamAPI") as cx:
             for platform in ("zhs", "mooc", "cx"):
                 with self.subTest(platform=platform):
                     app._answer(SimpleNamespace(id=platform, spec={"name": platform}), [], False, job)
@@ -133,9 +134,9 @@ class CxM2WebTest(unittest.TestCase):
                         shared.assert_not_called()
                     else:
                         shared.assert_called_once()
-                        (mooc if platform == "mooc" else cx).assert_called_once()
+                        (SITES["mooc"]["exams"] if platform == "mooc" else cx).assert_called_once()
                     app._answer_papers.assert_called_once()
-                    for mock in (zhs, shared, mooc, cx, app._answer_papers):
+                    for mock in (zhs, shared, SITES["mooc"]["exams"], cx, app._answer_papers):
                         mock.reset_mock()
 
     def test_cx_finding_uses_chapter_work_label(self):

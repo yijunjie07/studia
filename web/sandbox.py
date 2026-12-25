@@ -2,7 +2,7 @@
 
 A report keeps the whole questions of the papers that went wrong and the raw nodes of units the code didn't know
 (core/observability/runs.py). An administrator replays them as a task of their own (Studia.start_replay): the real
-runner (mooc/answer.py AnswerRunner, zhs/answer.py ZHSAnswerRunner, mooc/main.py AIMoocHandler) runs against the
+runner (mooc/answer.py AnswerRunner, zhs/answer.py ZHSAnswerRunner, mooc/main.py AIMoocHandler, zjy/main.py ZjyHandler) runs against the
 stand-ins below instead of a platform client. They answer reads from what was kept, take saves, hand-ins and study
 records into memory and never send a request anywhere. Each offers only the calls its runner makes; anything else
 is an AttributeError, which the runner reports like any other failure."""
@@ -17,7 +17,7 @@ CHAPTER_ID = "replay-chapter"
 CATEGORY = {"作业": 1, "考试": 2, "测验": 3}
 # Which platforms answer a kept paper with which parser's runner, and which study a kept unit.
 ANSWER_PARSERS = {"mooc": ("mooc", "zyk"), "zhs.exam": ("zhs",), "zhs.shared": ("zhs",), "cx.work": ("cx",)}
-STUDY_PARSERS = {"mooc.unit": ("mooc",), "cx.unit": ("cx",)}
+STUDY_PARSERS = {"mooc.unit": ("mooc",), "zjy.unit": ("mooc",), "cx.unit": ("cx",)}
 SECONDS = 60
 
 
@@ -37,6 +37,8 @@ def study_nodes(platform, items):
         data = unit.get("data")
         if not isinstance(data, dict):
             continue
+        if unit.get("parser") == "zjy.unit":  # icve_course goes by this
+            data = dict(data, _site="zjy")
         key = str(data.get("id") or data.get("jobid") or data.get("name") or len(nodes))
         if key not in seen:
             seen.add(key)
@@ -59,7 +61,7 @@ def no_images(_images):
 
 
 class MoocExams:
-    """Stands in for mooc.exam_api.ExamAPI (and zyk's ZykExamAPI) under AnswerRunner. Each kept paper is one exam
+    """Stands in for mooc.exam_api.ExamAPI (and zyk's and zjy's) under AnswerRunner. Each kept paper is one exam
     with one open attempt and no time limit; handing it in closes that attempt."""
 
     def __init__(self, papers, course_name):
@@ -152,6 +154,41 @@ class MoocCourse:
 
     def close(self):
         pass
+
+
+class ZjyCourse(MoocCourse):
+    """Stands in for zjy.api.ZjyApi under ZjyHandler and zjy.main.course_units: one chapter holding the kept nodes;
+    a study record moves its node's progress."""
+
+    def __init__(self, nodes, course_name):
+        super().__init__(nodes, course_name)
+        self.row.update(_site="zjy", courseInfoId=COURSE_ID, classId=COURSE_ID)
+        self.records = {}  # node id -> its study record
+
+    def study_nodes(self, course, parent_id=0, level=1):
+        with self.lock:
+            return [{"id": CHAPTER_ID, "name": "回放", "fileType": "父节点", "children": [
+                dict(copy.deepcopy(node), children=[], speed=(self.records.get(node["id"]) or {}).get("speed", 0))
+                for node in self.nodes]}]
+
+    def cell_info(self, cell_id, class_id):
+        node = next(node for node in self.nodes if node["id"] == cell_id)
+        with self.lock:
+            return dict(copy.deepcopy(node), studentStudyRecord=copy.deepcopy(self.records.get(cell_id)))
+
+    def resource_args(self, short_url):
+        return {"duration": "00:01:00", "page_count": SECONDS}
+
+    def study_record(self, record):
+        with self.lock:
+            speed = int(record["actualNum"] * 100 / record["totalNum"])
+            self.records[record["sourceId"]] = dict(record, speed=speed)
+        return {"code": 200, "msg": "操作成功"}
+
+
+def icve_course(nodes):
+    """Which 智慧职教 site's stand-in studies these nodes; a report comes from one course, so from one site."""
+    return ZjyCourse if any(node.get("_site") == "zjy" for node in nodes) else MoocCourse
 
 
 class CxExams:

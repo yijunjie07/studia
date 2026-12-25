@@ -90,7 +90,7 @@ globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
 HARNESS = r"""
 import "./dom.mjs";
 import { COLOR, SCAN_APP } from "./base.js";
-import { INITIAL, accountGroups } from "./sidebar.js";
+import { INITIAL, accountGroups, currentPlatform } from "./sidebar.js";
 import { actionWord, timelineFacets } from "./admin.js";
 import { state } from "./api.js";
 
@@ -100,11 +100,12 @@ try {
   out.color = COLOR;
   out.scanApp = SCAN_APP;
   const platforms = [
-    { id: "mooc", name: "MOOC", short: "MOOC", login: "browser", logged_in: true },
+    { id: "mooc", name: "智慧职教", short: "智慧职教", login: "browser", logged_in: true },
     { id: "zhs", name: "智慧树", short: "智慧树", login: "qr", logged_in: true },
-    { id: "zyk", name: "资源库", short: "资源库", login: "browser", logged_in: true },
     { id: "cx", name: "学习通", short: "学习通", login: "qr", logged_in: false },
   ];
+  state.platforms = platforms.map((p) => ({ ...p, logged_in: false, lapsed: p.id === "mooc" }));
+  out.lapsedFirst = currentPlatform().id;
   state.platforms = platforms;
   out.groups = accountGroups(platforms).map((g) => ({ id: g.id, icon: g.icon, initial: g.initial, name: g.name, login: g.login,
     needs_login: g.needs_login, loginId: g.loginId }));
@@ -131,12 +132,11 @@ import { state } from "./api.js";
 const out = { error: null };
 try {
   state.platforms = [
-    { id: "mooc", name: "MOOC", short: "MOOC", login: "browser", logged_in: true },
+    { id: "mooc", name: "智慧职教", short: "智慧职教", login: "browser", logged_in: true },
     { id: "zhs", name: "智慧树", short: "智慧树", login: "qr", logged_in: false },
-    { id: "zyk", name: "资源库", short: "资源库", login: "browser", logged_in: true },
     { id: "cx", name: "学习通", short: "学习通", login: "qr", logged_in: true },
   ];
-  state.courses = { mooc: [1, 2, 3], zyk: [1], cx: [1, 2] };
+  state.courses = { mooc: [1, 2, 3], cx: [1, 2] };
   state.current = "cx";
   out.closed = platSwitcher("side");
   state.platOpen = true;
@@ -194,8 +194,11 @@ class CxRegistrationTest(unittest.TestCase):
         self.assertEqual(groups["cx"]["login"], "qr")
         self.assertTrue(groups["cx"]["needs_login"])
         self.assertEqual(groups["cx"]["loginId"], "cx")
-        # 排在资源库后面。
+        # 排在最后。
         self.assertEqual([g["id"] for g in self.res["groups"]][-1], "cx")
+
+    def test_nobody_signed_in_opens_on_the_login_that_expired(self):
+        self.assertEqual(self.res["lapsedFirst"], "mooc")
 
     def test_timeline_words_name_cx(self):
         self.assertEqual(self.res["words"]["login"], "登录学习通")
@@ -205,7 +208,7 @@ class CxRegistrationTest(unittest.TestCase):
     def test_platform_filter_offers_cx_last(self):
         options = self.res["facets"]["platform"]["options"]
         self.assertEqual(options[-1], ["cx", "学习通"])
-        self.assertEqual([value for value, _ in options], ["mooc", "zhs", "zyk", "cx"])
+        self.assertEqual([value for value, _ in options], ["mooc", "zhs", "cx"])
 
     def test_scan_login_names_the_platform_app(self):
         self.assertEqual(self.res["scanApp"].get("cx"), {"scan": "学习通 App", "album": "学习通 App"})
@@ -254,8 +257,8 @@ class CxSwitcherTest(unittest.TestCase):
     def test_open_list_has_one_row_per_platform(self):
         opened = self.res["open"]
         self.assertIn('role="listbox"', opened)
-        self.assertEqual(opened.count('role="option"'), 4)
-        self.assertEqual(opened.count('data-plat-pick="'), 4)
+        self.assertEqual(opened.count('role="option"'), 3)
+        self.assertEqual(opened.count('data-plat-pick="'), 3)
         # 只有当前平台那一行被选中；它靠底色高亮，不打 ✓、不写「当前」。
         self.assertEqual(opened.count('aria-selected="true"'), 1)
         selected = opened.split('aria-selected="true"')[1].split("</button>")[0]
@@ -265,7 +268,7 @@ class CxSwitcherTest(unittest.TestCase):
         # 右边一列数字：只有已登录的平台有课程数，没登录的那行不写任何字。
         self.assertIn('class="plat_n">3<', opened)
         self.assertIn('class="plat_n">2<', opened)
-        self.assertIn('class="plat_n">1<', opened)
+        self.assertNotIn(">资源库<", opened)  # 并进智慧职教了
         self.assertEqual(opened.count('class="plat_n"></span>'), 1)
         self.assertNotIn(">未登录<", opened)
         self.assertNotIn(">已登录<", opened)
@@ -298,7 +301,7 @@ class CxSourceTest(unittest.TestCase):
     def test_admin_maps_cx_everywhere(self):
         source = (APP / "admin.js").read_text(encoding="utf-8")
         self.assertIn('cx: "学习通"', source)  # ACTION_PLATFORM and the reports' PLAT_NAME
-        self.assertEqual(source.count('["cx", "学习通"]'), 2)  # 时间线 and 适配上报 的「平台」筛选
+        self.assertEqual(source.count('["cx", "学习通"]'), 1)  # 时间线 and 适配上报 share one「平台」筛选
 
     def test_login_page_has_no_hard_coded_app_name(self):
         source = (APP / "views.js").read_text(encoding="utf-8")
@@ -359,7 +362,7 @@ import { renderCourse } from "./course.js";
 const course = {id:"101:202",name:"课程",features:{answer:false,review:false,qa:false}};
 renderCourse({id:"cx",name:"学习通",short:"学习通",features:{study:false,answer:false}}, course, "study", true);
 const readOnly = globalThis.rendered;
-renderCourse({id:"mooc",name:"MOOC",short:"MOOC",features:{study:true,answer:true}},
+renderCourse({id:"mooc",name:"智慧职教",short:"智慧职教",features:{study:true,answer:true}},
   {...course,features:{answer:true}}, "study", true);
 process.stdout.write(JSON.stringify({readOnly, supported:globalThis.rendered}));
 '''
@@ -469,7 +472,7 @@ import "./input.js";
 const out = { error: null };
 try {
   state.platforms = [
-    { id: "mooc", name: "MOOC", short: "MOOC", login: "browser", logged_in: true },
+    { id: "mooc", name: "智慧职教", short: "智慧职教", login: "browser", logged_in: true },
     { id: "zhs", name: "智慧树", short: "智慧树", login: "qr", logged_in: true },
     { id: "cx", name: "学习通", short: "学习通", login: "qr", logged_in: true },
   ];

@@ -10,6 +10,8 @@ from core.auth import AuthenticationExpired, PlatformUnavailable
 from mooc.api import AIMoocApi
 from mooc.exam_api import ExamAPI, ExamError
 from mooc.main import course_units
+from zjy.api import ZjyApi
+from zyk.api import ZykApi
 
 HICCUP = {"code": 500, "msg": "内部服务器错误"}
 
@@ -128,6 +130,34 @@ class UnitsPageTests(unittest.TestCase):
         with self.assertRaises(PlatformUnavailable):
             app.courses.units("mooc", "c1")
         self.assertEqual(app.courses.units("mooc", "c1")["chapters"][0]["name"], "第一章")
+
+
+class EmptyCourseListTests(unittest.TestCase):
+    """An account with no course on a site gets `rows: null, total: 0`; that is not a failed read."""
+
+    def pages(self, payload):
+        for api_class in (AIMoocApi, ZykApi, ZjyApi):
+            api = object.__new__(api_class)
+            api.session = Mock()
+            api.session.get.return_value = reply(payload)
+            api.default_base_url = "https://example.invalid/prod-api"
+            yield api.my_course_list(strict=True)
+
+    def test_no_courses_is_an_empty_list(self):
+        for payload in ({"code": 200, "total": 0, "rows": None}, {"code": 200, "total": 0, "rows": None, "data": None}):
+            for page in self.pages(payload):
+                self.assertEqual(page["rows"], [])
+
+    def test_a_missing_list_is_not_taken_for_no_courses(self):
+        for payload in ({"code": 200, "total": 3, "rows": None}, {"code": 200, "rows": None}):
+            for page in list(self.pages(payload))[::2]:
+                self.assertIsNone(page.get("rows"))
+
+    def test_a_course_known_only_by_its_offering_still_has_units(self):
+        client = Mock()
+        client.study_design_list.return_value, client.study_record_list.return_value = [], []
+        course_units(client, {"courseInfoId": "ci", "courseId": "c"})
+        client.study_design_list.assert_called_once_with("ci", "c")
 
 
 if __name__ == "__main__":

@@ -124,9 +124,7 @@ const VIEWS = {
     if (!p) return setPage(`<div class="empty">不支持这个平台</div>`);
     again = again && rescannable(p);
     if (p.logged_in && !again) return go(homeOf(p));
-    const head = p.login === "browser"
-      ? `<div class="crumb"><span class="dot ${pid}"></span>MOOC / 资源库</div><h1 class="title">职教云登录</h1>`
-      : `<div class="crumb"><span class="dot ${pid}"></span>${esc(p.name)}</div><h1 class="title">${again ? "重新扫码" : `登录${/^[A-Za-z]/.test(p.short) ? " " : ""}${esc(p.short)}`}</h1>`;
+    const head = `<div class="crumb"><span class="dot ${pid}"></span>${esc(p.name)}</div><h1 class="title">${again ? "重新扫码" : `登录${/^[A-Za-z]/.test(p.short) ? " " : ""}${esc(p.short)}`}</h1>`;
     if (p.login === "qr") {
       // Which app scans it is the platform's own: 学习通 with its own, 智慧树 with 知到.
       const app = SCAN_APP[p.id] || { scan: esc(`${p.short} App`), album: esc(`${p.short} App`) };
@@ -137,7 +135,7 @@ const VIEWS = {
       $("[data-start-login]", page).onclick = () => qrLogin(pid);
       qrLogin(pid);
     } else {
-      setPage(`${head}<p class="sub">${p.lapsed ? "登录已过期，请重新登录" : "登录一次，两个平台同时接入"}</p>
+      setPage(`${head}<p class="sub">${p.lapsed ? "登录已过期，请重新登录" : "MOOC、资源库、职教云一次登录"}</p>
         <div class="login_card"><div class="login_status"><div data-status><b>在浏览器中登录</b><p>登录完成后自动回到这里</p></div>
           <button class="btn primary" data-start-login>登录</button></div></div>`);
       $("[data-start-login]", page).onclick = () => browserLogin(pid);
