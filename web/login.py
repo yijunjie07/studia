@@ -51,11 +51,11 @@ class Login:
                 logger.info("%s%s 出了登录二维码（%d 个页面在等扫码）", self.app.who(), platform.spec["name"], len(platform.qr))
                 return {"qr": _data_url(image), "id": qid}
             if self.app.oauth_url is not None:
-                platform.login = {"status": "waiting", "message": "请在职教云页面完成登录，完成后会自动回到这里"}
+                platform.login = {"status": "waiting", "message": "请在智慧职教页面完成登录，完成后会自动回到这里"}
                 return {"status": "waiting", "message": platform.login["message"], "open": self.app.oauth_url(pid, here)}
             if platform.login and platform.login.get("status") == "waiting":
                 return {"status": "waiting", "message": "已在浏览器打开登录页"}
-            platform.login = {"status": "waiting", "message": "已在浏览器打开职教云登录页，登录完成后会自动回到这里"}
+            platform.login = {"status": "waiting", "message": "已在浏览器打开智慧职教登录页，登录完成后会自动回到这里"}
             threading.Thread(target=self._browser, args=(platform,), daemon=True).start()
             return {"status": "waiting", "message": platform.login["message"]}
 
@@ -66,9 +66,6 @@ class Login:
             return
         self.finish_browser(platform.id, token)
 
-    def _browser_platforms(self):
-        return [p for p in self.app.platforms.values() if p.spec["login"] == "browser"]
-
     def _connect_browser(self, platform, token):
         client = platform.spec["api"](token=token)
         if not client.access_token:
@@ -78,11 +75,6 @@ class Login:
         platform.client = client
         self.app.store.save_session(platform.id, client)
         return client
-
-    def _needs_login(self, platform):
-        """Whether a linked sign-in is due: only a platform with no usable login gets one. Connecting over a
-        login that still works would drop its client, cached lists and token under running jobs."""
-        return platform.lapsed or not self.app.logged_in(platform)
 
     def finish_browser(self, pid, token):
         platform = self.app.platform(pid)
@@ -99,20 +91,7 @@ class Login:
                 return
             state.update(status="failed", message=str(exc) or "登录失败")
             return
-        # Done before linking the other platforms: their reads can take up to 30 seconds, and the page should
-        # not sit watching a finished login that long.
         state.update(status="done", message="登录成功")
-        self.app.publish({"type": "account"})
-        for other in self._browser_platforms():
-            if other.id == platform.id or not self._needs_login(other):
-                continue
-            try:
-                self._connect_browser(other, token)
-                if other.login is not None:
-                    other.login.update(status="done", message="登录成功")
-                logger.info("%s%s 登录成功（联动职教云）", self.app.who(), other.spec["name"])
-            except Exception as exc:
-                logger.warning("%s%s 联动登录失败：%s", self.app.who(), other.spec["name"], exc)
         self.app.publish({"type": "account"})
         _record(self.app, "platform_login", platform.id)
 
@@ -217,15 +196,13 @@ class Login:
 
     def logout(self, pid):
         platform = self.app.platform(pid)
-        targets = self._browser_platforms() if platform.spec["login"] == "browser" else [platform]
         with self.app.lock:  # under the lock so save_sessions() cannot write the old cookies back in between
-            for target in targets:
-                self.app.drop(target)
-                self.app.store.clear_session(target.id)
-                if target.id == "zhs":
-                    self.app.store.set(PASSPORT_LAPSED, None)
-                    self.app.store.set("zhs_signed_in_at", None)
-        logger.info("%s%s 退出登录", self.app.who(), "职教云" if platform.spec["login"] == "browser" else platform.spec["name"])
+            self.app.drop(platform)
+            self.app.store.clear_session(platform.id)
+            if platform.id == "zhs":
+                self.app.store.set(PASSPORT_LAPSED, None)
+                self.app.store.set("zhs_signed_in_at", None)
+        logger.info("%s%s 退出登录", self.app.who(), platform.spec["name"])
         self.app.publish({"type": "account"})
         _record(self.app, "platform_logout", platform.id)
         return {}

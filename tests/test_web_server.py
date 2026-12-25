@@ -14,6 +14,7 @@ from core.auth import PlatformUnavailable
 from core.exam_errors import ExamError
 from core.reporting import ProgressEvent
 from core.settings import SettingsStore
+from web.icve import SITES
 from web.platforms import PLATFORMS
 from web.courses import _course
 from web.server import STATIC, HttpError, LocalAccess, Studia, StudiaServer, make_handler, static_build
@@ -52,7 +53,7 @@ class WebServerTest(unittest.TestCase):
         status, body = self.request("GET", "/api/state")
         self.assertEqual(status, 200)
         state = json.loads(body)
-        self.assertEqual([p["id"] for p in state["platforms"]], ["mooc", "zhs", "zyk", "cx"])
+        self.assertEqual([p["id"] for p in state["platforms"]], ["mooc", "zhs", "cx"])
         self.assertFalse(any(p["logged_in"] for p in state["platforms"]))
         self.assertEqual(state["jobs"], [])
 
@@ -359,7 +360,7 @@ class WebServerTest(unittest.TestCase):
 
         job = {"id": "j1", "course": "c1", "cancel": threading.Event()}
         selected = [(row, {"id": "e1", "name": "第一单元作业"}, 1), (row, {"id": "e2", "name": "第二单元作业"}, 1)]
-        with patch("web.server.AnswerRunner") as runner, patch("web.server.ExamAPI"), \
+        with patch("web.server.AnswerRunner") as runner, patch.dict(SITES["mooc"], {"exams": Mock()}), \
                 patch.object(self.app, "publish", side_effect=publish):
             runner.return_value.run_paper.side_effect = run_paper
             self.assertEqual(self.app._answer(platform, selected, True, job), "处理完成 2/2 份试卷")
@@ -374,11 +375,11 @@ class WebServerTest(unittest.TestCase):
         selected = [(row, {"id": "e1", "name": "第一次作业"}, 1), (row, {"id": "e2", "name": "第二次作业"}, 1)]
         job = {"id": "j1", "course": "c1", "cancel": threading.Event()}
         old = {"status": "submission_unknown", "message": "交卷超时", "failure_class": "transient", "reused": True}
-        with patch("web.server.AnswerRunner") as runner, patch("web.server.ExamAPI"):
+        with patch("web.server.AnswerRunner") as runner, patch.dict(SITES["mooc"], {"exams": Mock()}):
             runner.return_value.run_paper.side_effect = [old, {"status": "submitted"}]
             self.assertEqual(self.app._answer(platform, selected, True, job), "处理完成 1/2 份试卷")
             self.assertIs(runner.call_args.kwargs["cancel_event"], job["cancel"])
-        with patch("web.server.AnswerRunner") as runner, patch("web.server.ExamAPI"):
+        with patch("web.server.AnswerRunner") as runner, patch.dict(SITES["mooc"], {"exams": Mock()}):
             runner.return_value.run_paper.side_effect = [dict(old, reused=False), {"status": "submitted"}]
             self.assertEqual(self.app._answer(platform, selected, True, job), "处理完成 0/2 份试卷")
             self.assertEqual(runner.return_value.run_paper.call_count, 1)
@@ -392,7 +393,7 @@ class WebServerTest(unittest.TestCase):
         extras = {"k%02d" % n: n for n in range(40)}
         item = dict(extras, id="e1", name="第一次作业", categoryId=1, minSubmitDuration=5)
         job = {"id": "j1", "course": "c1", "cancel": threading.Event()}
-        with patch("web.server.AnswerRunner") as runner, patch("web.server.ExamAPI"):
+        with patch("web.server.AnswerRunner") as runner, patch.dict(SITES["mooc"], {"exams": Mock()}):
             runner.return_value.run_paper.return_value = {"status": "error", "message": "平台拒绝交卷",
                                                           "failure_class": "protocol"}
             self.app._answer(platform, [(row, item, 1)], True, job)
@@ -400,12 +401,12 @@ class WebServerTest(unittest.TestCase):
 
     def test_a_zyk_paper_is_answered_under_its_course_info_id(self):
         # The shared runner takes course["id"] as courseInfoId; a 资源库 course row's id may be the enrollment.
-        platform = self.app.platforms["zyk"]
-        row = {"courseName": "资源库课", "courseId": "c1", "id": "enrollment", "courseInfoId": "info"}
+        platform = self.app.platforms["mooc"]
+        row = {"_site": "zyk", "courseName": "资源库课", "courseId": "c1", "id": "enrollment", "courseInfoId": "info"}
         platform.rows, platform.client = [row], Mock()
         self.app._ai, self.app.mooc_memory = Mock(), Mock()
         job = {"id": "j1", "course": "c1", "cancel": threading.Event()}
-        with patch("web.server.AnswerRunner") as runner, patch("web.server.ZykExamAPI"):
+        with patch("web.server.AnswerRunner") as runner, patch.dict(SITES["zyk"], {"exams": Mock()}):
             runner.return_value.run_paper.return_value = {"status": "submitted"}
             self.app._answer(platform, [(row, {"id": "e1", "name": "作业一"}, 1)], True, job)
         course = runner.return_value.run_paper.call_args.args[0]
@@ -422,13 +423,13 @@ class WebServerTest(unittest.TestCase):
         selected = [(row, {"id": "e1", "name": "第一单元作业"}, 1), (row, {"id": "e2", "name": "第二单元作业"}, 1)]
 
         job = {"id": "j1", "course": "c1", "cancel": threading.Event()}
-        with patch("web.server.AnswerRunner") as runner, patch("web.server.ExamAPI"):
+        with patch("web.server.AnswerRunner") as runner, patch.dict(SITES["mooc"], {"exams": Mock()}):
             runner.return_value.run_paper.side_effect = KeyboardInterrupt
             with self.assertRaises(KeyboardInterrupt):
                 self.app._answer(platform, selected, True, job)
 
         events = []
-        with patch("web.server.AnswerRunner") as runner, patch("web.server.ExamAPI"), \
+        with patch("web.server.AnswerRunner") as runner, patch.dict(SITES["mooc"], {"exams": Mock()}), \
                 patch.object(self.app, "publish", side_effect=events.append), \
                 patch.object(self.app.store, "save_ai_health") as save_health:
             runner.return_value.run_paper.side_effect = AIServiceError("AI 服务 401")
@@ -611,7 +612,7 @@ class WebServerTest(unittest.TestCase):
                "zhs": {"kind": "shared", "courseId": 7}}
         self.assertEqual(_course("zhs", row), {"id": "shared-7", "platform": "zhs", "name": "导论", "type": "共享课",
                                                "kind": "shared", "progress": 100,
-                                               "features": {"answer": True, "review": True, "qa": True}, "shares": None})
+                                               "features": {"study": True, "answer": True, "review": True, "qa": True}, "shares": None})
         self.assertEqual(_course("mooc", {"courseName": "高数", "courseId": "a/b"})["id"], "a_b")
         self.assertIsNone(_course("zhs", {"zhs": {"kind": "ai", "courseId": 8}})["progress"])
 
@@ -683,8 +684,7 @@ class WebServerTest(unittest.TestCase):
         client = Mock(access_token="cookies")
         client.my_course_list.return_value = {"rows": []}
         app = Studia(self.app.store, oauth_url=lambda pid, here=False: "https://sso.example/")
-        with patch.dict(PLATFORMS["mooc"], {"api": lambda **kw: client}), \
-                patch.dict(PLATFORMS["zyk"], {"api": lambda **kw: Mock(access_token="zyk-cookies", my_course_list=Mock(return_value={"rows": []}))}):
+        with patch.dict(PLATFORMS["mooc"], {"api": lambda **kw: client}):
             app.login.start("mooc")
             app.login.finish_browser("mooc", "token")
         app.login.logout("mooc")
@@ -692,33 +692,14 @@ class WebServerTest(unittest.TestCase):
             app.login.status("mooc")
         self.assertEqual(caught.exception.status, 409)
 
-    def test_zjy_browser_login_connects_both_mooc_and_zyk_and_logout_clears_both(self):
-        mooc_client = Mock(access_token="mooc-tok")
-        mooc_client.my_course_list.return_value = {"rows": []}
-        zyk_client = Mock(access_token="zyk-tok")
-        zyk_client.my_course_list.return_value = {"rows": []}
-        app = Studia(self.app.store, oauth_url=lambda pid, here=False: "https://sso.example/")
-        with patch.dict(PLATFORMS["mooc"], {"api": lambda **kw: mooc_client}), \
-                patch.dict(PLATFORMS["zyk"], {"api": lambda **kw: zyk_client}):
-            app.login.start("mooc")
-            app.login.finish_browser("mooc", "shared-sso-token")
-        self.assertTrue(app.logged_in(app.platforms["mooc"]))
-        self.assertTrue(app.logged_in(app.platforms["zyk"]))
-        self.assertIs(app.platforms["mooc"].client, mooc_client)
-        self.assertIs(app.platforms["zyk"].client, zyk_client)
-
-        app.login.logout("mooc")
-        self.assertFalse(app.logged_in(app.platforms["mooc"]))
-        self.assertFalse(app.logged_in(app.platforms["zyk"]))
-
     def test_failed_record_read_shows_read_failed_not_not_started(self):
-        platform = self.app.platforms["zyk"]
-        row = {"courseName": "数据结构", "courseId": "c1", "courseInfoId": "ci1"}
+        platform = self.app.platforms["mooc"]
+        row = {"_site": "zyk", "courseName": "数据结构", "courseId": "c1", "courseInfoId": "ci1"}
         platform.rows, platform.client = [row], Mock(user_id="u1", access_token="tok", default_base_url="https://zyk.icve.com.cn/prod-api")
         fake_api = Mock()
         fake_api.catalog.side_effect = lambda r, cat: [{"id": "e1", "name": "第一次作业"}] if cat == 1 else []
         fake_api.completion_status.side_effect = ExamError("作答记录读取失败")
-        with patch("web.courses.ZykExamAPI", return_value=fake_api):
+        with patch.dict(SITES["zyk"], {"exams": Mock(return_value=fake_api)}):
             status, body = self.request("GET", "/api/platforms/zyk/tasks?course=c1")
         self.assertEqual(status, 200)
         tasks = json.loads(body)["tasks"]

@@ -1,0 +1,164 @@
+"""职教云（校内课，zjy2.icve.com.cn）：登录、课程、目录、课件和学习记录。
+
+Protocol read from the site's own pages and checked on a real account 2026-12-25 (docs/ZJY.md)."""
+import base64
+import hashlib
+import json
+import time
+from typing import Any, Dict, List, Optional
+
+import requests
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad
+
+from core.api_client import READ_PAUSES, BaseAPIClient, RequestRateLimited
+from core.auth import AuthenticationExpired, PlatformUnavailable, authenticated_get
+from core.log import Logger
+from core.util import course_page
+
+logging = Logger(__name__).get_log()
+
+BASE_URL = "https://zjy2.icve.com.cn/prod-api"
+# The resource centre behind the site's file preview: how long a video plays, how many pages a document has.
+RESOURCE_URL = "https://urc.icve.com.cn/stage-api"
+RESOURCE_PRODUCT = "86f10208b7aa4d04b36c9600827a8272"
+
+
+def encrypt_param(payload: Any, access_token: str) -> str:
+    """The page's encryptData: AES-128-ECB under the first 16 hex digits of the login token's MD5. The server
+    URL-decodes what it gets, so the page sends base64's "+" as "%2B"; sent as it is, it arrives as a space."""
+    key = hashlib.md5((access_token or "").encode("utf-8")).hexdigest()[:16].encode("ascii")
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    sealed = base64.b64encode(AES.new(key, AES.MODE_ECB).encrypt(pad(raw, AES.block_size))).decode("ascii")
+    return sealed.replace("+", "%2B")
+
+
+def platform_message(payload) -> str:
+    msg = payload.get("msg") if isinstance(payload, dict) else None
+    return str(msg).strip()[:60] if msg else ""
+
+
+class ZjyApi(BaseAPIClient):
+    def __init__(self, token: str = None, *, access_token: str = None):
+        super().__init__(BASE_URL)
+        self.user_info: Dict[str, Any] = {}
+        self.user_id: Optional[str] = None
+        if not access_token:
+            result = self.get("/auth/passLogin?token=%s" % token)
+            access_token = result.get("access_token") if isinstance(result, dict) else None
+        if access_token:
+            self.set_auth_token(access_token)
+            self.get_info(strict=True)
+
+    def get_info(self, strict: bool = True) -> None:
+        payload = authenticated_get(self, "/system/user/getInfo")
+        user = payload.get("user") if isinstance(payload, dict) else None
+        if not isinstance(user, dict) or not user.get("userId"):
+            raise PlatformUnavailable("职教云未返回有效账号信息，登录缓存已保留")
+        self.user_info = user
+        self.user_id = str(user["userId"])
+        logging.info("职教云登录成功：%s", user.get("nickName") or user.get("userName") or "当前账号")
+
+    def signed_in(self) -> bool:
+        try:
+            self.get_info()
+            return True
+        except AuthenticationExpired:
+            return False
+        except PlatformUnavailable:
+            return True
+
+    def my_course_list(self, page_num: int = 1, page_size: int = 9999, *, strict: bool = True) -> Dict[str, Any]:
+        return course_page(authenticated_get(self, "/spoc/courseInfoStudent/myCourseListNew",
+                                             params={"pageNum": page_num, "pageSize": page_size}))
+
+    # ------------------------------------------------------------ reads
+
+    def read(self, method: str, url: str, what: str, **kwargs) -> Any:
+        """One read, asked again when the platform trips over itself (code 500, a 5xx, a dropped connection).
+        A read that keeps failing raises: taken as empty it would show a course without any units."""
+        problem, retry = "", True
+        for pause in READ_PAUSES + (None,):
+            retry, response = True, None
+            try:
+                response = self.session.request(method, url, timeout=(10, 30), allow_redirects=False, **kwargs)
+                status = response.status_code
+                payload = response.json() if status == 200 else None
+            except requests.RequestException:
+                problem = "连不上职教云"
+            except ValueError:
+                problem = "职教云返回的内容无法解析"
+            else:
+                code = str(payload.get("code")) if isinstance(payload, dict) and "code" in payload else None
+                if status == 429 or code == "429":
+                    raise RequestRateLimited("平台请求过于频繁，请稍后重试")
+                if status in (401, 403) or code in ("401", "403"):
+                    raise AuthenticationExpired("平台登录已过期或无权访问")
+                if status == 200 and code in (None, "200"):
+                    return payload
+                if status != 200:
+                    problem, retry = "职教云返回 HTTP %s" % status, status >= 500
+                else:
+                    message = platform_message(payload)
+                    problem, retry = "职教云返回 code=%s%s" % (code, "（%s）" % message if message else ""), code == "500"
+            finally:
+                if response is not None:
+                    response.close()
+            if not retry or pause is None:
+                break
+            logging.info("%s没读到（%s），%.1f 秒后再读", what, problem, pause)
+            time.sleep(pause)
+        tried = "，连读 %d 次都没成功" % (len(READ_PAUSES) + 1) if retry else ""
+        logging.warning("%s没读到：%s%s", what, problem, tried)
+        raise PlatformUnavailable("%s没读到：%s%s，请稍后重试" % (what, problem, tried))
+
+    def study_nodes(self, course: Dict[str, Any], parent_id: Any = 0, level: int = 1) -> List[Dict[str, Any]]:
+        """One level of the course's directory. Leaves carry `speed`, the platform's own progress in percent."""
+        payload = self.read("GET", self.default_base_url + "/spoc/courseDesign/study/record", "课程目录", params={
+            "courseId": course["courseId"], "courseInfoId": course["courseInfoId"], "classId": course["classId"],
+            "parentId": parent_id, "level": level})
+        nodes = payload.get("data", payload.get("rows")) if isinstance(payload, dict) else payload
+        if not isinstance(nodes, list):
+            raise PlatformUnavailable("课程目录没读到：职教云返回的格式不对，请稍后重试")
+        return [node for node in nodes if isinstance(node, dict)]
+
+    def cell_info(self, cell_id: str, class_id: str) -> Dict[str, Any]:
+        """One courseware as its page opens it: the file, and this student's record on it (None: never opened)."""
+        payload = self.read("GET", self.default_base_url + "/spoc/courseDesign/getCellInfo", "课件",
+                            params={"id": cell_id, "classId": class_id})
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            raise PlatformUnavailable("课件没读到：职教云返回的格式不对，请稍后重试")
+        return data
+
+    def resource_args(self, short_url: str) -> Dict[str, Any]:
+        """What the preview knows about a file: {"duration": "00:03:35"} or {"page_count": 62}."""
+        payload = self.read("POST", "%s/%s/status" % (RESOURCE_URL, short_url), "课件时长",
+                            params={"userId": self.user_id, "productId": RESOURCE_PRODUCT})
+        for holder in (payload, payload.get("data") if isinstance(payload, dict) else None):
+            if isinstance(holder, dict) and isinstance(holder.get("args"), dict):
+                return holder["args"]
+        return {}
+
+    # ------------------------------------------------------------ writes
+
+    def study_record(self, record: Dict[str, Any]) -> Any:
+        """Save one study record, sent once: the caller checks what came back and then the cell itself."""
+        response = self.session.post(self.default_base_url + "/spoc/studyRecord",
+                                     json={"param": encrypt_param(record, self.access_token)},
+                                     timeout=(10, 30), allow_redirects=False)
+        try:
+            if response.status_code == 429:
+                raise RequestRateLimited("平台请求过于频繁，请稍后重试")
+            if response.status_code in (401, 403):
+                raise AuthenticationExpired("平台登录已过期或无权访问")
+            try:
+                data = response.json()
+            except ValueError:
+                data = None
+            if response.status_code != 200:
+                message = platform_message(data)
+                raise RuntimeError("职教云返回 HTTP %s%s" % (response.status_code, "（%s）" % message if message else ""))
+            return data
+        finally:
+            response.close()

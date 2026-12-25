@@ -10,6 +10,7 @@ from Crypto.Util.Padding import pad
 from core.api_client import READ_PAUSES, BaseAPIClient, RequestRateLimited
 from core.auth import AuthenticationExpired, PlatformUnavailable, authenticated_get
 from core.log import Logger
+from core.util import course_page
 
 logging = Logger(__name__).get_log()
 
@@ -118,7 +119,7 @@ class ZykApi(BaseAPIClient):
     ) -> Dict[str, Any]:
         endpoint = "/teacher/courseInfoStudent/myCourseList"
         params = {"pageNum": page_num, "pageSize": page_size}
-        res = authenticated_get(self, endpoint, params=params) if strict else self.get(endpoint, params=params)
+        res = course_page(authenticated_get(self, endpoint, params=params) if strict else self.get(endpoint, params=params))
         if isinstance(res, dict) and isinstance(res.get("rows"), list):
             return res
         if isinstance(res, list):

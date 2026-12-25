@@ -49,4 +49,6 @@ def authenticated_get(client, endpoint, params=None):
         raise AuthenticationExpired("平台登录已过期")
     if str(code) != "200":
         raise PlatformUnavailable("平台未确认请求成功，登录缓存已保留")
-    return data.get("data", data)
+    inner = data.get("data", data)
+    # RuoYi sends `data: null` beside what it answers with (rows, user): that is the outer object, not "nothing".
+    return data if inner is None else inner

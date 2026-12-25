@@ -52,6 +52,14 @@ def parse_response(response, endpoint=""):
         return None
 
 
+def course_page(payload):
+    """A course list page with `rows` always a list. An account without courses gets `rows: null, total: 0`;
+    any other missing list stays as it came, so the caller reports a failed read instead of "no courses"."""
+    if isinstance(payload, dict) and payload.get("rows") is None and str(payload.get("total")) == "0":
+        return dict(payload, rows=[])
+    return payload
+
+
 def parse_duration(duration: str) -> int:
     """
     将 'HH:MM:SS.sss' 或 'HH:MM:SS' 格式的 duration 转换为整数秒数。

@@ -268,7 +268,7 @@ class TimelineNodeTest(TimelineCase):
             ("restart_resume", {"by": "系统"}, "服务重启后接着跑"),  # 词本身已经说了是服务做的
             ("restart_resume", {"by": "系统", "note": "paused"}, "服务重启后带回（暂停中）"),
             ("restart_resume", {"note": "paused"}, "服务重启后带回（暂停中）"),
-            ("platform_login", {"platform": "mooc"}, "登录职教云"),
+            ("platform_login", {"platform": "mooc"}, "登录智慧职教"),
             ("platform_login", {"platform": "zhs"}, "登录智慧树"),
             ("platform_login", {"platform": "zyk"}, "登录资源库"),
             ("platform_logout", {"platform": "zhs"}, "退出智慧树"),

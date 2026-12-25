@@ -24,9 +24,9 @@ MAX_UNITS = 5000  # unit names remembered per run, to check report items against
 MAX_STORY_PAPERS = 50
 MAX_STORY_PROBLEMS = 30
 # A unit, paper or course type the code didn't know, kept whole so the code running later can read it again:
-# mooc.unit (a MOOC node, by fileType), zhs.ai_unit (智慧课程 resource, by resourcesType pair), zhs.course
+# mooc.unit and zjy.unit (a MOOC / 职教云 node, by fileType), zhs.ai_unit (智慧课程 resource, by resourcesType pair), zhs.course
 # (a course kind).
-UNIT_PARSERS = ("mooc.unit", "zhs.ai_unit", "zhs.course", "cx.unit")
+UNIT_PARSERS = ("mooc.unit", "zjy.unit", "zhs.ai_unit", "zhs.course", "cx.unit")
 PAPER_DONE = ("submitted", "saved", "preview")
 UNIT_RANK = {"failed": 3, "skipped": 2, "done": 1}  # one name on several units: the worst outcome stands
 

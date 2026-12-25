@@ -51,7 +51,7 @@ async function browserLogin(pid, resume = false) {
       // No tab of its own (a phone, or a blocked popup): this page goes to the SSO and the callback must bring it back.
       const started = await api(`/api/platforms/${pid}/login`, { method: "POST", body: { here: !tab } });
       if (started.open && tab) tab.location = started.open; else if (started.open) { location.href = started.open; return; } else tab?.close();
-      say("等待职教云登录", started.message);
+      say("等待登录", started.message);
     } catch (error) { tab?.close(); say("无法开始登录", error.message); button.disabled = false; return; }
   }
   while (!token.cancelled) {
@@ -60,7 +60,7 @@ async function browserLogin(pid, resume = false) {
     let result;
     try { result = await api(`/api/platforms/${pid}/login`); }
     catch (error) { if (resume) return; say("网络异常", error.message); continue; }  // resuming: no login was started
-    if (resume && result.status === "waiting") { say("等待职教云登录", "登录完成后自动回到这里"); button.textContent = "重新打开登录页"; }
+    if (resume && result.status === "waiting") { say("等待登录", "登录完成后自动回到这里"); button.textContent = "重新打开登录页"; }
     resume = false;
     if (result.status === "failed") { say("登录未完成", result.message); button.disabled = false; button.textContent = "重新打开登录页"; return; }
     if (result.status === "done") { token.cancelled = true; await afterLogin(pid); return; }
@@ -80,17 +80,10 @@ async function afterLogin(pid) {
   const back = state.returnTo;  // read first: a repaint may route away while this waits
   state.returnTo = "";
   toast("登录成功");
-  const current = platformOf(pid);
-  const linked = current?.login === "browser"
-    ? state.platforms.filter((x) => x.login === "browser").map((x) => x.id)
-    : [pid];
-  linked.forEach(forgetPlatform);
+  forgetPlatform(pid);
   await refreshState();
   // Go in now: the platform takes a second or more for the course list, and the page fills in when it lands.
   const courses = state.courses[pid] ? null : loadCourses(pid);
-  for (const id of linked) {
-    if (id !== pid && platformOf(id)?.logged_in && !state.courses[id]) loadCourses(id);
-  }
   if (back) { go(back); return; }
   switchPlatform(pid);
   // The desktop opens the first course once the list is in (as boot does), unless the user went elsewhere.
@@ -116,7 +109,9 @@ function unshelveCourses() {
 }
 async function readCourses(pid) {
   try {
-    state.courses[pid] = (await api(`/api/platforms/${pid}/courses`)).courses;
+    const read = await api(`/api/platforms/${pid}/courses`);
+    state.courses[pid] = read.courses;
+    if (read.unread?.length) toast(`${read.unread.join("、")}的课程没读到`);
     try { sessionStorage.setItem(courseShelf(), JSON.stringify(state.courses)); } catch { /* full or blocked */ }
   }
   catch (error) { toast(error.message); state.courses[pid] = state.courses[pid] || []; }

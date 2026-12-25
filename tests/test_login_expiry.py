@@ -67,7 +67,7 @@ class ExpireTest(unittest.TestCase):
         platform.spec = dict(platform.spec, api=Mock(side_effect=AuthenticationExpired("过期")))
         with self.assertRaises(HttpError) as caught:
             self.app.courses.list("mooc")
-        self.assertEqual((caught.exception.status, str(caught.exception)), (401, "MOOC 登录已过期，请重新登录"))
+        self.assertEqual((caught.exception.status, str(caught.exception)), (401, "智慧职教 登录已过期，请重新登录"))
         self.assertIsNone(self.store.session("mooc"))
         self.assertEqual([p["lapsed"] for p in self.app.state()["platforms"] if p["id"] == "mooc"], [True])
 

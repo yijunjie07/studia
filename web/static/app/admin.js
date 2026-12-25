@@ -76,7 +76,10 @@ function stopWord(by) { return by === "系统" || by === "定时" ? `${by}停止
 // Who stopped it, for the hover line.
 const stopWho = (by) => (by === "系统" || by === "定时" ? by : by ? "管理员" : "本人");
 // What a person did, in a word or two; who did it for them leads the word.
-const ACTION_PLATFORM = { mooc: "职教云", zhs: "智慧树", zyk: "资源库", cx: "学习通" };
+const PLATFORM_FACET = [["mooc", "智慧职教"], ["zhs", "智慧树"], ["cx", "学习通"]];
+// 资源库 was a platform of its own once; its old records are found under 智慧职教.
+const OLD_PLATFORM = { zyk: "mooc" };
+const ACTION_PLATFORM = { mooc: "智慧职教", zhs: "智慧树", zyk: "资源库", cx: "学习通" };
 const ACTION_WORD = { pause: "暂停", continue: "继续", timer_off: "取消定时暂停", move: "调整顺序", stop: "停止",
   restart_resume: "服务重启后接着跑", signin: "登录 Studia" };
 function actionWord(e) {
@@ -121,7 +124,7 @@ function timelineFacets(events) {
     ["result", "结果", [...Object.entries(TONE_WORD).map(([k, name]) => [k, name, (e) => e.type !== "action" && toneOf(e) === k]),
       ["action", "操作", (e) => e.type === "action"]]],
     ["who", "成员", [...new Set(evs.map(whoOf))].map((name) => [name, name, (e) => whoOf(e) === name])],
-    ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"], ["zyk", "资源库"], ["cx", "学习通"]].map(([k, name]) => [k, name, (e) => e.platform === k])],
+    ["platform", "平台", PLATFORM_FACET.map(([k, name]) => [k, name, (e) => (OLD_PLATFORM[e.platform] || e.platform) === k])],
     ["job", "任务", [["study", "自动学习", (e) => e.job_kind === "study"], ["answer", "AI 答题", (e) => e.job_kind === "answer"],
       ["other", "其他", (e) => e.type === "run" && e.job_kind !== "study" && e.job_kind !== "answer"]]],
   ];
@@ -644,7 +647,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
     const enabled = data.reports?.enabled !== false;
     const STATUS_META = Object.fromEntries(Object.entries(ADAPT_STATUS).map(([k, [, word]]) => [k, [{ open: "wait", fixing: "blue" }[k] || "", word]]));
     const TIMELINE_WORD = { open: "发现", fixing: "处理中", resolved: "已修好", ignored: "不支持" };
-    const PLAT_NAME = { mooc: "MOOC", zhs: "智慧树", zyk: "资源库", cx: "学习通" };
+    const PLAT_NAME = { mooc: "智慧职教", zhs: "智慧树", zyk: "资源库", cx: "学习通" };
     const gapTagOf = (platform, item) => `${platform}|${item?.kind || item?.code || "job_error"}`;
     const gapOptions = [];
     const seenGap = new Set();
@@ -667,7 +670,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
     const FACETS = [
       ["status", "状态", Object.keys(ADAPT_STATUS).map((k) => [k, ADAPT_STATUS[k][1]]).map(([k, name]) => [k, name, (r) => r.status === k])],
       ...(gapOptions.length ? [["gap", "缺口", gapOptions]] : []),
-      ["platform", "平台", [["mooc", "MOOC"], ["zhs", "智慧树"], ["zyk", "资源库"], ["cx", "学习通"]].map(([k, name]) => [k, name, (r) => r.platform === k])],
+      ["platform", "平台", PLATFORM_FACET.map(([k, name]) => [k, name, (r) => (OLD_PLATFORM[r.platform] || r.platform) === k])],
       ["job", "任务", [["study", "自动学习", (r) => r.job_kind === "study"], ["answer", "AI 答题", (r) => r.job_kind === "answer"],
         ["other", "其他", (r) => r.job_kind !== "study" && r.job_kind !== "answer"]]],
     ];
@@ -850,7 +853,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
           <span class="row_btns"><button class="btn small" data-site-pace="steady" aria-pressed="${!fast}">稳妥</button><button class="btn small" data-site-pace="fast" aria-pressed="${fast}" ${fast ? "" : 'data-confirm="确认用快速"'}>快速</button></span></div></div>
       <div class="section"><h2>答案记忆</h2></div>
       <div class="models"><div class="model plain"><span class="m1"><b>智慧树 ${data.memory.questions} 题</b><small class="sans">${data.memory.confirmed} 题已确认正确</small></span></div>
-        <div class="model plain"><span class="m1"><b>MOOC ${data.memory.mooc.questions} 题</b><small class="sans">平台公布的标准答案</small></span></div></div>`;
+        <div class="model plain"><span class="m1"><b>智慧职教 ${data.memory.mooc.questions} 题</b><small class="sans">平台公布的标准答案</small></span></div></div>`;
   } else {
     const pad2 = (n) => String(n).padStart(2, "0");
     const local = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;

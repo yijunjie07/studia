@@ -8,6 +8,7 @@ import requests
 from core.log import Logger
 from core.api_client import READ_PAUSES, BaseAPIClient, RequestRateLimited
 from core.auth import AuthenticationExpired, authenticated_get, PlatformUnavailable
+from core.util import course_page
 
 logging = Logger(__name__).get_log()
 
@@ -130,8 +131,8 @@ class AIMoocApi(BaseAPIClient):
             "queryType": query_type
         }
         if strict:
-            return authenticated_get(self, endpoint, params=params)
-        return self.get(endpoint, params=params)
+            return course_page(authenticated_get(self, endpoint, params=params))
+        return course_page(self.get(endpoint, params=params))
 
     def read_list(self, endpoint: str, params: Dict[str, Any], what: str) -> List[Any]:
         """A list the course page and study jobs build on. A failed read raises instead of answering None:
