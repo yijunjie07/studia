@@ -11,11 +11,13 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 import requests
 
 from core.api_client import READ_PAUSES
+from core.concurrency import INTERACTIVE_WORKERS
 from core.exam_errors import ExamError, ExamServiceError, PlatformRefusal, TaskUnavailableError
 from core.log import Logger
 from core.observability.events import record_upstream_failure
@@ -24,6 +26,8 @@ logger = Logger(__name__).get_log()
 
 PAPER = "/spoc/exam/paper"
 EXAM = "2"  # categoryId
+RETURNED = "-1"  # handed back by the teacher to do again; elsewhere in these lists -1 would read 未开始
+UNLIMITED = 10  # a `frequency` above this means no limit
 SUBMITTED = ("1", "2")  # handed in, and marked
 DIGITS = {c: i for i, c in enumerate("零一二三四五六七八九")}
 # item typeId: 1 题库, 2 登分 (the teacher only enters a score), 3 附件 (core.task_capabilities), 4 数字教材
@@ -187,13 +191,50 @@ class ZjyExamAPI:
                     row["_unavailable"] = ("暂不支持", reason)
                 elif str(category) == EXAM:
                     row["_start"] = True  # opening it starts the exam: never picked for the person
-                if str(row.get("status")) in SUBMITTED:
-                    row["_handed_in"] = True
+                if str(row.get("isRecovery")) == "1":
+                    row["_unavailable"] = ("已归档", "老师已归档，平台不再接受作答。")
                 items[str(row.get("id"))] = row
                 self.register(row)
             if len(rows) < 100:
+                tried = [row for row in items.values() if row.get("status") is not None]
+                with ThreadPoolExecutor(INTERACTIVE_WORKERS) as pool:
+                    list(pool.map(self._again, tried))
                 return sorted(items.values(), key=_paper_number)
         raise ExamError("试卷列表超过分页上限")
+
+    def _left(self, item):
+        """How many more times the platform lets this paper be done (None: no limit): its own test for 开始作答."""
+        if _whole(item.get("frequency")) > UNLIMITED:
+            return None
+        info = self.request("GET", "/spoc/exam/info", read="剩余作答次数", params={
+            "id": item["id"], "classId": item["classId"]}).get("data")
+        if not isinstance(info, dict) or info.get("answerCount") is None:
+            raise ExamError("剩余作答次数没读到")
+        return _whole(info["answerCount"])
+
+    def _again(self, row):
+        """A paper with an attempt on it: done with, or open for another one?"""
+        returned = str(row["status"]) == RETURNED
+        if returned:
+            row.update(status=None, _returned=True)
+        else:
+            row["_handed_in"] = True
+        if row.get("_unavailable") or str(row.get("typeId")) == "3" or str(row.get("examStatus")) == "3":  # attachment; over
+            return
+        if not returned and _whole(row.get("frequency")) <= 1:
+            row["answerCount"] = -1
+            return
+        try:
+            left = self._left(row)
+        except ExamError as error:
+            logger.info("职教云试卷「%s」%s", row.get("name"), error)
+            row["_unavailable"] = ("状态未知", "剩余作答次数没读到，请刷新重试。")
+            return
+        row["answerCount"] = -1 if left == 0 else left
+        if left != 0 and returned:
+            row["_redo"] = True
+        elif left:  # may be done again, but nothing asks for it: never picked for the person
+            row["_left"] = left
 
     @staticmethod
     def _unanswerable(row, category):
@@ -236,7 +277,9 @@ class ZjyExamAPI:
             return "not_started"
         if statuses & set(SUBMITTED):
             return "submitted"
-        return "draft" if statuses == {"0"} else "unknown"
+        if "0" in statuses:
+            return "draft"
+        return "not_started" if RETURNED in statuses else "unknown"
 
     # ------------------------------------------------------------ one paper
 
@@ -246,11 +289,11 @@ class ZjyExamAPI:
             raise TaskUnavailableError(item["_unavailable"][1], "adaptation")
         before = self._records(exam_id)
         statuses = {str(row.get("status")) for row in before}
-        if statuses & set(SUBMITTED):
-            raise TaskUnavailableError("这份试卷已经交过了，不会重复作答。", "eligibility")
+        if statuses - {"0"} and self._left(item) == 0:  # asked again right before opening it
+            raise TaskUnavailableError("这份试卷的作答次数已用完。", "eligibility")
         if str(item.get("categoryId")) == EXAM:
             return self._open_exam(item)
-        if statuses:
+        if "0" in statuses:
             raise TaskUnavailableError("平台上有一份没交的作答，请先在平台交掉。", "eligibility")
         paper = self.request("GET", PAPER, params={
             "id": exam_id, "classId": item["classId"], "groupId": item.get("groupId") or "", "device": "1"})

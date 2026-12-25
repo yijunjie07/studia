@@ -10,6 +10,7 @@ _UNAVAILABLE_FAILURE_CLASS = {
     "时间未知": "adaptation",
     "状态未知": "adaptation",
     "次数用完": "eligibility",
+    "已归档": "eligibility",
     "未开始": "eligibility",
     "已截止": "eligibility",
     "已满分": "eligibility",

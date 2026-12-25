@@ -20,7 +20,7 @@ from web.replay import replay_unit
 from web.sandbox import icve_course, study_nodes
 from zjy.api import ZjyApi, encrypt_param
 from zjy.exam_api import ZjyExamAPI
-from zjy.main import ZjyHandler, course_units
+from zjy.main import ZjyHandler, course_units, mark_bare
 from zjy.rules import file_total, resolve_zjy_rule
 
 COURSE = {"_site": "zjy", "id": "enrol", "courseId": "c", "courseInfoId": "ci", "classId": "k", "courseName": "语文",
@@ -95,6 +95,38 @@ class StudyTest(unittest.TestCase):
         self.assertEqual([(c["name"], [(u["id"], u["state"]) for u in c["units"]]) for c in chapters],
                          [("第一章", [("n1", "done"), ("n2", "queued")])])
         self.assertEqual(course_units(site, dict(COURSE, isCriteria=0)), [])
+
+    def test_a_timed_chapter_waits_for_its_time(self, _):
+        tree = self.tree(leaf(1), leaf(2, controlType=2, fixedPublishTime="2020-01-01 08:00:00"))
+        site = FakeSite(tree)
+        self.assertEqual([u["state"] for u in course_units(site, COURSE)[0]["units"]], ["queued", "queued"])
+        tree["b"][0].update(topicControlType="2", topicFixedPublishTime="2999-01-02 08:00:00")  # on the folder above
+        units = course_units(site, COURSE)[0]["units"]
+        self.assertEqual([(u["state"], u["note"]) for u in units], [("skipped", "2999-01-02 08:00 开放")] * 2)
+        self.study(site)
+        self.assertEqual(site.sent, [])
+
+    def test_a_simulation_that_is_a_video_is_learned_as_one(self, _):
+        film = leaf(1, "虚拟仿真", fileUrl=json.dumps({"url": "doc/g@a.mp4"}))
+        site = FakeSite(self.tree(film, leaf(2, "SZJC")))
+        site.resource_args = lambda url: {"duration": "00:00:55"}
+        handler = self.study(site)
+        self.assertEqual({row["totalNum"] for row in site.sent}, {55})
+        self.assertEqual(handler.findings, [])
+        self.assertTrue(resolve_zjy_rule("虚拟仿真", '{"url":"a.zip"}').known)
+        self.assertFalse(resolve_zjy_rule("新类型", '{"url":"a.mp4"}').known)
+        self.assertEqual(course_units(site, COURSE)[0]["units"][1]["state"], "skipped")  # 数字教材
+
+    def test_courses_without_courseware_are_told_apart_from_unlearned_ones(self, _):
+        rows = [dict(COURSE, studySpeed=0), dict(COURSE, studySpeed=0, isCriteria=0), dict(COURSE, studySpeed=3)]
+        mark_bare(FakeSite(self.tree(leaf(1))), rows)
+        self.assertEqual([row.get("_bare") for row in rows], [False, True, None])
+        rows = [dict(COURSE, studySpeed=0)]
+        mark_bare(FakeSite({}), rows)
+        self.assertTrue(rows[0]["_bare"])
+        rows = [dict(COURSE, studySpeed=0)]
+        mark_bare(Mock(study_nodes=Mock(side_effect=PlatformUnavailable("忙"))), rows)
+        self.assertNotIn("_bare", rows[0])
 
     def test_courseware_is_opened_then_finished_and_checked(self, _):
         site = FakeSite(self.tree(leaf(1), leaf(2, "ppt"), leaf(3, "png"), leaf(4, speed=100)))
@@ -177,6 +209,7 @@ class ExamTest(unittest.TestCase):
         self.api.session.request.side_effect = self.serve
         self.records, self.items, self.calls, self.body = [], [], [], None
         self.makes = [{"id": "real", "status": 1}]
+        self.left = 0
         self.beat_reply = {"code": 200, "data": {"time": 100}}
         self.exam = {"name": "期末", "duration": "60", "surplusSecond": 3000, "signId": "a+b", "groupId": "g", "optionDisorder": 1,
                      "taskExamRecord": {"id": "real", "status": 0},
@@ -196,6 +229,9 @@ class ExamTest(unittest.TestCase):
         if path == "/spoc/exam/paper":
             self.assertEqual((kwargs["params"]["classId"], kwargs["params"]["device"]), ("k", "1"))
             return reply({"name": "作业", "duration": "0", "questions": [QUESTION, {"id": "q2", "typeId": 6, "title": "谈谈"}]})
+        if path == "/spoc/exam/info":
+            self.assertEqual(kwargs["params"], {"id": "e", "classId": "k"})
+            return reply({"code": 200, "data": {"answerCount": self.left}})
         if path == "/spoc/exam/loadExamPaper":
             self.assertEqual(kwargs["json"], {"device": "1", "id": "e", "resitId": None, "classId": "k"})
             return reply({"code": 200, "data": self.exam})
@@ -287,6 +323,40 @@ class ExamTest(unittest.TestCase):
         for category, extra in ((2, {}), (2, {"typeId": "2"}), (1, {"typeId": "3"}), (1, {"questionSettingMethod": "3"})):
             self.assertEqual(task_availability(self.listed(category, **dict(over, **extra)), category).label, "已截止")
         self.assertEqual(task_availability(self.listed(1, typeId="3"), 1).label, "暂不支持")
+
+    def test_a_paper_out_of_attempts_is_not_offered(self):
+        item = self.listed(status=2, frequency="1")
+        self.assertEqual(task_availability(item, 1).label, "次数用完")
+        self.assertNotIn(("GET", "/spoc/exam/info"), self.calls)
+        self.assertEqual(task_availability(self.listed(status=1, frequency="2"), 1).label, "次数用完")
+
+    def test_a_paper_with_attempts_left_may_be_done_again_but_is_not_called_for(self):
+        self.left = 1
+        self.records = [{"id": "old", "status": 2}]
+        item = self.listed(status=2, frequency="2")
+        self.assertTrue(task_availability(item, 1).available)
+        self.assertEqual((item["_left"], item["_handed_in"], "_redo" in item), (1, True, False))
+        self.assertTrue(self.api.paper("e")["questions"])
+        self.left = 0  # used up elsewhere since the list was read
+        with self.assertRaises(TaskUnavailableError):
+            self.api.paper("e")
+
+    def test_a_paper_the_teacher_returned_is_to_be_done_again(self):
+        self.left = 1
+        self.records = [{"id": "old", "status": -1}]
+        item = self.listed(status=-1, frequency="1")
+        self.assertTrue(task_availability(item, 1).available)  # -1 is 未开始 on the other sites
+        self.assertTrue(item["_redo"] and item["_returned"])
+        self.assertEqual(self.api.completion_status("e"), "not_started")
+        task = self.api.paper("e")["taskExamRecord"]["id"]
+        self.records.append({"id": "real", "status": 1})
+        self.assertTrue(self.api.verify_submitted("e", task))
+
+    def test_a_count_that_cannot_be_read_or_an_archived_paper_is_not_offered(self):
+        self.left = None
+        self.assertEqual(task_availability(self.listed(status=2, frequency="3"), 1).label, "状态未知")
+        self.assertTrue(task_availability(self.listed(status=2, frequency="99"), 1).available)  # no limit
+        self.assertEqual(task_availability(self.listed(isRecovery=1), 1).label, "已归档")
 
     def test_the_list_itself_tells_what_was_handed_in(self):
         for status in (1, 2):

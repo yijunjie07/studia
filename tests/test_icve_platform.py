@@ -62,6 +62,16 @@ class IcveTest(unittest.TestCase):
         self.app.login.logout("mooc")
         self.assertIsNone(self.store.session("mooc"))
 
+    def test_courses_with_nothing_to_learn_and_courses_named_alike_can_be_told_apart(self):
+        self.sign_in()
+        row = dict(ROWS["zjy"], studySpeed=0, presidingTeacher="甲")
+        self.clients["zjy"].my_course_list.return_value = {"rows": [row, dict(row, courseInfoId="i4", presidingTeacher="乙")]}
+        self.clients["zjy"].study_nodes.side_effect = lambda course: [] if course["courseInfoId"] == "i3" else [{"id": "a"}]
+        bare, other = self.app.courses.list("mooc")["courses"][-2:]
+        self.assertEqual((bare["type"], other["type"]), ("一班 · 甲", "一班 · 乙"))
+        self.assertEqual((bare["bare"], bare["progress"], bare["features"]["study"]), (True, None, False))
+        self.assertEqual(("bare" in other, other["progress"], other["features"]["study"]), (False, 0, True))
+
     def test_one_site_refusing_the_sign_in_fails_all_of_it(self):
         SITES["zyk"]["api"].side_effect = PlatformUnavailable("维护中")
         self.sign_in()

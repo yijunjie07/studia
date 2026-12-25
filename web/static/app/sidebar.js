@@ -89,7 +89,7 @@ function platformStatus(p) {
 }
 const PHONE = matchMedia("(max-width: 860px)");
 // Studia's history keeps only the last few jobs, and courses learnt on the platform never enter it: go by the platform's progress.
-const learnt = (c) => Number(c.progress) >= 100 ? "已学完" : Number(c.progress) > 0 ? "还没学完" : "还没学过";
+const learnt = (c) => c.bare ? "没有课件" : Number(c.progress) >= 100 ? "已学完" : Number(c.progress) > 0 ? "还没学完" : "还没学过";
 function homeOf(p) {
   if (!p.logged_in) return `#/login/${p.id}`;
   // Phones open the course list (the 课程 tab); the desktop sidebar already lists them, so open the first course.
@@ -180,8 +180,8 @@ function renderSidebar() {
   const p = currentPlatform();
   if (!p) return;
   const view = state.view;
-  const item = (hash, icon, label, extra = "", cls = "") =>
-    `<button class="nav_item ${cls}" data-go="${hash}" aria-current="${view === hash || view.startsWith(`${hash}/`)}">${icon}<span class="label">${esc(label)}</span>${extra}</button>`;
+  const item = (hash, icon, label, extra = "", cls = "", title = "") =>
+    `<button class="nav_item ${cls}" data-go="${hash}" aria-current="${view === hash || view.startsWith(`${hash}/`)}">${icon}<span class="label" title="${esc(title)}">${esc(label)}</span>${extra}</button>`;
   patch($(".switcher_wrap"), platSwitcher("side"));
 
   const courses = [];
@@ -193,7 +193,7 @@ function renderSidebar() {
   else courses.push(...state.courses[p.id].map((c) => {
     const busy = state.jobs.some((j) => j.platform === p.id && j.course === c.id);
     return item(`#/course/${p.id}/${c.id}`, ring(c.progress, inkOf(c)), c.name,
-      busy ? '<span class="live"></span>' : c.progress == null ? "" : `<span class="count">${esc(c.progress)}%</span>`);
+      busy ? '<span class="live"></span>' : c.progress == null ? "" : `<span class="count">${esc(c.progress)}%</span>`, "", [c.name, c.type].filter(Boolean).join(" · "));
   }));
   if (!courses.length) courses.push(`<div class="nav_item quiet"><span class="label">没有课程</span></div>`);
   patch($(".nav"), item("#/jobs", ICON.pulse, "任务", jobPill())

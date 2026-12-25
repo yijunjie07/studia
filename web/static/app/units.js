@@ -93,7 +93,7 @@ document.addEventListener("mouseover", (event) => {
   const u = grid && unitsOf(grid.dataset.k)?.[ci]?.units[ui];
   if (!u) { tip.classList.remove("show"); return; }
   const kind = kindWord(u.kind);
-  tip.innerHTML = `<b>${esc(u.name)}</b><br><span class="mono">${esc([kind, u.minutes ? `${u.minutes} 分钟` : "", UNIT_WORD[u.state]].filter(Boolean).join(" · "))}</span>`;
+  tip.innerHTML = `<b>${esc(u.name)}</b><br><span class="mono">${esc([kind, u.minutes ? `${u.minutes} 分钟` : "", u.note || UNIT_WORD[u.state]].filter(Boolean).join(" · "))}</span>`;
   const r = cell.getBoundingClientRect();
   tip.style.left = `${Math.max(8, Math.min(innerWidth - 270, r.left - 8))}px`;
   tip.style.top = `${r.bottom + 8}px`;

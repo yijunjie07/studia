@@ -1,10 +1,15 @@
 """How each kind of 职教云 courseware is finished: the page counts seconds of a video, pages of a document, and
 one for anything that is simply opened."""
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any, Callable, Dict, Optional
 
+from core.task_capabilities import PLATFORM_TIMEZONE
+
 CONTAINERS = ("父节点", "子节点", "文件夹")
+_TIMED = (("controlType", "fixedPublishTime"), ("topicControlType", "topicFixedPublishTime"),
+          ("cellControlType", "cellFixedPublishTime"))
 
 
 @dataclass(frozen=True)
@@ -20,6 +25,7 @@ _PAGES = ZjyUnitRule("study", "pages", "文档")
 _INSTANT = ZjyUnitRule("study", "instant", "打开即完成")
 _ATTACHMENTS = ZjyUnitRule("study", "attachments", "知识点讲解")
 _ANSWERED = ZjyUnitRule("answered", label="在答题里")
+_TEXTBOOK = ZjyUnitRule("unsupported", label="数字教材请在平台学习")
 _FALLBACK = ZjyUnitRule("study", "instant", "未收录类型（兜底）", known=False)
 
 # The page's own split by file extension (toPre), and the catalog's fileType words.
@@ -30,12 +36,28 @@ _KINDS = {
               "链接 外链 link linkurl url",
     _ATTACHMENTS: "知识点讲解 图文",
     _ANSWERED: "作业 测验 考试 讨论",
+    _TEXTBOOK: "szjc",
 }
 RULES = {word: rule for rule, words in _KINDS.items() for word in words.split()}
 
 
-def resolve_zjy_rule(file_type: Optional[str]) -> ZjyUnitRule:
-    return RULES.get(str(file_type or "").strip().lower(), _FALLBACK)
+def resolve_zjy_rule(file_type: Optional[str], raw: Any = None) -> ZjyUnitRule:
+    """The rule for one courseware; `raw` is its file. A 虚拟仿真 says nothing about how it is learned (it may be a
+    plain video), nor does a type not seen before: those go by the file itself."""
+    kind = str(file_type or "").strip().lower()
+    if kind in RULES:
+        return RULES[kind]
+    by_file = RULES.get(str(file_of(raw).get("url") or "").rsplit(".", 1)[-1].lower())
+    if kind == "虚拟仿真":
+        return by_file or _INSTANT
+    return replace(by_file, label=_FALLBACK.label, known=False) if by_file else _FALLBACK
+
+
+def opens_at(node: Dict[str, Any], now: Optional[datetime] = None) -> str:
+    """When a chapter or courseware the teacher timed opens; empty once it is open. The page checks all three levels."""
+    now = (now or datetime.now(PLATFORM_TIMEZONE)).strftime("%Y-%m-%d %H:%M:%S")
+    times = [str(node.get(time) or "") for control, time in _TIMED if str(node.get(control)) == "2"]
+    return max([time for time in times if time > now], default="")
 
 
 def is_done(node: Dict[str, Any]) -> bool:

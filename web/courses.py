@@ -2,6 +2,7 @@
 each kept a while in its Platform's cache (CACHE_TTL) and dropped when a job changes it (Courses.forget)."""
 import re
 import time
+from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 
 import core.log
@@ -85,13 +86,16 @@ def _course(pid, row, shares=None):
         progress = round(float(progress))
     except (TypeError, ValueError):
         progress = None
+    bare = {"bare": True} if row.get("_bare") else {}
+    if bare:  # nothing to learn is not 0 % learned
+        progress = None
     return {"id": _course_id(pid, row), "platform": pid, "name": row.get("courseName") or "未命名课程",
             # 学习通 has no course type; its course list names the teacher instead.
             # A 职教云 course's offering is mostly named like the course; the class tells more.
             "type": (row.get("className") if row.get("_site") == "zjy" else row.get("courseInfoName")
                      or (row.get("teacher") if pid == "cx" else "")) or "",
             "kind": z.get("kind") or row.get("_site") or pid, "progress": progress,
-            "features": course_features(pid, row, shares), "shares": shares}
+            "features": course_features(pid, row, shares), "shares": shares, **bare}
 
 
 class Courses:
@@ -122,8 +126,12 @@ class Courses:
         with self.app.lock:
             platform.rows = rows
         platform.unread = result.get("unread") or [] if isinstance(result, dict) else []
-        return {"courses": [_course(pid, row, shares.get(_course_id(pid, row))) for row in rows],
-                "unread": platform.unread}
+        courses = [_course(pid, row, shares.get(_course_id(pid, row))) for row in rows]
+        alike = Counter((course["name"], course["type"]) for course in courses)
+        for course, row in zip(courses, rows):  # the same course from two teachers
+            if alike[course["name"], course["type"]] > 1 and row.get("presidingTeacher"):
+                course["type"] = " · ".join(filter(None, (course["type"], row["presidingTeacher"])))
+        return {"courses": courses, "unread": platform.unread}
 
     def _score_shares(self, platform, client, rows):
         """Each shared course's assessment rule (course id -> shares), read side by side and kept a while.
@@ -257,7 +265,7 @@ class Courses:
             name = (item.get("name") if pid in ("zhs", "cx") else paper_display_name(item)) or "未命名试卷"
             kind_label = "作业" if pid == "zhs" and category == 1 else "考试" if pid == "zhs" else (
                 "章节测验" if pid == "cx" else task_type_label(item, category))
-            status_label = ("已提交" if done else availability.label or ("未开考" if item.get("_start") else None)
+            status_label = ("退回重做" if item.get("_returned") and availability.available else "已提交" if done else availability.label or ("未开考" if item.get("_start") else None)
                             or STATUS_LABEL.get(item.get("_completion_status"), "未作答"))
             unknown_mooc_type = pid == "mooc" and item.get("typeId") not in (None, "", 1, "1", 3, "3", 4, "4")
             if (not availability.available and availability.label in diagnostic_labels) or unknown_mooc_type:
@@ -290,7 +298,7 @@ class Courses:
                 "start": bool(item.get("_start")),  # and entering it starts the exam
                 "hint": item.get("_hint", ""),
                 "redo": bool(item.get("_redo")),
-                "redo_left": item.get("answerCount") if item.get("_redo") else None,
+                "redo_left": item.get("answerCount") if item.get("_redo") else item.get("_left"),
             })
         avail_count = sum(1 for r in result if r["available"])
         done_count = sum(1 for r in result if r["done"])
