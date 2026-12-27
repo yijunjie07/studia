@@ -196,13 +196,17 @@ class ZjyHandler:
         """Report one courseware the way its page does: opened, then learned to the end."""
         base = {"courseInfoId": course["courseInfoId"], "classId": course["classId"], "sourceId": node["id"]}
         opened = {"actualNum": 1, "lastNum": 1, "studyTime": 1}
+
+        def total_for(rule, raw):
+            return file_total(rule, raw, self.client.resource_args, parse_duration,
+                              pptx_pages=getattr(self.client, "pptx_pages", None))
+
         files = cell.get("knowledgeExplainStudyDetails") or []
         if rule.strategy == "attachments" and files:
             totals = []
             for file in files:
                 kind = file.get("fileType") or str(file_of(file.get("fileUrl")).get("url") or "").rsplit(".", 1)[-1]
-                totals.append(file_total(resolve_zjy_rule(kind), file.get("fileUrl"),
-                                         self.client.resource_args, parse_duration))
+                totals.append(total_for(resolve_zjy_rule(kind), file.get("fileUrl")))
             for file, total in zip(files, totals):
                 self._send(dict(base, actualNum=total, lastNum=total, totalNum=sum(totals), studyTime=REPORT_SECONDS,
                                 resourceId=file.get("resourceId"), resourceTotalNum=total))
@@ -213,7 +217,7 @@ class ZjyHandler:
             raw = cell.get("fileUrl") or node.get("fileUrl")
             if not file_of(raw) and not cell.get("linkUrl"):
                 raise RuntimeError("课件文件已失效")
-            total = 1 if not file_of(raw) else file_total(rule, raw, self.client.resource_args, parse_duration)
+            total = 1 if not file_of(raw) else total_for(rule, raw)
         if not cell.get("studentStudyRecord"):
             self._send(dict(base, totalNum=total, **opened))
         if total > 1 or cell.get("studentStudyRecord"):

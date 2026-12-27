@@ -442,7 +442,12 @@ class AnswerRunner:
         if not task_id:
             return None
         try:
-            return attempt_state(self.api.records(exam_id), task_id)
+            records = self.api.records(exam_id)
+            # Some sites create the first record only on hand-in. An empty list alone proves nothing.
+            can_reopen = getattr(self.api, "can_reopen_unrecorded", None)
+            if not records and can_reopen and can_reopen(exam_id, previous) is True:
+                return "not_started"
+            return attempt_state(records, task_id)
         except ExamServiceError:
             raise
         except ExamError as exc:
@@ -540,13 +545,16 @@ class AnswerRunner:
                     self.output("上次交卷已核对：%s 平台已收到" % paper_display_name(item))
                     self.learn(course, exam_id, [task_id])
                     return report
-                if state != "draft":
+                if state not in ("draft", "not_started"):
                     self.reused = True
                     self.progress.questions("交卷结果待确认", 0)
                     self.output("跳过已有交卷记录：%s（%s）" % (paper_display_name(item), previous["status"]))
                     # Nothing new was sent: an old unknown does not stop the papers after it.
                     return {**{key: value for key, value in previous.items() if key != "stop_queue"}, "reused": True}
-                self.output("上次交卷没有成功（平台上仍是草稿）：%s，用已生成的答案重新交卷" % paper_display_name(item))
+                if state == "not_started":
+                    self.output("平台确认没有作答记录：%s，重新取卷" % paper_display_name(item))
+                else:
+                    self.output("上次交卷没有成功（平台上仍是草稿）：%s，用已生成的答案重新交卷" % paper_display_name(item))
         submitted_task_ids = [str(value) for value in previous.get("submitted_task_ids", []) if value]
         if previous.get("status") == "submitted" and previous.get("task_id"):
             submitted_task_ids.append(str(previous["task_id"]))

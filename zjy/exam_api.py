@@ -25,6 +25,8 @@ from core.observability.events import record_upstream_failure
 logger = Logger(__name__).get_log()
 
 PAPER = "/spoc/exam/paper"
+HAND_IN = "/spoc/exam/record"
+NULL_NUMBER = 'code=500：For input string: "null"'
 EXAM = "2"  # categoryId
 RETURNED = "-1"  # handed back by the teacher to do again; elsewhere in these lists -1 would read 未开始
 UNLIMITED = 10  # a `frequency` above this means no limit
@@ -45,6 +47,11 @@ def _paper_number(item):
         tens, _, ones = text.partition("十")
         return DIGITS.get(tens[-1:], 1) * 10 + DIGITS.get(ones[:1], 0)
     return int("".join(str(DIGITS[c]) for c in text))
+
+
+def _optional_id(value, fallback=""):
+    """Missing ids need not be numeric; keep an actual group 0 distinct from an empty field."""
+    return fallback if value in (None, "", "null") else value
 
 
 def _record_id(record):
@@ -89,11 +96,12 @@ class ZjyExamAPI:
         self.user_id = client.user_id
         self.base_url = client.default_base_url.rstrip("/")
         self.session = session or requests.Session()
-        self.session.headers.update({"Authorization": "Bearer " + (client.access_token or "")})
+        # The study site's authenticated request interceptor (b775) sends both, including on /exam/record.
+        self.session.headers.update({"Authorization": "Bearer " + (client.access_token or ""), "log-equipment": "3"})
         self._lock = threading.Lock()
         self._items = {}    # exam id -> its row of the list: records and hand-ins need the class it belongs to
         self._papers = {}   # exam id -> {question id: raw question} of the opened paper
-        self._attempts = {}  # stand-in attempt id -> {"exam", "before": record ids from before, "real": record id}
+        self._attempts = {}  # stand-in id -> group, history before opening, and the record made on hand-in
         self._exams = {}    # exam id -> the opened 考试: its record id, signature, group, seconds already used
 
     # ------------------------------------------------------------ requests
@@ -156,6 +164,8 @@ class ZjyExamAPI:
         if read:
             error = ExamError("职教云返回 " + said)
             raise _passing(error) if str(code) == "500" else error
+        if endpoint == HAND_IN and said == NULL_NUMBER:
+            raise ExamError("平台解析交卷参数失败（%s）；请在网页核对作答记录" % said)
         refusal = "平台拒绝请求（%s）；请在网页检查开放时间、权限及作答条件" % said
         # Code 500 is the platform failing midway: it leaves a write's outcome open, so it is no definite refusal.
         if isinstance(payload, dict) and code not in (None, "") and str(code) != "500":
@@ -202,13 +212,20 @@ class ZjyExamAPI:
                 return sorted(items.values(), key=_paper_number)
         raise ExamError("试卷列表超过分页上限")
 
-    def _left(self, item):
+    def _info(self, item):
+        info = self.request("GET", "/spoc/exam/info", read="试卷详情", params={
+            "id": item["id"], "classId": item["classId"]}).get("data")
+        if not isinstance(info, dict):
+            raise ExamError("试卷详情没读到")
+        return info
+
+    def _left(self, item, info=None):
         """How many more times the platform lets this paper be done (None: no limit): its own test for 开始作答."""
         if _whole(item.get("frequency")) > UNLIMITED:
             return None
-        info = self.request("GET", "/spoc/exam/info", read="剩余作答次数", params={
-            "id": item["id"], "classId": item["classId"]}).get("data")
-        if not isinstance(info, dict) or info.get("answerCount") is None:
+        if info is None:
+            info = self._info(item)
+        if info.get("answerCount") is None:
             raise ExamError("剩余作答次数没读到")
         return _whole(info["answerCount"])
 
@@ -247,8 +264,12 @@ class ZjyExamAPI:
     def _records(self, exam_id):
         if not self.user_id:
             raise ExamError("无法确认当前登录用户 ID")
-        return _rows(self.request("GET", "/spoc/exam/record/list", read="作答记录", params={
-            "examId": exam_id, "studentId": self.user_id, "classId": self._item(exam_id)["classId"]}))
+        payload = self.request("GET", "/spoc/exam/record/list", read="作答记录", params={
+            "examId": exam_id, "studentId": self.user_id, "classId": self._item(exam_id)["classId"]})
+        rows = _rows(payload)
+        if not rows and isinstance(payload, dict) and str(payload.get("total", 0)) != "0":
+            raise ExamError("平台作答记录与总数不符，停止处理")
+        return rows
 
     def records(self, exam_id):
         """The attempts as the runner knows them: 0 open, 2 handed in; an opened paper's stand-in id among them."""
@@ -257,7 +278,11 @@ class ZjyExamAPI:
         for task_id, attempt in list(self._attempts.items()):
             if attempt["exam"] == str(exam_id):
                 self._settle(attempt, found)
-                records.append({"id": task_id, "status": "2" if attempt["real"] else "0"})
+                if attempt["real"]:
+                    records.append({"id": task_id, "status": "2"})
+                elif not attempt.get("sent"):
+                    # After a write with no confirmation the stand-in is not evidence of an open draft.
+                    records.append({"id": task_id, "status": "0"})
         return records
 
     @staticmethod
@@ -267,6 +292,21 @@ class ZjyExamAPI:
                  and _record_id(row) and _record_id(row) not in attempt["before"]]
         if not attempt["real"] and len(fresh) == 1:
             attempt["real"] = fresh[0]
+
+    def can_reopen_unrecorded(self, exam_id, previous):
+        """On a later run only, after an empty history, check the website's independent 已答次数 counter.
+        An old local id cannot identify a real attempt; never infer a draft from a timeout or a missing row.
+        """
+        item = self._item(exam_id)
+        if (previous.get("status") != "submission_unknown" or NULL_NUMBER not in str(previous.get("message"))
+                or str(previous.get("exam_id")) != str(exam_id) or str(previous.get("category")) != "1"
+                or not str(previous.get("task_id")).startswith("zjy-new-") or previous.get("submitted_task_ids")
+                or str(item.get("categoryId")) != "1" or item.get("status") is not None or item.get("_returned")
+                or item.get("_completion_status") not in (None, "not_started")):
+            return False
+        info = self._info(item)
+        return (str(info.get("examStatus")) == "2" and str(info.get("allSubmitCount")) == "0"
+                and not info.get("taskId") and self._left(item, info) != 0)
 
     def completion_status(self, exam_id):
         """Read history only: fetching a paper may start an attempt."""
@@ -289,14 +329,23 @@ class ZjyExamAPI:
             raise TaskUnavailableError(item["_unavailable"][1], "adaptation")
         before = self._records(exam_id)
         statuses = {str(row.get("status")) for row in before}
-        if statuses - {"0"} and self._left(item) == 0:  # asked again right before opening it
+        # /spocseejob takes the group for opening a random assignment from its details, not classGroupId.
+        random_job = str(item.get("categoryId")) == "1" and str(item.get("questionSettingMethod")) == "2"
+        info = self._info(item) if random_job else None
+        if info and info.get("examStatus") is not None and str(info["examStatus"]) != "2":
+            raise TaskUnavailableError("这份作业不在作答时间内，请在平台核对。", "eligibility")
+        if info and item.get("status") is None and not item.get("_returned") and (
+                statuses & set(SUBMITTED) or _whole(info.get("allSubmitCount")) > 0):
+            raise TaskUnavailableError("平台已有作答记录，请刷新后核对。", "eligibility")
+        if (statuses - {"0"} or (info and info.get("answerCount") is not None)) and self._left(item, info) == 0:
             raise TaskUnavailableError("这份试卷的作答次数已用完。", "eligibility")
         if str(item.get("categoryId")) == EXAM:
             return self._open_exam(item)
-        if "0" in statuses:
-            raise TaskUnavailableError("平台上有一份没交的作答，请先在平台交掉。", "eligibility")
+        if "0" in statuses or (info and info.get("taskId")):
+            raise TaskUnavailableError("平台上有一份没交的作答，请先在平台核对。", "eligibility")
+        group = _optional_id((info or {}).get("groupId"), _optional_id(item.get("groupId")))
         paper = self.request("GET", PAPER, params={
-            "id": exam_id, "classId": item["classId"], "groupId": item.get("groupId") or "", "device": "1"})
+            "id": exam_id, "classId": item["classId"], "groupId": group, "device": "1"})
         if not isinstance(paper.get("questions"), list) and isinstance(paper.get("data"), dict):
             paper = paper["data"]
         questions = paper.get("questions")
@@ -304,8 +353,10 @@ class ZjyExamAPI:
             raise ExamError("平台没有返回题目")
         task_id = "zjy-new-%s" % uuid.uuid4().hex[:12]
         self._keep(exam_id, questions)
+        # /spocjobTest replaces the opening group with the one on this draw. Zero is a valid group.
         with self._lock:
-            self._attempts[task_id] = {"exam": str(exam_id), "before": {_record_id(row) for row in before}, "real": ""}
+            self._attempts[task_id] = {"exam": str(exam_id), "before": {_record_id(row) for row in before}, "real": "",
+                                       "group": _optional_id(paper.get("groupId"), group)}
         minutes = _whole(paper.get("duration") or item.get("duration"))
         return dict(paper, questions=[self._question(raw) for raw in questions], tjzt="0",
                     surplusSecond=minutes * 60 if minutes > 0 else None,
@@ -404,7 +455,7 @@ class ZjyExamAPI:
         return self._send(body)
 
     def _send(self, body):
-        return self.request("POST", "/spoc/exam/record", data=encode_body(body),
+        return self.request("POST", HAND_IN, data=encode_body(body),
                             headers={"Content-Type": "application/json;charset=UTF-8"})
 
     def submit(self, payload):
@@ -412,17 +463,36 @@ class ZjyExamAPI:
         item, questions = self._item(exam_id), self._papers.get(exam_id) or {}
         if exam_id in self._exams:
             return self._submit_exam(payload, item, self._exams[exam_id])
+        attempt = self._attempts.get(str(payload.get("id")))
+        if not attempt or attempt["exam"] != exam_id or attempt["real"] or attempt.get("sent"):
+            raise ExamError("无法确认本轮作答，停止交卷")
         records = []
         for record in payload.get("taskExamProblemRecordList") or ():
-            raw = questions.get(str(record.get("paperSubId") or record.get("paperId"))) or {}
-            record = dict(record, knowledgePointsId=raw.get("knowledgePointsId"))
+            raw = questions.get(str(record.get("paperSubId") or record.get("paperId")))
+            if raw is None:
+                raise ExamError("答案对不上试卷里的题目，停止交卷")
+            record = dict(record)
+            if _optional_id(raw.get("knowledgePointsId")) != "":
+                record["knowledgePointsId"] = raw["knowledgePointsId"]
             if str(raw.get("typeId")) == "6":  # 问答题 always carries its attachment list
                 record["fileInfo"] = "[]"
+            if record.get("optionSort"):
+                # The web page stringifies SortOrder (including zero) before serializing optionSort.
+                options = json.loads(record["optionSort"])
+                for option in options:
+                    option["SortOrder"] = str(option["SortOrder"])
+                record["optionSort"] = json.dumps(options, ensure_ascii=False, separators=(",", ":"))
             records.append(record)
         body = {key: payload.get(key) for key in ("categoryId", "courseId", "courseInfoId", "examId", "examName", "examTime")}
-        body.update(classId=item["classId"], groupId=item.get("groupId") or "", resitId=item.get("resitId") or "",
-                    userId=self.user_id, status="", isLast=True, device=1, taskExamProblemRecordList=records)
-        return self._send(body)
+        body.update(classId=item["classId"], groupId=attempt["group"], resitId=_optional_id(item.get("resitId")),
+                    userId="", updateBy="", updateTime="", status="", isLast=True, device="1", taskExamProblemRecordList=records)
+        attempt["sent"] = True
+        try:
+            return self._send(body)
+        except PlatformRefusal:
+            # Explicit refusals (e.g. minimum working time) still follow the runner's draft check.
+            attempt["sent"] = False
+            raise
 
     def verify_submitted(self, exam_id, task_id):
         for attempt in range(3):

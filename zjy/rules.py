@@ -80,7 +80,7 @@ def file_of(raw: Any) -> Dict[str, Any]:
 
 
 def file_total(rule: ZjyUnitRule, raw: Any, read_args: Callable[[str], Dict[str, Any]],
-               duration_parser: Callable[[Any], int]) -> int:
+               duration_parser: Callable[[Any], int], *, pptx_pages: Optional[Callable[[str], int]] = None) -> int:
     """How much there is to learn in one file. Raises when the platform does not say: a made-up total would leave
     the record on the platform out of proportion."""
     if rule.strategy == "instant":
@@ -101,4 +101,8 @@ def file_total(rule: ZjyUnitRule, raw: Any, read_args: Callable[[str], Dict[str,
                 total = 0
         if total and total > 0:
             return int(total)
-    raise RuntimeError("平台没有给出%s" % ("时长" if rule.strategy == "seconds" else "页数"))
+    if rule.strategy == "pages" and pptx_pages and file.get("ossOriUrl"):
+        total = pptx_pages(str(file["ossOriUrl"]))
+        if total > 0:
+            return total
+    raise RuntimeError("平台没有给出%s" % ("时长" if rule.strategy == "seconds" else "页数，未能从原文件确认"))

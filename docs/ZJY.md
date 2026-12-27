@@ -27,9 +27,10 @@
 - **学习记录**：`POST /spoc/studyRecord`，请求体 `{"param": …}`。`param` 是记录 JSON 经 AES-128-ECB + PKCS7 + Base64，密钥取令牌 MD5 的前 16 位；Base64 里的 `+` 要写成 `%2B`，否则答「参数解析失败」。
   - 进度按 `actualNum / totalNum` 算；学习时长每次上报最多计 5 秒。
   - 知识点讲解按附件逐个上报，多带 `resourceId` 和 `resourceTotalNum`。
-- **时长和页数**：目录里没有，要读 `https://urc.icve.com.cn/stage-api/{url}/status` 的 `args.duration`、`args.page_count`。读不到就报错，不猜。
-- **作业取卷**：`GET /spoc/exam/paper`（`id`、`classId`、`groupId`、`device=1`），直接返回试卷对象，没有 `code` / `data` 外壳。
-- **作业交卷**：`POST /spoc/exam/record`，请求体是 `btoa(encodeURIComponent(JSON))`，题号从 0 起。作答记录由平台在交卷时生成，所以交卷前用一个本地临时 ID，交卷后按「多出来的那条记录」确认。已有记录或草稿的不再打开。
+- **时长和页数**：优先用课件字段，再读 `https://urc.icve.com.cn/stage-api/{url}/status` 的 `args.duration`、`args.page_count`。若 PPTX 仍无页数，只从 `file.icve.com.cn` 的 `ossOriUrl` 读文件尾部（最多 1 MiB），用 ZIP 目录统计 `ppt/slides/slide数字.xml`，不解压、不带登录信息。仍读不到就报错，不猜。
+- **作业取卷**：`GET /spoc/exam/paper`（`id`、`classId`、`groupId`、`device=1`），直接返回试卷对象。随机出题（`questionSettingMethod=2`）取卷用 `/spoc/exam/info` 的 `groupId`，交卷优先用本次取卷返回的 `groupId`，不能拿 `classGroupId` 代替。
+- **作业交卷**：`POST /spoc/exam/record`，请求体是 `btoa(encodeURIComponent(JSON))`，题号从 0 起。2026-12-27 对照官网 `/study/v2/` 的 `b775` 和 `/spocjobTest`（`chunk-ed2f8f7e`）：带 `log-equipment: 3`，`device` 和选项 `SortOrder` 是字符串，`userId`、`updateBy`、`updateTime` 留空。作答记录由平台在交卷时生成，本地临时 ID 不发出去，交卷后按唯一新增的已交记录确认。
+- **交卷未确认**：业务码 500 不自动重发。对 `For input string: "null"` 的首次作业，用户下次发起任务时，只有平台记录为空、详情明确 `allSubmitCount=0`、无草稿、仍开放且有次数才能重新取卷。随机卷可能换题，不直接重发上次的答案。
 - **考试**（官网 `/spoctest` 页，`chunk-4dd0f475`）：
   1. `POST /spoc/exam/loadExamPaper`（`device`、`id`、`resitId`、`classId`）取卷。平台同时建好作答记录、开始计时，并给出设备签名 `signId`；没交的考试再取一次会接着做。没有计时的考试可能不带记录，要用 `/spoc/exam/record/saveInfo` 补建。
   2. 每 10 秒 `POST /spoc/exam/record/updateExamTime`。只有「已交卷」「另一台设备」「接口传参异常」才停。
