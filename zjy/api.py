@@ -3,9 +3,13 @@
 Protocol read from the site's own pages and checked on a real account 2026-12-25 (docs/ZJY.md)."""
 import base64
 import hashlib
+import io
 import json
+import re
 import time
+import zipfile
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import requests
 from Crypto.Cipher import AES
@@ -22,6 +26,7 @@ BASE_URL = "https://zjy2.icve.com.cn/prod-api"
 # The resource centre behind the site's file preview: how long a video plays, how many pages a document has.
 RESOURCE_URL = "https://urc.icve.com.cn/stage-api"
 RESOURCE_PRODUCT = "86f10208b7aa4d04b36c9600827a8272"
+PPTX_TAIL = 1024 * 1024  # only the ZIP directory is needed, even for a deck with large media files
 
 
 def encrypt_param(payload: Any, access_token: str) -> str:
@@ -139,6 +144,35 @@ class ZjyApi(BaseAPIClient):
             if isinstance(holder, dict) and isinstance(holder.get("args"), dict):
                 return holder["args"]
         return {}
+
+    @staticmethod
+    def pptx_pages(url: str) -> int:
+        """Count slide parts, not masters or notes. Never unpack a file or send the login to the file host."""
+        try:
+            parsed = urlsplit(url)
+            if (parsed.scheme != "https" or parsed.netloc != "file.icve.com.cn"
+                    or not parsed.path.lower().endswith(".pptx")):
+                return 0
+            response = requests.get(url, headers={"Range": "bytes=-%d" % PPTX_TAIL, "Accept-Encoding": "identity"},
+                                    timeout=(5, 15), stream=True, allow_redirects=False)
+            try:
+                if response.status_code == 429:
+                    raise RequestRateLimited("平台请求过于频繁，请稍后重试")
+                if response.status_code not in (200, 206):
+                    return 0
+                data = io.BytesIO()
+                for chunk in response.iter_content(64 * 1024):
+                    if data.tell() + len(chunk) > PPTX_TAIL:  # host ignored Range
+                        return 0
+                    data.write(chunk)
+            finally:
+                response.close()
+            with zipfile.ZipFile(data) as archive:
+                if "ppt/presentation.xml" not in archive.namelist():
+                    return 0
+                return sum(1 for part in archive.infolist() if re.fullmatch(r"ppt/slides/slide[0-9]+\.xml", part.filename))
+        except (OSError, ValueError, zipfile.BadZipFile, NotImplementedError):
+            return 0
 
     # ------------------------------------------------------------ writes
 

@@ -1,10 +1,12 @@
 """职教云（校内课）：记录加密、目录、学习上报与回查、作业取卷交卷。协议 2026-12-25 在真实账号上核对过。"""
 import base64
 import hashlib
+import io
 import json
 import tempfile
 import threading
 import unittest
+import zipfile
 from unittest.mock import Mock, patch
 from urllib.parse import unquote
 
@@ -169,6 +171,28 @@ class StudyTest(unittest.TestCase):
         ZjyHandler(client=course, course_rows=[course.row])
         self.assertEqual(course_units(course, course.row)[0]["units"][0]["state"], "done")
 
+    def test_pptx_without_preview_pages_uses_the_slide_index_and_still_verifies_progress(self, _):
+        file = {"url": "zjy/course.pptx", "fileType": "pptx", "isExist": False,
+                "ossOriUrl": "https://file.icve.com.cn/zjy/course.pptx"}
+        site = FakeSite(self.tree(leaf(2, "ppt", fileUrl=json.dumps(file))))
+        site.resource_args = Mock(return_value={"page_count": "null"})
+        site.pptx_pages = Mock(return_value=23)
+        handler = self.study(site)
+        site.pptx_pages.assert_called_once_with(file["ossOriUrl"])
+        self.assertEqual([(row["actualNum"], row["totalNum"]) for row in site.sent], [(1, 23), (23, 23)])
+        self.assertEqual(handler.findings, [])
+        self.assertEqual(site.records["n2"]["speed"], 100)
+
+    def test_unreadable_pptx_is_never_reported_as_one_page(self, _):
+        file = {"url": "zjy/x.pptx", "ossOriUrl": "https://file.icve.com.cn/zjy/x.pptx"}
+        site = FakeSite(self.tree(leaf(2, "ppt", fileUrl=file)))
+        site.resource_args = Mock(return_value={})
+        site.pptx_pages = Mock(return_value=0)
+        handler = self.study(site)
+        self.assertEqual(site.sent, [])
+        self.assertIn("页数", handler.findings[0]["detail"])
+        self.assertTrue(handler._course_failed)
+
     def test_a_file_without_a_length_is_not_guessed(self, _):
         with self.assertRaises(RuntimeError):
             file_total(resolve_zjy_rule("video"), '{"url":"x"}', lambda url: {}, lambda text: 0)
@@ -192,6 +216,37 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(decrypt(param, "tok"), record)
         self.assertIn("%2B", encrypt_param({"n": list(range(200))}, "tok"))
 
+    @patch("zjy.api.requests.get")
+    def test_pptx_pages_reads_only_the_directory_from_the_file_server(self, get):
+        api = self.api()
+        source = io.BytesIO()
+        with zipfile.ZipFile(source, "w") as archive:
+            for name in ("ppt/media/image.png", "ppt/presentation.xml", "ppt/slides/slide1.xml", "ppt/slides/slide3.xml",
+                         "ppt/slides/_rels/slide1.xml.rels", "ppt/slideMasters/slideMaster1.xml", "ppt/notesSlides/notesSlide1.xml"):
+                archive.writestr(name, b"test")
+        response = get.return_value
+        response.status_code = 206
+        response.iter_content.return_value = [source.getvalue()[25:]]
+        url = "https://file.icve.com.cn/zjy/test.pptx?signature=private"
+        self.assertEqual(api.pptx_pages(url), 2)
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+        self.assertTrue(get.call_args.kwargs["headers"]["Range"].startswith("bytes=-"))
+        self.assertNotIn("Authorization", get.call_args.kwargs["headers"])
+        api.session.request.assert_not_called()
+        response.close.assert_called_once()
+        response.iter_content.return_value = [b"not a slide deck"]
+        self.assertEqual(api.pptx_pages(url), 0)
+        response.status_code = 200
+        response.iter_content.return_value = [bytes(1024 * 1024), source.getvalue()]
+        self.assertEqual(api.pptx_pages(url), 0)
+        response.status_code = 302
+        self.assertEqual(api.pptx_pages(url), 0)
+        get.reset_mock()
+        for bad in ("http://file.icve.com.cn/a.pptx", "https://file.icve.com.cn@elsewhere.invalid/a.pptx",
+                    "https://file.icve.com.cn.evil.invalid/a.pptx", "https://file.icve.com.cn/a.pdf"):
+            self.assertEqual(api.pptx_pages(bad), 0)
+        get.assert_not_called()
+
     @patch("zjy.api.time.sleep")
     def test_a_directory_that_keeps_failing_is_not_an_empty_one(self, _):
         api = self.api()
@@ -209,6 +264,9 @@ class ExamTest(unittest.TestCase):
         self.api.session.request.side_effect = self.serve
         self.records, self.items, self.calls, self.body = [], [], [], None
         self.makes = [{"id": "real", "status": 1}]
+        self.homework = {"name": "作业", "duration": "0", "questions": [QUESTION, {"id": "q2", "typeId": 6, "title": "谈谈"}]}
+        self.submit_reply = {"code": 200, "msg": "操作成功"}
+        self.info = {}
         self.left = 0
         self.beat_reply = {"code": 200, "data": {"time": 100}}
         self.exam = {"name": "期末", "duration": "60", "surplusSecond": 3000, "signId": "a+b", "groupId": "g", "optionDisorder": 1,
@@ -228,10 +286,11 @@ class ExamTest(unittest.TestCase):
             return reply({"code": 200, "total": len(self.records), "rows": list(self.records)})
         if path == "/spoc/exam/paper":
             self.assertEqual((kwargs["params"]["classId"], kwargs["params"]["device"]), ("k", "1"))
-            return reply({"name": "作业", "duration": "0", "questions": [QUESTION, {"id": "q2", "typeId": 6, "title": "谈谈"}]})
+            self.paper_params = kwargs["params"]
+            return reply(self.homework)
         if path == "/spoc/exam/info":
             self.assertEqual(kwargs["params"], {"id": "e", "classId": "k"})
-            return reply({"code": 200, "data": {"answerCount": self.left}})
+            return reply({"code": 200, "data": dict(self.info, answerCount=self.left)})
         if path == "/spoc/exam/loadExamPaper":
             self.assertEqual(kwargs["json"], {"device": "1", "id": "e", "resitId": None, "classId": "k"})
             return reply({"code": 200, "data": self.exam})
@@ -243,7 +302,7 @@ class ExamTest(unittest.TestCase):
         if (method, path) == ("POST", "/spoc/exam/record"):
             self.body = json.loads(unquote(base64.b64decode(kwargs["data"]).decode()))
             self.records.extend(self.makes)
-            return reply({"code": 200, "msg": "操作成功"})
+            return reply(self.submit_reply)
         if path == "/spoc/taskExamProblemRecord/examRecordPaperList":
             self.assertEqual(kwargs["params"]["taskId"], "real")
             return reply({"code": 200, "data": [dict(QUESTION, answer="1", recordAnswer="0", paperId=None)]})
@@ -378,15 +437,86 @@ class ExamTest(unittest.TestCase):
                          "examName": "作业", "taskExamProblemRecordList": [
                              {"questionNo": 0, "paperId": "q1", "answer": "1"}, {"questionNo": 1, "paperId": "q2", "answer": "好"}]})
         self.assertNotIn("id", self.body)  # the platform makes the record; the stand-in id stays here
-        self.assertEqual({k: self.body[k] for k in ("classId", "groupId", "userId", "isLast", "device")},
-                         {"classId": "k", "groupId": "g", "userId": "u", "isLast": True, "device": 1})
+        self.assertEqual({k: self.body[k] for k in ("classId", "groupId", "userId", "isLast", "device", "updateBy", "updateTime")},
+                         {"classId": "k", "groupId": "g", "userId": "", "isLast": True, "device": "1",
+                          "updateBy": "", "updateTime": ""})
         first, second = self.body["taskExamProblemRecordList"]
         self.assertEqual((first["knowledgePointsId"], "fileInfo" in first, second["fileInfo"]), ("kp", False, "[]"))
+        self.assertNotIn("knowledgePointsId", second)
         self.assertTrue(self.api.verify_submitted("e", task))
         self.assertEqual(attempt_state(self.api.records("e"), task), "submitted")
         memory = Mock()
         self.assertEqual(learn(self.api, memory, dict(COURSE, id="ci"), "e", task), 1)
         self.assertEqual(memory.remember_correct.call_args.args[1], ["乙"])
+
+    def test_random_homework_uses_the_web_header_and_the_group_from_the_opened_paper(self):
+        item = self.listed(questionSettingMethod="2", classGroupId="not-the-paper-group", resitId="null")
+        self.info, self.left = {"groupId": "initial"}, 1
+        self.homework.update(groupId=0, questions=[dict(QUESTION, knowledgePointsId=None),
+                                                   {"id": "q2", "typeId": "3", "title": "对吗"}])
+        ai = Mock()
+        ai.config.model = "m"
+        ai.answer.side_effect = lambda q: {"answer": True if q["type"] == "判断题" else "B"}
+        with tempfile.TemporaryDirectory() as directory:
+            report = AnswerRunner(self.api, ai, directory, auto_submit=True).run_paper(dict(COURSE, id="ci"), item, 1)
+        self.assertEqual(report["status"], "submitted", report.get("message"))
+        self.assertEqual(self.api.session.headers["log-equipment"], "3")
+        self.assertEqual(self.paper_params["groupId"], "initial")
+        self.assertEqual(self.body["groupId"], 0)
+        self.assertEqual(self.body["resitId"], "")
+        self.assertNotIn("id", self.body)
+        first, second = self.body["taskExamProblemRecordList"]
+        self.assertEqual([r["questionNo"] for r in (first, second)], [0, 1])
+        self.assertEqual([opt["SortOrder"] for opt in json.loads(first["optionSort"])], ["0", "1"])
+        self.assertNotIn("knowledgePointsId", first)
+        self.assertNotIn("knowledgePointsId", second)
+
+    def test_only_a_new_run_with_confirmed_zero_submissions_can_reopen_the_failed_homework(self):
+        item = self.listed(questionSettingMethod="2")
+        self.homework.update(questions=[QUESTION])
+        self.info = {"examStatus": 2, "allSubmitCount": 0, "taskId": None}
+        self.left = 1
+        self.submit_reply = {"code": 500, "msg": 'For input string: "null"'}
+        self.makes = []
+        ai = Mock()
+        ai.config.model = "m"
+        ai.answer.return_value = {"answer": "A"}
+
+        def run():
+            # A new job has no in-memory mapping for the temporary task id from the old report.
+            api = ZjyExamAPI(Mock(user_id="u", access_token="tok", default_base_url="https://x"), session=Mock(headers={}))
+            api.session.request.side_effect = self.serve
+            api.register(item)
+            return AnswerRunner(api, ai, directory, auto_submit=True).run_paper(dict(COURSE, id="ci"), item, 1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            first = run()
+            self.assertEqual(first["status"], "submission_unknown")
+            self.assertIn("解析交卷参数", first["message"])
+            self.assertEqual(self.calls.count(("POST", "/spoc/exam/record")), 1)
+            self.submit_reply, self.makes = {"code": 200}, [{"id": "real", "status": 1}]
+            self.records = [{"id": "other", "status": 1}]
+            self.assertEqual(run()["status"], "submission_unknown")
+            self.records = []
+            for extra in ({"allSubmitCount": None}, {"allSubmitCount": 1}, {"taskId": "draft"}, {"examStatus": 3}):
+                with patch.dict(self.info, extra):
+                    self.assertEqual(run()["status"], "submission_unknown")
+            self.assertEqual(self.calls.count(("GET", "/spoc/exam/paper")), 1)
+            self.assertEqual(self.calls.count(("POST", "/spoc/exam/record")), 1)
+            self.assertEqual(run()["status"], "submitted")
+            self.assertEqual(self.calls.count(("POST", "/spoc/exam/record")), 2)
+
+    def test_the_legacy_null_error_is_not_a_general_retry_for_unknown_submissions(self):
+        self.listed(questionSettingMethod="2", _completion_status="not_started")
+        self.info, self.left = {"examStatus": "2", "allSubmitCount": "0"}, 1
+        previous = {"exam_id": "e", "category": 1, "task_id": "zjy-new-old", "status": "submission_unknown",
+                    "message": '平台拒绝请求（code=500：For input string: "null"）；请在网页检查开放时间、权限及作答条件'}
+        for extra in ({"message": "timeout"}, {"status": "submitting"}, {"task_id": "real"}, {"category": 2},
+                      {"submitted_task_ids": ["old"]}, {"exam_id": "different"}):
+            self.assertFalse(self.api.can_reopen_unrecorded("e", dict(previous, **extra)))
+        self.assertTrue(self.api.can_reopen_unrecorded("e", previous))
+        self.left = 0
+        self.assertFalse(self.api.can_reopen_unrecorded("e", previous))
 
     def test_a_hand_in_that_left_no_record_is_not_confirmed(self):
         self.makes = []
@@ -394,6 +524,10 @@ class ExamTest(unittest.TestCase):
         task = self.api.paper("e")["taskExamRecord"]["id"]
         self.api.submit({"examId": "e", "id": task, "taskExamProblemRecordList": []})
         self.assertFalse(self.api.verify_submitted("e", task))
+        self.assertIsNone(attempt_state(self.api.records("e"), task))
+        with self.assertRaises(ExamError):
+            self.api.submit({"examId": "e", "id": task, "taskExamProblemRecordList": []})
+        self.assertEqual(self.calls.count(("POST", "/spoc/exam/record")), 1)
 
     def test_a_paper_already_handed_in_or_left_open_is_not_opened_again(self):
         self.listed()
@@ -405,9 +539,10 @@ class ExamTest(unittest.TestCase):
 
     def test_an_unreadable_history_is_not_no_history(self):
         self.listed()
-        self.api.session.request.side_effect = lambda *a, **k: reply({"code": 200, "rows": None, "total": 3})
-        with self.assertRaises(ExamError):
-            self.api.completion_status("e")
+        for rows in (None, []):
+            self.api.session.request.side_effect = lambda *a, **k: reply({"code": 200, "rows": rows, "total": 3})
+            with self.assertRaises(ExamError):
+                self.api.completion_status("e")
 
 
 if __name__ == "__main__":
