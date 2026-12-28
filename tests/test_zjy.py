@@ -14,7 +14,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
 
 from core.api_client import RequestRateLimited
-from core.auth import PlatformUnavailable
+from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.exam_errors import ExamError, TaskUnavailableError
 from core.task_capabilities import task_availability
 from mooc.memory import learn
@@ -171,6 +171,135 @@ class StudyTest(unittest.TestCase):
         handler = self.study(FakeSite(self.tree(leaf(1)), accept=False))
         self.assertEqual([f["code"] for f in handler.findings], ["unverified_unit"])
         self.assertTrue(handler._course_failed)
+
+    def test_an_unlearnable_resource_is_skipped_and_later_units_continue(self, _):
+        site = FakeSite(self.tree(leaf(1), leaf(2, "img"), leaf(3, fileUrl=json.dumps({"url": "doc/g@1"}))))
+        save, asked = site.study_record, []
+        info = site.cell_info
+
+        def cell_info(cell_id, class_id):
+            asked.append(cell_id)
+            return info(cell_id, class_id)
+
+        def refuse(record):
+            if record["sourceId"] == "n1":
+                site.sent.append(record)
+                return {"code": 500, "msg": "该资源类型无法学习"}
+            if record["sourceId"] == "n3" and record["actualNum"] == 55:
+                site.sent.append(record)
+                return {"code": 500, "message": "该资源类型不支持学习"}
+            return save(record)
+
+        site.cell_info, site.study_record = cell_info, refuse
+        with self.assertLogs("zjy.main", level="INFO") as logs:
+            handler = ZjyHandler(client=site, course_rows=[COURSE])
+        self.assertEqual([r["sourceId"] for r in site.sent], ["n1", "n2", "n3", "n3"])
+        self.assertNotIn("n1", site.records)
+        self.assertEqual(site.records["n2"]["speed"], 100)
+        self.assertEqual(site.records["n3"]["speed"], 1)
+        self.assertEqual(asked.count("n1"), 1)
+        self.assertEqual(asked.count("n3"), 1)
+        self.assertEqual(handler.findings, [])
+        self.assertFalse(handler._course_failed)
+        self.assertTrue(handler._course_processed)
+        text = "\n".join(logs.output)
+        self.assertIn("跳过", text)
+        self.assertIn("该资源类型无法学习", text)
+        self.assertIn("该资源类型不支持学习", text)
+
+    def test_a_course_with_only_an_unlearnable_unit_is_skipped_not_done(self, _):
+        site = FakeSite(self.tree(leaf(1)))
+        site.study_record = Mock(return_value={"code": 500, "msg": "该资源类型无法学习"})
+        events = []
+        handler = ZjyHandler(client=site, course_rows=[COURSE], on_progress=events.append)
+        site.study_record.assert_called_once()
+        self.assertEqual(handler.findings, [])
+        self.assertFalse(handler._course_failed)
+        self.assertFalse(handler._course_processed)
+        self.assertEqual([e.status for e in events if e.kind == "result"], ["skipped"])
+
+    def test_only_explicit_resource_type_refusals_are_skipped(self, _):
+        for payload in (
+                {"code": 500, "msg": "无法学习"},
+                {"code": 500, "msg": "暂时无法学习，请稍后再试"},
+                {"code": 500, "msg": "系统繁忙，暂时无法学习"},
+                {"code": 500, "msg": "没有权限学习该资源"},
+                {"code": 500, "msg": "资源尚未开放，无法学习"},
+                {"code": 500, "msg": "内部服务器错误"},
+                {"code": 500, "msg": "该资源类型未知，无法学习"},
+                {"code": 500, "msg": "用户类型无法学习"},
+                {"code": 500, "msg": "该资源类型暂时无法学习，请稍后重试"},
+                {"code": 500, "msg": "当前账号类型无法学习"},
+                {"code": 500, "msg": "课程未开放，该资源类型无法学习"},
+                {"code": 500, "msg": "无权限，该资源类型无法学习"},
+                {"code": 500, "msg": "系统维护，该资源类型无法学习"},
+                {"code": 500, "msg": "该资源类型无法学习，请稍后重试"},
+                {"code": 500, "msg": "资源类型无法学习：无权限"},
+                {"code": 500, "msg": "该资源类型不支持在线学习"},
+                {"code": 0, "msg": "该资源类型无法学习"},
+                {"code": 400, "msg": "该资源类型无法学习"},
+                {"code": 500, "msg": "操作成功", "message": "该资源类型无法学习"}):
+            with self.subTest(payload=payload):
+                site = FakeSite(self.tree(leaf(1)))
+                site.study_record = Mock(return_value=payload)
+                handler = self.study(site)
+                self.assertEqual([f["code"] for f in handler.findings], ["resource_error"])
+                self.assertTrue(handler._course_failed)
+                site.study_record.assert_called_once()
+
+    def test_explicit_resource_type_refusals_with_punctuation_are_skipped(self, _):
+        for payload in (
+                {"code": 500, "msg": "资源类型无法学习，请核对数据！"},
+                {"code": "500", "message": "该 课件 类型 不支持 学习！"},
+                {"code": 500, "message": "文件类型无法学习"}):
+            with self.subTest(payload=payload):
+                site = FakeSite(self.tree(leaf(1)))
+                site.study_record = Mock(return_value=payload)
+                handler = self.study(site)
+                self.assertEqual(handler.findings, [])
+                self.assertFalse(handler._course_failed)
+                self.assertFalse(handler._course_processed)
+                site.study_record.assert_called_once()
+
+    def test_auth_and_rate_limit_codes_are_not_taken_as_unlearnable(self, _):
+        for code, error in ((401, AuthenticationExpired), (403, AuthenticationExpired),
+                            (429, RequestRateLimited)):
+            with self.subTest(code=code):
+                site = FakeSite(self.tree(leaf(1)))
+                site.study_record = Mock(return_value={"code": code, "msg": "该资源类型无法学习"})
+                with self.assertRaises(error):
+                    self.study(site)
+                site.study_record.assert_called_once()
+
+    def test_a_success_code_is_not_read_as_an_unlearnable_refusal(self, _):
+        site = FakeSite(self.tree(leaf(1)))
+        site.study_record = Mock(return_value={"code": 200, "msg": "该资源类型无法学习"})
+        handler = self.study(site)
+        self.assertEqual([f["code"] for f in handler.findings], ["unverified_unit"])
+        self.assertTrue(handler._course_failed)
+
+    def test_a_retry_after_cooldown_that_is_unlearnable_is_skipped(self, _):
+        site, clock = FakeSite(self.tree(leaf(1), leaf(2, "img"))), StudyClock()
+        save, writes = site.study_record, []
+
+        def limited_then_unlearnable(record):
+            writes.append((clock.now, record["sourceId"], record["actualNum"]))
+            if record["sourceId"] == "n1":
+                if len(writes) == 1:
+                    return THROTTLED
+                return {"code": 500, "msg": "该资源类型无法学习"}
+            return save(record)
+
+        site.study_record = limited_then_unlearnable
+        with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now):
+            handler = ZjyHandler(client=site, course_rows=[COURSE], cancel_event=clock)
+        self.assertEqual([(key, number) for _, key, number in writes],
+                         [("n1", 1), ("n1", 1), ("n2", 1)])
+        self.assertGreaterEqual(writes[1][0] - writes[0][0], 60)
+        self.assertEqual(handler.findings, [])
+        self.assertFalse(handler._course_failed)
+        self.assertTrue(handler._course_processed)
+        self.assertEqual(site.records["n2"]["speed"], 100)
 
     def test_web_job_cannot_report_completion_when_a_write_failed(self, _):
         site = FakeSite(self.tree(leaf(1)))

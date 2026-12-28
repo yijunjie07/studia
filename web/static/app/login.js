@@ -69,7 +69,7 @@ async function browserLogin(pid, resume = false) {
 
 // Papers, units and picks read under the old login (or while it had expired) are dropped.
 function forgetPlatform(pid) {
-  for (const cache of [state.papers, state.paperErrors, state.units, state.selected]) {
+  for (const cache of [state.papers, state.paperErrors, state.paperNotices, state.units, state.selected]) {
     for (const k of Object.keys(cache)) if (k.startsWith(`${pid}:`)) delete cache[k];
   }
   for (const k of earnedErrors) if (k.startsWith(`${pid}:`)) earnedErrors.delete(k);
@@ -119,7 +119,9 @@ async function readCourses(pid) {
   const p = platformOf(pid);
   // Warm every course's papers and units so a later click finds them ready.
   for (const c of state.courses[pid] || []) {
-    if (p?.features.answer) inBackground(() => (state.papers[key(pid, c.id)] ? null : loadPapers(p, c)));
+    if (p?.features.answer && c.features?.answer !== false) {
+      inBackground(() => (state.papers[key(pid, c.id)] ? null : loadPapers(p, c)));
+    }
     inBackground(() => loadUnits(pid, c.id));
   }
 }

@@ -60,6 +60,8 @@ def shared_context(client, row, log):
     """Log into a shared course and read its videos with their watch states."""
     course = row.get("courseName") or "未知课程"
     z = row["zhs"]
+    if z.get("kind") != "shared":
+        raise ZHSError("仅共享课可按共享课流程处理")
     secret = z["secret"]
     client.shared_gologin(secret)
     info = client.shared_course(secret) or {}
@@ -90,9 +92,57 @@ def shared_context(client, row, log):
     return ctx, videos, lesson_ids, video_ids
 
 
+def _hike_units(node):
+    children = node.get("childList")
+    if children is not None:
+        if not isinstance(children, list):
+            raise ZHSError("智慧树翻转课章节返回格式异常")
+        for child in children:
+            if isinstance(child, dict):
+                yield from _hike_units(child)
+        return
+
+    node_id = _to_int(node.get("id"))
+    if node_id <= 0:
+        return
+    total = _to_int(node.get("totalTime"))
+    studied = max(0, _to_int(node.get("studyTime")))
+    done = total > 0 and studied >= total
+    kind = "video" if _to_int(node.get("dataType")) == 3 else "doc" if node.get("fileId") or node.get("dataType") else "其他"
+    unit = {
+        "id": str(node_id), "name": node.get("name") or node.get("fileName") or "资源",
+        "kind": kind, "state": "done" if done else "skipped",
+    }
+    if not done:
+        if total <= 0:
+            unit["note"] = "请在智慧树学习"
+        elif total % 60 == 0 and studied % 60 == 0:
+            unit["note"] = "已学 %d/%d 分钟" % (studied // 60, total // 60)
+        else:
+            unit["note"] = "已学 %d/%d 秒" % (studied, total)
+    yield unit
+
+
+def hike_chapters(client, row):
+    """Keep the top-level headings and flatten each nested resource list into the grid."""
+    nodes = client.hike_resources(row["zhs"]["courseId"])
+    if not isinstance(nodes, list):
+        raise ZHSError("智慧树翻转课资源目录返回格式异常")
+    chapters = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        units = list(_hike_units(node))
+        if units:
+            chapters.append({"name": node.get("name") or node.get("fileName") or "未命名章节", "units": units})
+    return chapters
+
+
 def course_units(client, row):
     """Chapters with their videos/resources and how far each one is, without studying."""
     kind = (row.get("zhs") or {}).get("kind")
+    if kind == "hike":
+        return hike_chapters(client, row)
     if resolve_zhs_course_rule(kind) is None:
         return []
     if kind == "ai":

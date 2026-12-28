@@ -10,12 +10,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from core.auth import PlatformUnavailable
+from core.api_client import RequestRateLimited
+from core.auth import AuthenticationExpired, PlatformUnavailable
+from cx.api import CxCaptchaRequired
 from core.exam_errors import ExamError
 from core.reporting import ProgressEvent
 from core.settings import SettingsStore
 from web.icve import SITES
-from web.platforms import PLATFORMS
+from web.platforms import PLATFORMS, course_features
 from web.courses import _course
 from web.server import STATIC, HttpError, LocalAccess, Studia, StudiaServer, make_handler, static_build
 
@@ -705,6 +707,197 @@ class WebServerTest(unittest.TestCase):
         tasks = json.loads(body)["tasks"]
         self.assertEqual(len(tasks), 1)
         self.assertEqual(tasks[0]["status"], "读取失败")
+
+    def _cx_platform(self, client):
+        row = {"courseId": "101", "clazzId": "202", "cpi": "303", "courseName": "课程"}
+        platform = self.app.platforms["cx"]
+        platform.rows = [row]
+        platform.client = client
+        platform.cache.clear()
+        platform.entries.clear()
+        return platform
+
+    def test_hike_course_is_read_only_and_rejects_tasks_and_papers(self):
+        row = {"courseName": "翻转课堂", "courseInfoName": "翻转课",
+               "zhs": {"kind": "hike", "courseId": 1}}
+        course = _course("zhs", row)
+        self.assertEqual(course["id"], "hike-1")
+        self.assertEqual(course["kind"], "hike")
+        self.assertIsNone(course["progress"])
+        self.assertEqual(course["features"], {"study": False, "answer": False, "review": False, "qa": False})
+        self.assertEqual(course_features("zhs", row), {"study": False, "answer": False, "review": False, "qa": False})
+
+        platform = self.app.platforms["zhs"]
+        platform.rows = [row]
+        platform.client = Mock()
+        platform.cache.clear()
+        platform.entries.clear()
+
+        status, body = self.request("GET", "/api/platforms/zhs/tasks?course=hike-1")
+        self.assertEqual(status, 400)
+        message = json.loads(body)["error"]
+        self.assertIn("请在智慧树学习", message)
+        self.assertNotIn("快速课", message)
+        self.assertNotIn("还没学过", message)
+
+        for kind in ("study", "review", "answer", "qa", "ask"):
+            status, body = self.request("POST", "/api/jobs", body={
+                "platform": "zhs", "course": "hike-1", "type": kind, "tasks": [], "auto_submit": True})
+            self.assertEqual(status, 400, kind)
+            message = json.loads(body)["error"]
+            self.assertIn("请在智慧树学习", message)
+            self.assertNotIn("快速课", message)
+        self.assertEqual(self.app.jobs_state()["jobs"], [])
+        self.assertNotIn("hike-1", platform.entries)
+
+        status, body = self.request("GET", "/api/platforms/zhs/score?course=hike-1")
+        self.assertEqual(status, 400)
+        self.assertNotIn("快速课", json.loads(body)["error"])
+
+        # The read-only catalog still reaches the study grid.
+        platform.client.hike_resources.return_value = [
+            {"id": 1, "name": "第一章", "childList": [{"id": 11, "name": "视频", "dataType": 3}]}]
+        status, body = self.request("GET", "/api/platforms/zhs/units?course=hike-1")
+        self.assertEqual(status, 200)
+        chapters = json.loads(body)["chapters"]
+        self.assertEqual(chapters[0]["name"], "第一章")
+        self.assertEqual(chapters[0]["units"][0]["id"], "11")
+
+    def test_cx_homework_coexists_with_chapter_quizzes_and_stays_read_only(self):
+        client = _CxCatalogClient(lambda row: [
+            {"id": "101", "name": "实践作业", "status": "待完成", "deadline": "2026-01-02 23:59"},
+            {"id": "102", "name": "读书报告", "status": "已提交"},
+            {"id": "103", "name": "实验报告", "status": "待批阅"},
+        ])
+        platform = self._cx_platform(client)
+        status, body = self.request("GET", "/api/platforms/cx/tasks?course=101:202")
+        self.assertEqual(status, 200)
+        tasks = json.loads(body)["tasks"]
+        by_id = {task["id"]: task for task in tasks}
+
+        self.assertIn("work-9", by_id)
+        self.assertEqual(by_id["work-9"]["category"], "章节测验")
+        self.assertTrue(by_id["work-9"]["available"])
+
+        first = by_id["homework-101"]
+        self.assertEqual(first["name"], "实践作业")
+        self.assertEqual(first["category"], "独立作业")
+        self.assertEqual(first["status"], "待完成")
+        self.assertEqual(first["deadline"], "2026-01-02 23:59")
+        self.assertFalse(first["available"])
+        self.assertIn("学习通", first["reason"])
+        second = by_id["homework-102"]
+        self.assertEqual(second["status"], "已提交")
+        self.assertFalse(second["available"])
+        self.assertTrue(by_id["homework-103"]["done"])
+        self.assertFalse(by_id["homework-103"]["available"])
+
+        entries = platform.entries["101:202"]
+        self.assertIn("work-9", entries)
+        self.assertNotIn("homework-101", entries)
+        self.assertNotIn("homework-102", entries)
+
+        # A read-only homework id cannot be chosen or handed in, and creates no job.
+        status, body = self.request("POST", "/api/jobs", body={
+            "platform": "cx", "course": "101:202", "type": "answer",
+            "tasks": ["homework-101"], "auto_submit": True})
+        self.assertEqual(status, 400)
+        self.assertIn("请先选择试卷", json.loads(body)["error"])
+        self.assertEqual(self.app.jobs_state()["jobs"], [])
+
+    def test_cx_client_without_homeworks_still_lists_chapter_quizzes(self):
+        platform = self._cx_platform(_CxOldClient())
+        status, body = self.request("GET", "/api/platforms/cx/tasks?course=101:202")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual([task["id"] for task in data["tasks"]], ["work-9"])
+        self.assertNotIn("notices", data)
+
+    def test_cx_homework_read_failure_is_visible_not_cached_and_quizzes_survive(self):
+        outcomes = [PlatformUnavailable("独立作业接口超时"), [
+            {"id": "101", "name": "实践作业", "status": "待完成"}]]
+
+        def homeworks(row):
+            result = outcomes.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        client = _CxCatalogClient(homeworks)
+        platform = self._cx_platform(client)
+
+        status, body = self.request("GET", "/api/platforms/cx/tasks?course=101:202")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual([task["id"] for task in data["tasks"]], ["work-9"])
+        self.assertTrue(data["notices"])
+        self.assertIn("独立作业", data["notices"][0])
+        self.assertIn("超时", data["notices"][0])
+        self.assertNotIn(("homeworks", "101:202"), platform.cache)
+
+        # The failure was not cached: the next read retries and brings the homework back.
+        status, body = self.request("GET", "/api/platforms/cx/tasks?course=101:202")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual([task["id"] for task in data["tasks"]], ["work-9", "homework-101"])
+        self.assertNotIn("notices", data)
+        self.assertEqual(client.homework_calls, 2)
+        self.assertIn(("homeworks", "101:202"), platform.cache)
+
+        # A successful read is cached for the usual while.
+        self.request("GET", "/api/platforms/cx/tasks?course=101:202")
+        self.assertEqual(client.homework_calls, 2)
+
+    def test_cx_homework_other_failures_propagate(self):
+        for error, expected in ((CxCaptchaRequired("学习通需要验证码"), 409),
+                                (RequestRateLimited("平台请求过于频繁，请稍后重试"), 503),
+                                (AuthenticationExpired("学习通登录已失效，请重新扫码登录"), 503)):
+            with self.subTest(error=type(error).__name__):
+                def homeworks(row, error=error):
+                    raise error
+                client = _CxCatalogClient(homeworks)
+                client.signed_in = Mock(return_value=None)
+                platform = self._cx_platform(client)
+                status, body = self.request("GET", "/api/platforms/cx/tasks?course=101:202")
+                self.assertEqual(status, expected)
+                self.assertNotIn("notices", json.loads(body))
+                platform.cache.clear()
+
+
+class _CxCatalogClient:
+    """Just enough of CxApi for the chapter-work catalog and the read-only homework list."""
+
+    def __init__(self, homeworks):
+        self.session = Mock()
+        self._homeworks = homeworks
+        self.homework_calls = 0
+
+    def chapters(self, course):
+        return [{"name": "第一章", "chapters": [{"id": "8001", "name": "第一节", "available": True}]}]
+
+    def cards_for(self, course, chapter):
+        return ({"knowledgeid": "8001", "ktoken": "kt", "token": "t"}, [
+            {"type": "workid", "jobid": "work-9", "job": True,
+             "property": {"workid": "9", "name": "章节测验"}},
+            {"type": "video", "jobid": "video-1", "objectId": "v1"},
+        ])
+
+    def homeworks(self, row):
+        self.homework_calls += 1
+        return self._homeworks(row)
+
+
+class _CxOldClient:
+    """A client from before the homework read existed: no homeworks() method at all."""
+
+    def __init__(self):
+        self.session = Mock()
+
+    def chapters(self, course):
+        return _CxCatalogClient(lambda row: []).chapters(course)
+
+    def cards_for(self, course, chapter):
+        return _CxCatalogClient(lambda row: []).cards_for(course, chapter)
 
 
 if __name__ == "__main__":

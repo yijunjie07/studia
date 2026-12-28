@@ -346,7 +346,7 @@ COURSE_STUBS = {
                'export const store = {get:(k,v)=>v,set:()=>{}};',
     "api.js": 'export const ago=()=>""; export const api=async()=>({}); export const blocker=()=>""; '
               'export const key=(...x)=>x.join(":"); export const runOf=()=>[]; export const selectedOf=()=>new Set(); '
-              'export const session={mode:"local"}; export const state={papers:{},history:[],jobs:[],earned:{},paperErrors:{}}; export const toast=()=>{};',
+              'export const session={mode:"local"}; export const state={papers:{},history:[],jobs:[],earned:{},paperErrors:{},paperNotices:{}}; export const toast=()=>{};',
     "sidebar.js": 'export const hoursLeft=()=>""; export const qaClock=()=>""; export const qaLeft=()=>0; '
                   'export const qaSoon=()=>false; export const rescanLink=()=>"";',
     "motion.js": 'export const LABEL={study:"自动学习",review:"每日复习"}; export const page={style:{setProperty(){}},querySelectorAll:()=>[]}; '
@@ -636,6 +636,148 @@ class CxUnitKindWordsTest(unittest.TestCase):
         self.assertIn("资源", tips["资源"])
         self.assertIn("知识点讲解", tips["知识点讲解"])
         self.assertIn("链接", tips["网页"])  # 「网页」是链接类
+
+
+READONLY_HARNESS = r"""
+import { renderCourse } from "./course.js";
+import { state } from "./api.js";
+
+const platform = {id:"cx", name:"学习通", short:"学习通", features:{study:true, answer:true, review:false, qa:false}};
+const course = {id:"101:202", name:"课程", kind:"cx", features:{study:true, answer:true, review:false, qa:false}};
+const k = "cx:101:202";
+const quiz = {id:"work-9", name:"第一章测验", category:"章节测验", status:"未作答", available:true, done:false};
+const homework = {id:"homework-101", name:"实践作业", category:"独立作业", status:"待完成",
+  deadline:"截止时间：2026-01-02 23:59", available:false, done:false, reason:"请在学习通处理"};
+state.papers[k] = [homework];
+renderCourse(platform, course, "answer", true);
+const homeworkOnly = globalThis.rendered;
+state.papers[k] = [quiz, homework];
+renderCourse(platform, course, "answer", true);
+const mixed = globalThis.rendered;
+
+state.papers[k] = [];
+state.paperNotices = {[k]: ["独立作业暂时没读到：接口超时"]};
+renderCourse(platform, course, "answer", true);
+const failed = globalThis.rendered;
+
+state.papers[k] = [];
+state.paperNotices = {};
+const zhs = {id:"zhs", name:"智慧树", short:"智慧树", features:{study:true, answer:true, review:true, qa:true}};
+const hike = {id:"hike-1", name:"翻转课堂", kind:"hike", type:"翻转课",
+  features:{study:false, answer:false, review:false, qa:false}};
+renderCourse(zhs, hike, "study", true);
+const hikeStudy = globalThis.rendered;
+renderCourse(zhs, hike, "answer", true);
+const hikeAnswer = globalThis.rendered;
+process.stdout.write(JSON.stringify({homeworkOnly, mixed, failed, hikeStudy, hikeAnswer}));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class ReadonlyCourseUiTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._dir = tempfile.TemporaryDirectory()
+        root = Path(cls._dir.name)
+        (root / "package.json").write_text(json.dumps({"type": "module"}), encoding="utf-8")
+        for name, source in COURSE_STUBS.items():
+            (root / name).write_text(source, encoding="utf-8")
+        shutil.copyfile(APP / "course.js", root / "course.js")
+        (root / "harness.mjs").write_text(READONLY_HARNESS, encoding="utf-8")
+        out = subprocess.run(["node", str(root / "harness.mjs")], capture_output=True, text=True, encoding="utf-8", timeout=60)
+        assert out.returncode == 0, out.stderr
+        cls.res = json.loads(out.stdout)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._dir.cleanup()
+
+    def test_homework_shows_status_deadline_hint_and_no_action_bar(self):
+        html = self.res["homeworkOnly"]
+        self.assertIn("独立作业", html)
+        self.assertIn("实践作业", html)
+        self.assertIn("待完成", html)
+        self.assertIn("2026-01-02 23:59", html)
+        self.assertNotIn("截止 截止时间", html)
+        self.assertNotIn("份可选", html)
+        self.assertNotIn('data-paper="homework-101"', html)
+        self.assertIn("学习通", html)
+        self.assertIn("data-papers-fresh", html)
+        self.assertNotIn("data-save", html)
+        self.assertNotIn("data-submit", html)
+        mixed = self.res["mixed"]
+        self.assertIn("章节测验", mixed)
+        self.assertIn("独立作业", mixed)
+        self.assertIn("data-papers-fresh", mixed)
+        self.assertIn("data-save", mixed)
+
+    def test_partial_failure_is_visible_with_refresh_not_empty_list(self):
+        html = self.res["failed"]
+        self.assertIn("独立作业暂时没读到：接口超时", html)
+        self.assertIn("data-papers-fresh", html)
+        self.assertNotIn("这门课没有作业、测验或考试", html)
+
+    def test_hike_course_hides_actions_and_redirects_answer_to_study(self):
+        study = self.res["hikeStudy"]
+        self.assertIn("请在智慧树学习", study)
+        self.assertIn("学习单元", study)
+        self.assertNotIn("自动学习", study)
+        self.assertNotIn("每日复习", study)
+        self.assertNotIn(">答题<", study)
+        self.assertNotIn("可作答", study)
+        self.assertNotIn("问答区", study)
+        answer = self.res["hikeAnswer"]
+        self.assertIn("请在智慧树学习", answer)
+        self.assertIn("学习单元", answer)
+        self.assertNotIn("答题还在接入中", answer)
+        self.assertNotIn("正在读取试卷", answer)
+        self.assertNotIn(">答题<", answer)
+
+
+SIDEBAR_STUBS = {
+    "base.js": 'export const $ = () => null; export const ICON = {}; export const esc = (x) => String(x ?? ""); '
+               'export const inkOf = () => "#000"; export const ring = () => ""; export const store = {get:(k,v)=>v,set:()=>{}};',
+    "api.js": 'export const go=()=>{}; export const platformOf=()=>null; export const session={}; '
+              'export const state={platforms:[],courses:{},current:""};',
+    "motion.js": 'export const EASE_IO="ease"; export const moves=()=>null; export const patch=()=>{}; export const scanned=()=>[];',
+    "board.js": 'export const siteCount=()=>0;',
+    "adapt.js": 'export const adaptVisible=()=>false; export const unseenFixed=()=>[];',
+}
+
+SIDEBAR_DOM = r"""
+globalThis.matchMedia = () => ({matches:false, addEventListener(){}});
+globalThis.document = {querySelector:()=>null, querySelectorAll:()=>[]};
+"""
+
+SIDEBAR_HARNESS = r"""
+import "./dom.mjs";
+import { learnt } from "./sidebar.js";
+process.stdout.write(JSON.stringify({
+  hikeBare: learnt({kind:"hike", bare:true, progress:0}),
+  hikeZero: learnt({kind:"hike", progress:0}),
+  sharedZero: learnt({kind:"shared", progress:0}),
+}));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class SidebarHikeTest(unittest.TestCase):
+    def test_hike_course_is_not_called_unlearnt_or_bare(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "package.json").write_text(json.dumps({"type": "module"}), encoding="utf-8")
+            for name, source in SIDEBAR_STUBS.items():
+                (root / name).write_text(source, encoding="utf-8")
+            shutil.copyfile(APP / "sidebar.js", root / "sidebar.js")
+            (root / "dom.mjs").write_text(SIDEBAR_DOM, encoding="utf-8")
+            (root / "harness.mjs").write_text(SIDEBAR_HARNESS, encoding="utf-8")
+            out = subprocess.run(["node", str(root / "harness.mjs")], capture_output=True, text=True, encoding="utf-8", timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            result = json.loads(out.stdout)
+        self.assertNotIn("没有课件", result["hikeBare"])
+        self.assertNotIn("还没学过", result["hikeZero"])
+        self.assertIn("请在智慧树学习", result["hikeZero"])
+        self.assertEqual(result["sharedZero"], "还没学过")
 
 
 if __name__ == "__main__":

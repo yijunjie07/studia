@@ -1,5 +1,6 @@
 """职教云自动学习：读目录、上报课件进度，每个课件写完都回查平台上的进度。"""
 import random
+import re
 import threading
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from typing import Any, Dict, Iterator, List
@@ -21,6 +22,18 @@ MAX_LEVEL = 5  # 父节点 1、子节点 2、课件 3; deeper than any course se
 # One report adds at most five seconds of study time, however much it claims (seen 2026-12-25).
 REPORT_SECONDS = 5
 FIELDS = ("id", "name", "fileType", "courseId", "courseInfoId", "speed")
+_UNLEARNABLE = re.compile(r"该?(?:资源|课件|文件)类型(?:无法学习|不支持学习)(?:[，,]请核对数据)?[。.!！]?")
+
+
+class _UnlearnableResource(RuntimeError):
+    """The platform refused this courseware type as not learnable."""
+
+
+def _unlearnable_message(payload) -> str:
+    if not isinstance(payload, dict) or str(payload.get("code")) != "500":
+        return ""
+    message = str(payload.get("msg") or payload.get("message") or "").strip()
+    return message if _UNLEARNABLE.fullmatch("".join(message.split())) else ""
 
 
 def is_fast(course: Dict[str, Any]) -> bool:
@@ -188,6 +201,9 @@ class ZjyHandler:
             self.logging.info("职教云 · 课程「%s」· 已完成「%s」（%s）", self._current_course_name, name, kind or "资源")
             self.cancel_event.wait(random.uniform(1.0, 2.0))
             return "success"
+        except _UnlearnableResource as exc:
+            self.logging.warning("职教云 · 课程「%s」· 跳过「%s」· %s", self._current_course_name, name, exc)
+            return "skipped"
         except CancelledError:
             return "cancelled"
         except (AuthenticationExpired, RequestRateLimited):
@@ -262,5 +278,8 @@ class ZjyHandler:
         if delay:
             self._pace.defer(delay)
         else:
+            reason = _unlearnable_message(response)
+            if reason:
+                raise _UnlearnableResource(reason)
             check_study_response(response)
         return delay

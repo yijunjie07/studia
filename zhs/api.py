@@ -5,6 +5,7 @@ import json
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 
 import requests
 from Crypto.Cipher import AES
@@ -37,6 +38,9 @@ EXAM = "https://studentexamtest.zhihuishu.com"
 NEWBASE = "https://newbase.zhihuishu.com"
 HOMEWORK = "https://studentexam-api.zhihuishu.com"
 TAURUS = "https://taurusexam-api.zhihuishu.com"
+HIKE_SERVICE = "https://hikeservice.zhihuishu.com"
+HIKE_RESOURCES = "https://studyresources.zhihuishu.com"
+HIKE_PAGE = "https://hike.zhihuishu.com"
 # 共享课试卷请求使用答题页的来源信息。
 EXAM_PAGE = "https://onlineexamh5new.zhihuishu.com"
 
@@ -523,27 +527,84 @@ class ZHSApi:
             raise PlatformResponseError("智慧树课程列表返回格式异常，请稍后重试")
         return courses
 
+    def _hike_get(self, url, params):
+        params["_"] = int(time.time() * 1000)
+        result = self._request("GET", url, params=params, allow_redirects=False, origin=HIKE_PAGE)
+        if 300 <= result.http_status < 400:
+            raise PlatformResponseError("智慧树翻转课接口发生跳转，请稍后重试")
+        for field in ("code", "status"):
+            code = result.get(field)
+            if code is not None and str(code) not in ("0", "200"):
+                raise ZHSApiError(code, clean_message(result.get("message") or result.get("msg") or ""))
+        return result
+
+    def hike_courses(self):
+        account = self.uuid
+        if not account:
+            return []
+        stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        result = self._hike_get(
+            HIKE_SERVICE + "/student/course/aided/getMyCourseList",
+            {"uuid": account, "data": stamp},
+        )
+        payload = result.get("result")
+        if not isinstance(payload, dict) or "startInngcourseList" not in payload:
+            raise PlatformResponseError("智慧树翻转课列表返回格式异常，请稍后重试")
+        courses = payload.get("startInngcourseList")
+        if courses is None:
+            return []
+        if not isinstance(courses, list):
+            raise PlatformResponseError("智慧树翻转课列表返回格式异常，请稍后重试")
+        return courses
+
+    def hike_resources(self, course_id):
+        if not str(course_id).isdigit() or self._int_or_zero(course_id) <= 0:
+            raise ZHSError("翻转课标识无效")
+        result = self._hike_get(
+            HIKE_RESOURCES + "/studyResources/stuResouce/queryResourceMenuTree",
+            {"courseId": course_id},
+        )
+        nodes = result.get("rt")
+        if not isinstance(nodes, list):
+            raise PlatformResponseError("智慧树翻转课资源目录返回格式异常，请稍后重试")
+        return nodes
+
     def my_course_list(self, page_size=9999, strict=False):
         rows = []
-        failures = 0
-        # Two lists from the same gateway: read side by side, the page waits on them right after a scan.
-        with ThreadPoolExecutor(2) as pool:
-            reads = [("共享课", pool.submit(self.shared_courses), self._shared_row),
-                     ("智慧课程", pool.submit(self.ai_courses), self._ai_row)]
+        sources = [("共享课", self.shared_courses, self._shared_row),
+                   ("智慧课程", self.ai_courses, self._ai_row)]
+        if self.uuid:
+            sources.append(("翻转课", self.hike_courses, self._hike_row))
+        # Read every source side by side; the page waits on them right after a scan.
+        with ThreadPoolExecutor(len(sources)) as pool:
+            reads = [(name, pool.submit(read), row_of) for name, read, row_of in sources]
+        failed = []
+        hike_ids = set()
         for name, read, row_of in reads:
             try:
                 items = read.result()
-            except AuthenticationExpired:
-                raise
             except Exception as exc:
-                failures += 1
+                if isinstance(exc, AuthenticationExpired) and name != "翻转课":
+                    raise
+                failed.append(name)
                 logger.warning("读取智慧树%s失败：%s", name, exc)
                 continue
-            rows.extend(row for row in map(row_of, items) if row)
+            for row in map(row_of, items):
+                if not row:
+                    continue
+                if name == "翻转课":
+                    course_id = row["zhs"]["courseId"]
+                    if course_id in hike_ids:
+                        continue
+                    hike_ids.add(course_id)
+                rows.append(row)
 
-        if failures >= 2:
+        if not rows and "共享课" in failed and "智慧课程" in failed:
             raise PlatformUnavailable("智慧树课程列表读取失败，请稍后重试")
-        return {"rows": rows}
+        result = {"rows": rows}
+        if failed:
+            result["unread"] = failed
+        return result
 
     def _shared_row(self, item):
         # The live list names the course key "secret"; older responses used recruitAndCourseId.
@@ -573,6 +634,19 @@ class ZHSApi:
         if progress is not None:
             row["studySpeed"] = progress
         return row
+
+    def _hike_row(self, item):
+        if not isinstance(item, dict) or not str(item.get("courseId")).isdigit():
+            return None
+        course_id = self._int_or_zero(item["courseId"])
+        if course_id <= 0:
+            logger.warning("跳过缺少翻转课标识的课程：%s", item.get("courseName"))
+            return None
+        return {
+            "courseName": item.get("courseName") or "未命名课程",
+            "courseInfoName": "翻转课",
+            "zhs": {"kind": "hike", "courseId": course_id},
+        }
 
     def _ai_row(self, item):
         course_id = self._int_or_zero(item.get("courseId"))

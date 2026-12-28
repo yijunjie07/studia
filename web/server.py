@@ -42,7 +42,7 @@ from web.courses import Courses, _course, _task_id
 from web.errors import HttpError, NeedsRetry
 from web.exam_entry import ExamEntry
 from web.login import PASSPORT_LAPSED, Login
-from web.platforms import OLD_IDS, PLATFORMS, Platform, course_features
+from web.platforms import OLD_IDS, PLATFORMS, Platform, course_features, read_only_course
 from web.preferences import Preferences
 from web.qa import Qa, answer_options, ask_texts
 from web import icve, sandbox
@@ -393,6 +393,8 @@ class Studia:
         if kind not in allowed:
             raise HttpError(400, "这个平台暂不支持该操作")
         row = self.courses.find_row(platform, course_id)
+        if read_only_course(platform.id, row):
+            raise HttpError(400, "翻转课请在智慧树学习")
         room = self.qa.room(platform, row) if kind in ("qa", "ask") else None  # reads the score: before the lock
         shares = (platform.cache.get(("shares", (row.get("zhs") or {}).get("courseId"))) or (0, None))[1]
         if kind == "study" and not course_features(platform.id, row)["study"]:

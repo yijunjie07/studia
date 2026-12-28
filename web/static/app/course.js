@@ -29,7 +29,9 @@ function studyActions(p, c) {
     ...(f.review ? [["review", ICON.repeat, "每日复习", "每天重看 30 分钟"]] : [])];
 }
 // "#/course/p/c/<tab>": the Q&A tab only exists on courses whose assessment counts it.
-const courseTab = (c, tab) => tab === "answer" ? "answer" : tab === "qa" && c.features?.qa ? "qa" : "study";
+// A read-only course (智慧树 翻转课) has no answer page: send it back to study.
+const courseTab = (c, tab) => tab === "answer" && c.features?.answer !== false ? "answer"
+  : tab === "qa" && c.features?.qa ? "qa" : "study";
 
 // Q&A tab. Where the interaction share stands, then two actions: answer a few questions now, or have
 // AI draft new ones that the person edits before they go out. Everything posted is listed below.
@@ -166,10 +168,13 @@ async function loadEarned(p, c, fresh = false) {
 const STAMP = { 考试: "k", 测验: "c" };
 
 function renderCourse(p, c, tab, full = false) {
+  tab = courseTab(c, tab);
   const k = key(p.id, c.id);
   const papers = state.papers[k];
   const open = (papers || []).filter((x) => x.available && !x.done).length;
   const answerBlock = blocker(p.id, c.id, "answer");
+  const readOnly = c.kind === "hike";
+  const canAnswer = p.features.answer && c.features?.answer !== false;
   const head = `
     <section class="hero">
       <div class="hero_main">
@@ -177,21 +182,23 @@ function renderCourse(p, c, tab, full = false) {
         <h1 class="title">${esc(c.name)}</h1>
         ${fingerprint(c.shares, state.earned[k])}
       </div>
-      <div class="hero_side">
+      ${readOnly ? "" : `<div class="hero_side">
         <div class="hero_stat"><span class="hero_label">学习进度</span>
           ${c.progress == null ? '<span class="digits"><i>—</i></span>' : `<span class="digits">${[...String(c.progress)].map((d) => `<i><span>${esc(d)}</span></i>`).join("")}<small>%</small></span>`}
           <span class="hero_note score_note">${scoreNote(c, papers, state.earned[k])}</span></div>
-        ${p.features.answer ? `<button class="hero_stat" data-go="#/course/${p.id}/${c.id}/answer"><span class="hero_label">可作答</span>
+        ${canAnswer ? `<button class="hero_stat" data-go="#/course/${p.id}/${c.id}/answer"><span class="hero_label">可作答</span>
           <span class="pen_num">${papers ? open : "—"}</span><span class="hero_note">份试卷 ›</span></button>` : ""}
-      </div>
+      </div>`}
     </section>
-    <div class="tabs seg" role="tablist">
+    ${readOnly ? "" : `<div class="tabs seg" role="tablist">
       <button class="tab" role="tab" aria-selected="${tab === "study"}" data-go="#/course/${p.id}/${c.id}">学习</button>
-      ${p.features.answer ? `<button class="tab" role="tab" aria-selected="${tab === "answer"}" data-go="#/course/${p.id}/${c.id}/answer">答题${open ? `<span class="n">${open}</span>` : ""}</button>` : ""}
+      ${canAnswer ? `<button class="tab" role="tab" aria-selected="${tab === "answer"}" data-go="#/course/${p.id}/${c.id}/answer">答题${open ? `<span class="n">${open}</span>` : ""}</button>` : ""}
       ${c.features?.qa ? `<button class="tab" role="tab" aria-selected="${tab === "qa"}" data-go="#/course/${p.id}/${c.id}/qa">问答区</button>` : ""}
-    </div>`;
+    </div>`}`;
   let body;
-  if (tab === "study") {
+  if (readOnly) {
+    body = `<div class="section"><h2>学习单元</h2><span class="aside">请在智慧树学习</span></div>${gridHtml(k, true)}`;
+  } else if (tab === "study") {
     body = `<div class="acts">${studyActions(p, c).map(([type, icon, label, text], i) => {
       const lastOf = state.history.find((j) => j.platform === p.id && j.course === c.id && j.title === LABEL[type]);
       const block = blocker(p.id, c.id, type);
@@ -203,7 +210,7 @@ function renderCourse(p, c, tab, full = false) {
       ${gridHtml(k)}`;
   } else if (tab === "qa") {
     body = qaBody(p, c);
-  } else if (!p.features.answer) {
+  } else if (!canAnswer) {
     body = `<div class="notice">${esc(p.name)} 的答题还在接入中。</div>`;
   } else if (!papers) {
     const failed = state.paperErrors[k];
@@ -216,6 +223,10 @@ function renderCourse(p, c, tab, full = false) {
     const sheet = job ? answerRows(runOf(job.id)) : null;
     const rowOf = (x) => sheet?.find((r) => (r.id != null ? String(r.id) === String(x.id) : r.name === x.name));
     const row = (x) => {
+      if (x.category === "独立作业") {
+        const note = [x.status, x.deadline].filter(Boolean).join(" · ");
+        return `<div class="paper readonly" data-key="${esc(x.id)}"><span class="pname"><b>${esc(x.name)}</b><small>${esc(note)}</small></span></div>`;
+      }
       const r = rowOf(x), on = sheet ? Boolean(r) : selected.has(x.id);
       const pill = r ? (r.state === "running" ? `<span class="pq"><span class="cells">${cellsHtml(questionStates(r))}</span><small>${esc(r.stage)}</small></span>`
           : `<span class="state ${PAPER_TONE[r.state] || "stopped"}">${esc(paperWord(r.state))}</span>`)
@@ -231,21 +242,27 @@ function renderCourse(p, c, tab, full = false) {
         <span>${pill}</span>
         <span class="score ${x.score == null ? "none" : /满分/.test(x.status) ? "full" : ""}">${x.score == null ? "—" : esc(x.score)}</span></button>`;
     };
-    const order = ["作业", "附件作业", "测验", "考试"];
+    const order = ["作业", "附件作业", "测验", "章节测验", "独立作业", "考试"];
     const rank = (label) => (order.includes(label) ? order.indexOf(label) : order.length);
     const categories = [...new Set(papers.map((x) => x.category))].sort((a, b) => rank(a) - rank(b));
     const n = selected.size;
+    const notices = state.paperNotices?.[k] || [];
+    const noticeHtml = notices.map((message) => `<div class="notice">${esc(message)}</div>`).join("");
+    const onlyHomework = categories.length === 1 && categories[0] === "独立作业";
     // The list is kept for a while; an exam opened on the platform or a paper the teacher just added shows after this.
     const refresh = `<button class="link" data-papers-fresh="${esc(k)}" ${loadingPapers.has(k) ? "disabled" : ""}>${loadingPapers.has(k) ? "正在刷新…" : "刷新列表"}</button>`;
-    body = categories.map((label) => {
+    const listHtml = categories.map((label) => {
       const list = papers.filter((x) => x.category === label), open = list.filter((x) => x.available);
       const all = open.length && open.every((x) => selected.has(x.id));
-      return `<div class="section"><h2>${esc(label)}</h2><span class="aside">${open.length} / ${list.length} 份可选</span>
+      const aside = label === "独立作业" ? "请在学习通处理" : `${open.length} / ${list.length} 份可选`;
+      return `<div class="section"><h2>${esc(label)}</h2><span class="aside">${aside}</span>${onlyHomework ? refresh : ""}
           ${open.length > 1 && !sheet ? `<button class="link" data-pick-all="${esc(label)}">${all ? "取消全选" : "全选"}</button>` : ""}</div>
         <div class="papers">${list.map(row).join("")}</div>`;
-    }).join("") || `<div class="empty">这门课没有作业、测验或考试 · ${refresh}</div>`;
+    }).join("");
+    body = noticeHtml + (listHtml || `<div class="empty">${notices.length ? refresh : `这门课没有作业、测验或考试 · ${refresh}`}</div>`);
     // While it runs, the player bar below carries the progress and the stop button.
-    if (categories.length && !sheet) body += `<div class="dock"><span class="info"><span>${answerBlock ? esc(answerBlock) : n ? `已选 <b>${n}</b> 份` : "勾选要作答的试卷"}</span>${refresh}</span>
+    // A page with only read-only homework has nothing to submit: keep the refresh, skip the action bar.
+    if (categories.length && !sheet && !onlyHomework) body += `<div class="dock"><span class="info"><span>${answerBlock ? esc(answerBlock) : n ? `已选 <b>${n}</b> 份` : "勾选要作答的试卷"}</span>${refresh}</span>
       <button class="btn" data-save ${n && !answerBlock ? "" : "disabled"}>仅生成答案</button>
       <button class="btn primary" data-submit data-confirm="再按一次，交 ${n} 份卷" ${n && !answerBlock ? "" : "disabled"}>AI 作答并交卷</button></div>`;
   }
@@ -311,7 +328,7 @@ function renderCourse(p, c, tab, full = false) {
   if (submit) submit.onclick = () => answer(true);
   if (tab === "study") loadUnits(p.id, c.id);
   if (c.shares) loadEarned(p, c);
-  if (tab === "answer" && p.features.answer && !papers && !state.paperErrors[k]) loadPapers(p, c);
+  if (tab === "answer" && canAnswer && !papers && !state.paperErrors[k]) loadPapers(p, c);
 }
 
 const loadingPapers = new Map(), papersAgain = new Map();  // course -> whether that read skips the server's cache
@@ -328,8 +345,11 @@ async function loadPapers(p, c, again = false, fresh = false) {
   if (fresh) repaint();  // 刷新列表 shows it is reading
   try {
     const before = state.papers[k];
-    const papers = (await api(`/api/platforms/${p.id}/tasks?course=${encodeURIComponent(c.id)}${fresh ? "&fresh=1" : ""}`)).tasks;
+    const result = await api(`/api/platforms/${p.id}/tasks?course=${encodeURIComponent(c.id)}${fresh ? "&fresh=1" : ""}`);
+    const papers = result.tasks;
     state.papers[k] = papers;
+    if (result.notices?.length) state.paperNotices[k] = result.notices;
+    else delete state.paperNotices[k];
     delete state.paperErrors[k];
     const selected = selectedOf(k);
     // Starting an exam cannot be undone (its clock runs, an attempt is used): that one is only ever ticked by hand.
@@ -351,6 +371,7 @@ async function loadPapers(p, c, again = false, fresh = false) {
 function stalePapers(pid, cid) {
   const k = key(pid, cid);
   delete state.papers[k];
+  delete state.paperNotices[k];
   delete state.earned[k];
   earnedErrors.delete(k);
   if (loadingPapers.has(k)) papersAgain.set(k, true);

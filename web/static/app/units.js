@@ -36,13 +36,14 @@ function findUnit(k, id) {
   return null;
 }
 
-function gridHtml(k) {
+function gridHtml(k, readOnly = false) {
   const data = state.units[k];
   if (!data) return `<div class="grid loading">正在读取学习单元…</div>`;
   if (data.error) return `<div class="grid loading">${esc(data.error)} · <button class="link" data-units-retry="${esc(k)}">重试</button></div>`;
   if (!data.chapters.length) return `<div class="empty">${state.units[k].bare ? "老师没有在这门课放课件" : "这门课没有可学习的单元"}</div>`;
   const t = tally(data.chapters);
-  const legend = [["done", "完成"], ["running", "进行中"], ["queued", "待学"], ["waiting", "等你操作"], ["failed", "失败"], ["skipped", "跳过"]]
+  const legend = readOnly ? [["done", "完成"], ["skipped", "待确认"]] :
+    [["done", "完成"], ["running", "进行中"], ["queued", "待学"], ["waiting", "等你操作"], ["failed", "失败"], ["skipped", "跳过"]]
     .filter(([s]) => t[s] || s === "done" || s === "queued");
   const fresh = state.stamped && Date.now() - state.stamped.at < 900 ? state.stamped.id : null;
   // The chapter being studied; between two units nothing runs, so fall back to the next unfinished one.

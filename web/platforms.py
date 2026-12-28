@@ -82,10 +82,20 @@ def _course_id(pid, row):
     return re.sub(r"[^\w-]", "_", str(row.get("courseName") or "course"))
 
 
+def read_only_course(pid, row):
+    """A course whose work has to be done on the platform itself (智慧树 翻转课): the catalog is
+    shown for reference, but Studia cannot study or answer it."""
+    if pid != "zhs":
+        return False
+    return (row.get("zhs") or {}).get("kind") == "hike"
+
+
 def course_features(pid, row, shares=None):
     """What one course can run: the platform's features, narrowed by the course's assessment rule
-    (zhs.api.course_offers)."""
+    (zhs.api.course_offers). Read-only courses run nothing here."""
     spec = PLATFORMS[pid]
+    if read_only_course(pid, row):
+        return {"study": False, "answer": False, "review": False, "qa": False}
     offers = course_offers(row, shares) if pid == "zhs" else {"review": False, "qa": False}
     return {"study": not (site_of(row) == "zjy" and (is_fast(row) or row.get("_bare"))),
             "answer": bool(spec["answer"]),

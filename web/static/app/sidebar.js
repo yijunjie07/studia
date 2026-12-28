@@ -89,7 +89,8 @@ function platformStatus(p) {
 }
 const PHONE = matchMedia("(max-width: 860px)");
 // Studia's history keeps only the last few jobs, and courses learnt on the platform never enter it: go by the platform's progress.
-const learnt = (c) => c.bare ? "没有课件" : Number(c.progress) >= 100 ? "已学完" : Number(c.progress) > 0 ? "还没学完" : "还没学过";
+const learnt = (c) => c.kind === "hike" ? "请在智慧树学习"
+  : c.bare ? "没有课件" : Number(c.progress) >= 100 ? "已学完" : Number(c.progress) > 0 ? "还没学完" : "还没学过";
 function homeOf(p) {
   if (!p.logged_in) return `#/login/${p.id}`;
   // Phones open the course list (the 课程 tab); the desktop sidebar already lists them, so open the first course.

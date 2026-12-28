@@ -18,7 +18,7 @@ from zhs.answer import catalog
 from zhs.api import CaptchaRequired
 from web.errors import HttpError
 from web.icve import SITES, client_of, site_of
-from web.platforms import CACHE_TTL, WAITING_TTL, _course_id, course_features
+from web.platforms import CACHE_TTL, WAITING_TTL, _course_id, course_features, read_only_course
 
 STATUS_LABEL = {"submitted": "已提交", "draft": "未提交", "not_started": "未作答", "unknown": "状态未知", "read_failed": "读取失败"}
 
@@ -69,6 +69,16 @@ def _cx_catalog(client, row):
         statuses = dict(zip((str(i["id"]) for i in items), pool.map(status, items)))
     return [(row, dict(item, _completion_status=statuses.get(str(item["id"]), "unknown")), None)
             for item in items]
+
+
+def _cx_homeworks(read, row):
+    # Only chapter tasks belong in platform.entries, even if the two lists share a work id.
+    return [{
+        "id": "homework-%s" % item["id"], "name": item["name"], "category": "独立作业",
+        "status": item["status"], "deadline": item.get("deadline", ""), "score": None,
+        "available": False, "done": item["status"] in ("已提交", "已批阅", "待批阅"),
+        "reason": "请在学习通处理",
+    } for item in read(row)]
 
 
 def _task_point_progress(chapters):
@@ -219,14 +229,34 @@ class Courses:
         if not platform.spec["answer"]:
             raise HttpError(400, "%s 的答题还在接入中" % platform.spec["name"])
         row = self.find_row(platform, course_id)
+        if read_only_course(pid, row):
+            raise HttpError(400, "翻转课请在智慧树学习")
         with platform.cache_lock:
             hit = platform.cache.get(("tasks", course_id))
         if hit and time.time() - hit[0] >= WAITING_TTL and any(t.get("waiting") for t in hit[1][1]):
             fresh = True
         listed, result = self.cached(platform, ("tasks", course_id), fresh, lambda: self._read_tasks(platform, row))
+        out = {"tasks": result}
+        if pid == "cx":
+            read = getattr(self.app.client(platform), "homeworks", None)
+            if callable(read):
+                # A failed homework read must not hide the quizzes or be cached as an empty list.
+                key = ("homeworks", course_id)
+                if fresh:
+                    with platform.cache_lock:
+                        platform.cache.pop(key, None)
+                try:
+                    extra = self.cached(platform, key, fresh, lambda: _cx_homeworks(read, row))
+                    out["tasks"] = result + extra
+                except AuthenticationExpired:
+                    raise self.app.expire(platform)
+                except CxCaptchaRequired as exc:
+                    raise HttpError(409, str(exc))
+                except PlatformUnavailable as exc:
+                    out["notices"] = ["独立作业暂时没读到：%s" % exc]
         with self.app.lock:
             platform.entries[course_id] = listed
-        return {"tasks": result}
+        return out
 
     def _read_tasks(self, platform, row):
         pid = platform.id
@@ -356,6 +386,7 @@ class Courses:
         with platform.cache_lock:
             platform.cache.pop(("units", course_id), None)
             platform.cache.pop(("tasks", course_id), None)
+            platform.cache.pop(("homeworks", course_id), None)
             for stale in [k for k in platform.cache if k[0] == "earned"]:  # points may have moved
                 platform.cache.pop(stale, None)
             platform.score_reads.clear()
