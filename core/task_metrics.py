@@ -29,8 +29,7 @@ def score_text(item):
 def completion_with_score(item, status):
     """A MOOC row with a score (or 待批) has been handed in, whatever its answer record says.
 
-    The record check only knows code 2 (submitted) and 0 (draft); a graded paper whose record
-    carries another code came back "unknown" and was offered for answering again.
+    History may be unavailable or use an unknown code even for a graded paper.
     """
     if status in ("unknown", "not_started", "read_failed") and score_text(item) not in ("?", "--"):
         return "submitted"

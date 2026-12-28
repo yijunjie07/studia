@@ -234,6 +234,10 @@ class AIClient:
                 result = json.loads(content)
             except ValueError:
                 raise _Unusable("模型回的不是 JSON") from None
+            # A written answer can include its reasoning in the body of the answer itself.
+            if (question.get("type") == "问答题" and isinstance(result, dict)
+                    and isinstance(result.get("answer"), str) and result["answer"].strip()):
+                result.setdefault("explanation", "")
             if (not isinstance(result, dict) or "answer" not in result
                     or not isinstance(result.get("explanation"), str)):
                 raise _Unusable("JSON 缺少 answer 或 explanation")

@@ -6,8 +6,11 @@ import hashlib
 import io
 import json
 import re
+import threading
 import time
 import zipfile
+from concurrent.futures import CancelledError
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
@@ -43,9 +46,50 @@ def platform_message(payload) -> str:
     return str(msg).strip()[:60] if msg else ""
 
 
+def study_retry_after(payload) -> int:
+    """Only an explicit refusal with a wait time allows another study write."""
+    if not isinstance(payload, dict) or str(payload.get("code")) != "500":
+        return 0
+    message = str(payload.get("msg") or payload.get("message") or "")
+    if "操作过于频繁" not in message:
+        return 0
+    match = re.search(r"请稍等\s*([1-9]\d{0,2})\s*(分钟|秒)\s*后再试", message)
+    if not match:
+        raise RequestRateLimited("职教云操作过于频繁，请稍后重试")
+    return int(match[1]) * (60 if match[2] == "分钟" else 1)
+
+
+class StudyPace:
+    """All courses and worker clones of one login share the same study-write budget."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.next_write = 0.0
+
+    @contextmanager
+    def turn(self, cancel):
+        # Sleep outside the lock so another job can be paused independently. Check the
+        # deadline again upon waking: another course may just have used the slot.
+        while not cancel.is_set():
+            with self.lock:
+                if cancel.is_set():
+                    break
+                delay = self.next_write - time.monotonic()
+                if delay <= 0:
+                    yield
+                    return
+            if cancel.wait(delay):
+                break
+        raise CancelledError()
+
+    def defer(self, seconds):
+        self.next_write = time.monotonic() + seconds
+
+
 class ZjyApi(BaseAPIClient):
     def __init__(self, token: str = None, *, access_token: str = None):
         super().__init__(BASE_URL)
+        self.study_pace = StudyPace()
         self.user_info: Dict[str, Any] = {}
         self.user_id: Optional[str] = None
         if not access_token:

@@ -205,6 +205,16 @@ class EarlierUnknownTests(PaperCase):
         self.ai.answer.assert_called_once()
         self.assertEqual(self.api.submit.call_count, 2)
 
+    def test_an_attempt_awaiting_review_settles_the_old_report_without_resubmitting(self):
+        self.leave_unknown()
+        self.api.records.return_value = [{"id": "task", "status": "1"}]
+        report = self.run_paper(Timeline())
+        self.assertEqual(report["status"], "submitted")
+        self.assertEqual(report["submitted_task_ids"], ["task"])
+        self.assertNotIn("findings", report)
+        self.api.paper.assert_called_once()
+        self.api.submit.assert_called_once()
+
     def test_no_record_keeps_it_skipped_without_stopping_the_queue(self):
         self.leave_unknown()
         report = self.run_paper(Timeline())

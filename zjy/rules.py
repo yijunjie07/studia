@@ -26,6 +26,7 @@ _INSTANT = ZjyUnitRule("study", "instant", "打开即完成")
 _ATTACHMENTS = ZjyUnitRule("study", "attachments", "知识点讲解")
 _ANSWERED = ZjyUnitRule("answered", label="在答题里")
 _TEXTBOOK = ZjyUnitRule("unsupported", label="数字教材请在平台学习")
+_ARCHIVE = ZjyUnitRule("unsupported", label="压缩包请在平台下载")
 _FALLBACK = ZjyUnitRule("study", "instant", "未收录类型（兜底）", known=False)
 
 # The page's own split by file extension (toPre), and the catalog's fileType words.
@@ -37,6 +38,7 @@ _KINDS = {
     _ATTACHMENTS: "知识点讲解 图文",
     _ANSWERED: "作业 测验 考试 讨论",
     _TEXTBOOK: "szjc",
+    _ARCHIVE: "压缩包",
 }
 RULES = {word: rule for rule, words in _KINDS.items() for word in words.split()}
 

@@ -1,9 +1,8 @@
 """职教云自动学习：读目录、上报课件进度，每个课件写完都回查平台上的进度。"""
 import random
 import threading
-import time
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from typing import Any, Dict, Iterator, List
 
 from core.api_client import RequestRateLimited
 from core.auth import AuthenticationExpired
@@ -14,6 +13,7 @@ from core.observability.redact import snapshot
 from core.reporting import Reporter
 from core.study import check_study_response, run_resources
 from core.util import parse_duration
+from zjy.api import StudyPace, study_retry_after
 from zjy.rules import CONTAINERS, file_of, file_total, is_done, opens_at, resolve_zjy_rule
 
 _logger = Logger(__name__).get_log()
@@ -107,11 +107,13 @@ class ZjyHandler:
         self.max_workers = min(validate_workers(max_workers), 2)
         self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
         self.client = client
+        self._pace = getattr(client, "study_pace", None) or StudyPace()
         self.course_rows = course_rows
         self.logging = _logger
         self._current_course_name = "未知课程"
         self._findings_lock = threading.Lock()
         self.findings = []
+        self.blocked = None
         self.progress = Reporter(on_progress)
         self.start_courses()
 
@@ -141,7 +143,12 @@ class ZjyHandler:
                 raise
             except Exception as exc:
                 self._course_failed = True
+                self.blocked = exc
                 self.logging.error("职教云 · 课程「%s」获取或处理失败: %s", name, exc)
+            if self.cancel_event.is_set():
+                break
+            if self._course_failed and self.blocked is None:
+                self.blocked = RuntimeError("部分课件处理失败或进度未确认，请查看任务记录")
             self.progress.result(name, "error" if self._course_failed else
                                  "success" if self._course_processed else "skipped")
 
@@ -181,6 +188,8 @@ class ZjyHandler:
             self.logging.info("职教云 · 课程「%s」· 已完成「%s」（%s）", self._current_course_name, name, kind or "资源")
             self.cancel_event.wait(random.uniform(1.0, 2.0))
             return "success"
+        except CancelledError:
+            return "cancelled"
         except (AuthenticationExpired, RequestRateLimited):
             self.cancel_event.set()
             raise
@@ -194,6 +203,24 @@ class ZjyHandler:
 
     def report(self, cell, rule, node, course) -> None:
         """Report one courseware the way its page does: opened, then learned to the end."""
+        for record in self._records(cell, rule, node, course):
+            with self._pace.turn(self.cancel_event):
+                delay = self._send(record)
+            if delay:
+                self.logging.warning("职教云 · 操作过于频繁，等待 %s 秒后核对「%s」进度", delay, node.get("name"))
+                with self._pace.turn(self.cancel_event):
+                    current = self.client.cell_info(node["id"], course["classId"]).get("studentStudyRecord")
+                    if is_done(current or {}):
+                        return
+                    # A record now exists: never start an already opened document or video over.
+                    if current and record["studyTime"] == 1 and record["totalNum"] > 1:
+                        continue
+                    if self._send(record):
+                        raise RequestRateLimited("职教云操作仍过于频繁，请稍后继续学习")
+            if self.cancel_event.wait(random.uniform(0.5, 1.0)):
+                raise CancelledError()
+
+    def _records(self, cell, rule, node, course) -> Iterator[Dict[str, Any]]:
         base = {"courseInfoId": course["courseInfoId"], "classId": course["classId"], "sourceId": node["id"]}
         opened = {"actualNum": 1, "lastNum": 1, "studyTime": 1}
 
@@ -208,8 +235,8 @@ class ZjyHandler:
                 kind = file.get("fileType") or str(file_of(file.get("fileUrl")).get("url") or "").rsplit(".", 1)[-1]
                 totals.append(total_for(resolve_zjy_rule(kind), file.get("fileUrl")))
             for file, total in zip(files, totals):
-                self._send(dict(base, actualNum=total, lastNum=total, totalNum=sum(totals), studyTime=REPORT_SECONDS,
-                                resourceId=file.get("resourceId"), resourceTotalNum=total))
+                yield dict(base, actualNum=total, lastNum=total, totalNum=sum(totals), studyTime=REPORT_SECONDS,
+                           resourceId=file.get("resourceId"), resourceTotalNum=total)
             return
         if rule.strategy == "attachments":
             total = 1
@@ -219,12 +246,21 @@ class ZjyHandler:
                 raise RuntimeError("课件文件已失效")
             total = 1 if not file_of(raw) else total_for(rule, raw)
         if not cell.get("studentStudyRecord"):
-            self._send(dict(base, totalNum=total, **opened))
+            yield dict(base, totalNum=total, **opened)
         if total > 1 or cell.get("studentStudyRecord"):
-            self._send(dict(base, actualNum=total, lastNum=total, totalNum=total, studyTime=REPORT_SECONDS))
+            yield dict(base, actualNum=total, lastNum=total, totalNum=total, studyTime=REPORT_SECONDS)
 
-    def _send(self, record) -> None:
+    def _send(self, record) -> int:
+        """Send once under the account lock; return the server's requested pause on a refusal."""
         if self.cancel_event.is_set():
-            raise RuntimeError("任务已停止")
-        check_study_response(self.client.study_record(record))
-        time.sleep(random.uniform(0.5, 1.0))
+            raise CancelledError()
+        try:
+            response = self.client.study_record(record)
+        finally:
+            self._pace.defer(random.uniform(2.0, 3.0))
+        delay = study_retry_after(response)
+        if delay:
+            self._pace.defer(delay)
+        else:
+            check_study_response(response)
+        return delay
