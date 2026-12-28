@@ -7,7 +7,7 @@ import threading
 import time
 from pathlib import Path
 
-from mooc.exam_api import ExamError, ExamServiceError, PlatformRefusal, TaskUnavailableError
+from mooc.exam_api import ExamError, ExamServiceError, PlatformRefusal, TaskUnavailableError, attempt_state
 from mooc.paper import (
     get_questions_from_paper,
     paper_display_name,
@@ -63,17 +63,6 @@ def refused_min_seconds(refusal):
     """「该作业须作答满5分钟，才能提交试卷!」→ 300; None for any other refusal."""
     match = re.search(r"满\s*(\d+)\s*分钟", getattr(refusal, "msg", "") or str(refusal))
     return int(match.group(1)) * 60 if match else None
-
-
-def attempt_state(records, task_id):
-    """This attempt's own platform record: "draft" (status 0), "submitted" (status 2), else None."""
-    statuses = {str(record.get("status")) for record in records
-                if str(record.get("id") or record.get("taskId")) == str(task_id)}
-    if statuses == {"0"}:
-        return "draft"
-    if statuses == {"2"}:
-        return "submitted"
-    return None
 
 
 class _SubmitCancelled(ExamError):

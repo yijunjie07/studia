@@ -59,6 +59,18 @@ class ClientTests(unittest.TestCase):
                 with self.assertRaises(AIError):
                     client.answer({"title": "题干"})
 
+    def test_a_complete_written_answer_can_contain_its_own_explanation(self):
+        essay = prepare_question({"id": "q", "typeId": 6, "title": "分析案例并说明原因"}, 0)
+        client, session = self.client('{"answer":"案例分析及理由。"}')
+        self.assertEqual(client.answer(essay), {"answer": "案例分析及理由。", "explanation": ""})
+        session.post.assert_called_once()
+        for content, finish in [('{"answer":"正文"}', "length"), ('{"answer":"  "}', "stop"),
+                                ('{"answer":null}', "stop"), ('{"answer":"正文","explanation":42}', "stop")]:
+            with self.subTest(content=content), self.assertRaises(AIResponseError):
+                self.client(content, finish)[0].answer(essay)
+        with self.assertRaises(AIResponseError):
+            client.answer(prepare_question(question(), 0))
+
     def test_an_unusable_reply_says_why_and_logs_how_it_began(self):
         cases = [("oops 不是 JSON", "stop", "模型回的不是 JSON", "oops 不是 JSON"),
                  ('{"answer":"A","explanation":""}', "length", "回答太长被截断", ""),
@@ -176,6 +188,21 @@ class APITests(unittest.TestCase):
         for payload in ({"code": 200, "data": {}}, {"code": 200}, {"data": [None]}):
             with self.assertRaises(ExamError):
                 checked_list(payload)
+
+    def test_pending_review_counts_as_submitted_in_history_and_after_hand_in(self):
+        self.session.request.return_value.json.return_value = {
+            "code": 200, "data": [{"taskId": "task", "status": 1, "score": None}]}
+        self.assertEqual(self.api.completion_status("exam"), "submitted")
+        self.assertTrue(self.api.verify_submitted("exam", "task"))
+        self.assertEqual(self.session.request.call_count, 2)
+
+    @patch("mooc.exam_api.time.sleep")
+    def test_only_unambiguous_history_for_this_attempt_confirms_hand_in(self, _):
+        for statuses in ([], [0], [-1], [3], [0, 1], [0, 2]):
+            with self.subTest(statuses=statuses):
+                rows = [{"id": "old", "status": "1"}] + [{"id": "task", "status": s} for s in statuses]
+                self.session.request.return_value.json.return_value = {"code": 200, "data": rows}
+                self.assertFalse(self.api.verify_submitted("exam", "task"))
 
     def test_paper_endpoint_accepts_current_platform_bare_paper(self):
         # Captured response: HTTP 200, questions + taskExamRecord, no code field.

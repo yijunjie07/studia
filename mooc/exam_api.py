@@ -20,6 +20,20 @@ from mooc.paper import unwrap_paper
 logger = Logger(__name__).get_log()
 
 DIGITS = {c: i for i, c in enumerate("零一二三四五六七八九")}
+SUBMITTED_STATUSES = {"1", "2"}  # 作答记录：批阅中、已批阅
+
+
+def attempt_state(records, task_id):
+    """Only matching, consistent records can settle this attempt, including on a later run."""
+    if not task_id:
+        return None
+    statuses = {str(record.get("status")) for record in records
+                if str(record.get("id") or record.get("taskId")) == str(task_id)}
+    if statuses == {"0"}:
+        return "draft"
+    if statuses and statuses <= SUBMITTED_STATUSES:
+        return "submitted"
+    return None
 
 
 def paper_number(item):
@@ -223,7 +237,7 @@ class ExamAPI:
         if not records:
             return "not_started"
         statuses = {str(record.get("status")) for record in records}
-        if "2" in statuses:
+        if statuses & SUBMITTED_STATUSES:
             return "submitted"
         if statuses == {"0"}:
             return "draft"
@@ -245,9 +259,8 @@ class ExamAPI:
         return self.request("POST", "/course/exam/record", data=encoded, headers={"Content-Type": "application/json;charset=UTF-8"})
 
     def verify_submitted(self, exam_id, task_id):
-        # Status 2 is the submitted record used by upstream PR #198.
         for attempt in range(3):
-            if any(str(x.get("id") or x.get("taskId")) == str(task_id) and str(x.get("status")) == "2" for x in self.records(exam_id)):
+            if attempt_state(self.records(exam_id), task_id) == "submitted":
                 return True
             if attempt < 2:
                 time.sleep(1)
