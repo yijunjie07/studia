@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 import core.log
 from mooc.exam_api import ExamError, ExamServiceError, TaskUnavailableError
 from cx.exam_api import CxExamAPI
+from cx.main import CxHandler
 from mooc.paper import paper_display_name
 from ai.client import AIClient, AIError, AIServiceError
 from mooc.answer import AnswerRunner
@@ -252,8 +253,8 @@ class Studia:
                 platform.client, platform.rows, platform.entries, platform.cache = None, [], {}, {}
                 platform.unread = []
                 platform.score_reads = {}
-                if platform.id == "cx":
-                    platform.epoch += 1
+                platform.catalog_versions.clear()
+                platform.epoch += 1
                 platform.lapsed = False
 
     def passport(self, platform):
@@ -1085,6 +1086,8 @@ class Studia:
             blocked = getattr(handler, "blocked", None)
             if blocked is not None:
                 raise blocked
+            if isinstance(handler, CxHandler) and handler.locked_count and not handler.cancel_event.is_set():
+                raise NeedsRetry("还有 %d 个章节未解锁，请在学习通确认开放后继续" % handler.locked_count)
         finally:
             findings = getattr(handler, "findings", None)
             if isinstance(findings, (list, tuple)) and findings:

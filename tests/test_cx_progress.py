@@ -1,14 +1,18 @@
 """学习通's course list has no progress (seen 2026-12-11 on a real account): Studia works it out from task points."""
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
+from core.auth import PlatformUnavailable
 from core.settings import SettingsStore
 from web.server import Studia
 
 
 class Client:
     access_token = "cookies"
+    session = None
 
     def my_course_list(self):
         # The real row: name, teacher, ids; no progress anywhere on the page.
@@ -43,6 +47,97 @@ class CourseProgressTest(unittest.TestCase):
         self.assertEqual(units["progress"], 25)  # 1 of 4 task points
         (again,) = self.app.courses.list("cx")["courses"]
         self.assertEqual(again["progress"], 25)
+
+    def test_refresh_reads_new_cards_and_both_views_share_the_new_catalog(self):
+        client = self.app.platforms["cx"].client
+        courses = self.app.courses
+        cid = "101:202"
+        self.assertEqual(courses.units("cx", cid)["progress"], 25)
+        self.assertEqual(courses.tasks("cx", cid)["tasks"], [])
+        quiz = {"type": "workid", "jobid": "work-11", "job": True, "title": "新测验"}
+        done = {"type": "document", "jobid": "4", "name": "文档"}
+        client.cards_for = Mock(return_value=({}, [done, quiz]))
+        self.assertEqual(courses.units("cx", cid, fresh=True)["progress"], 100)
+        self.assertEqual(courses.tasks("cx", cid)["tasks"][0]["name"], "新测验")
+        self.assertEqual(client.cards_for.call_count, 1)
+        client.cards_for.return_value = ({}, [dict(done, job=True)])
+        self.assertEqual(courses.tasks("cx", cid, fresh=True)["tasks"], [])
+        self.assertEqual(courses.units("cx", cid)["progress"], 0)
+        self.assertEqual(client.cards_for.call_count, 2)
+
+    def test_failed_refresh_can_retry_and_does_not_evict_another_class(self):
+        platform = self.app.platforms["cx"]
+        client = platform.client
+        platform.rows = client.my_course_list()
+        platform.rows.append(dict(platform.rows[0], clazzId="404"))
+        courses = self.app.courses
+        courses.units("cx", "101:202")
+        courses.units("cx", "101:404")
+        client.cards_for = Mock(side_effect=[PlatformUnavailable("暂时不可用"), ({}, [])])
+        with self.assertRaises(PlatformUnavailable):
+            courses.units("cx", "101:202", fresh=True)
+        self.assertIsNone(courses.units("cx", "101:202")["progress"])
+        courses.forget(platform, "101:202")
+        platform.cache.pop(("units", "101:404"))
+        self.assertEqual(courses.units("cx", "101:404")["progress"], 25)
+        self.assertEqual(client.cards_for.call_count, 2)
+
+    def test_slow_read_cannot_overwrite_a_newer_refresh_or_list_progress(self):
+        platform = self.app.platforms["cx"]
+        courses = self.app.courses
+        client = platform.client
+        started, release = threading.Event(), threading.Event()
+        old_read = client.cards_for
+
+        def slow_read(course, chapter):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return old_read(course, chapter)
+
+        client.cards_for = slow_read
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(courses.units, "cx", "101:202")
+            try:
+                self.assertTrue(started.wait(5))
+                client.cards_for = Mock(return_value=({}, [{"type": "document", "jobid": "4"}]))
+                self.assertEqual(courses.units("cx", "101:202", fresh=True)["progress"], 100)
+            finally:
+                release.set()
+            first.result()
+        self.assertEqual(platform.rows[0]["studySpeed"], 100)
+        self.assertEqual(courses.list("cx")["courses"][0]["progress"], 100)
+        self.assertEqual(courses.units("cx", "101:202")["progress"], 100)
+
+    def test_concurrent_study_and_quiz_preview_share_one_card_read(self):
+        courses = self.app.courses
+        client = self.app.platforms["cx"].client
+        started, release, joined = threading.Event(), threading.Event(), threading.Event()
+        read = client.cards_for
+
+        class Catalog(dict):
+            def get(self, key):
+                if started.is_set():
+                    joined.set()
+                return super().get(key)
+
+        def slow_read(course, chapter):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return read(course, chapter)
+
+        client._catalog_cache = Catalog()
+        client.cards_for = Mock(side_effect=slow_read)
+        with ThreadPoolExecutor(2) as pool:
+            grid = pool.submit(courses.units, "cx", "101:202")
+            try:
+                self.assertTrue(started.wait(5))
+                quiz = pool.submit(courses.tasks, "cx", "101:202")
+                self.assertTrue(joined.wait(5))
+            finally:
+                release.set()
+            self.assertEqual(quiz.result()["tasks"], [])
+            self.assertEqual(grid.result()["progress"], 25)
+        self.assertEqual(client.cards_for.call_count, 1)
 
     def test_other_platforms_keep_their_own_progress(self):
         from web.courses import _course

@@ -188,8 +188,7 @@ class ZjyHandler:
         try:
             cell = self.client.cell_info(node["id"], course["classId"])
             if not is_done(cell.get("studentStudyRecord") or {}):
-                self.report(cell, rule, node, course)
-                record = self.client.cell_info(node["id"], course["classId"]).get("studentStudyRecord") or {}
+                record = self.report(cell, rule, node, course)
                 if not is_done(record):
                     self._course_failed = True
                     self.logging.warning("职教云 · 课程「%s」· 资源「%s」（类型：%s）上报后回查进度是 %s%%",
@@ -217,17 +216,25 @@ class ZjyHandler:
             self._record_finding("resource_error", name, kind, str(exc), node)
             return "error"
 
-    def report(self, cell, rule, node, course) -> None:
-        """Report one courseware the way its page does: opened, then learned to the end."""
+    def report(self, cell, rule, node, course) -> Dict[str, Any]:
+        """Return the platform's last progress check, including a completion observed during backoff."""
         for record in self._records(cell, rule, node, course):
             with self._pace.turn(self.cancel_event):
                 delay = self._send(record)
             if delay:
                 self.logging.warning("职教云 · 操作过于频繁，等待 %s 秒后核对「%s」进度", delay, node.get("name"))
                 with self._pace.turn(self.cancel_event):
-                    current = self.client.cell_info(node["id"], course["classId"]).get("studentStudyRecord")
-                    if is_done(current or {}):
-                        return
+                    check = self.client.cell_info(node["id"], course["classId"])
+                    current = check.get("studentStudyRecord")
+                    # An explicit null means unopened. A missing or malformed record proves nothing.
+                    if "studentStudyRecord" not in check:
+                        raise RequestRateLimited("职教云限流后未查到课件进度，请稍后核对")
+                    if current is not None:
+                        speed = str(current.get("speed")) if isinstance(current, dict) else ""
+                        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", speed):
+                            raise RequestRateLimited("职教云限流后课件进度不明确，请稍后核对")
+                        if is_done(current):
+                            return current
                     # A record now exists: never start an already opened document or video over.
                     if current and record["studyTime"] == 1 and record["totalNum"] > 1:
                         continue
@@ -235,6 +242,7 @@ class ZjyHandler:
                         raise RequestRateLimited("职教云操作仍过于频繁，请稍后继续学习")
             if self.cancel_event.wait(random.uniform(0.5, 1.0)):
                 raise CancelledError()
+        return self.client.cell_info(node["id"], course["classId"]).get("studentStudyRecord") or {}
 
     def _records(self, cell, rule, node, course) -> Iterator[Dict[str, Any]]:
         base = {"courseInfoId": course["courseInfoId"], "classId": course["classId"], "sourceId": node["id"]}

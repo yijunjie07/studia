@@ -3,7 +3,7 @@ import { $, ICON, esc, inkOf, store } from "./base.js";
 import { ago, api, blocker, key, runOf, selectedOf, session, state, toast } from "./api.js";
 import { hoursLeft, qaClock, qaLeft, qaSoon, rescanLink } from "./sidebar.js";
 import { LABEL, page, setPage, setQuiet } from "./motion.js";
-import { gridHtml, loadUnits, unitsOf } from "./units.js";
+import { forgetUnits, gridHtml, loadUnits, refreshingUnits, unitsOf } from "./units.js";
 import { PAPER_TONE, answerRows, cellsHtml, isAnswer, paperWord, questionStates } from "./player.js";
 import { examCode, repaint, startJob } from "./jobs.js";
 
@@ -175,10 +175,13 @@ function renderCourse(p, c, tab, full = false) {
   const answerBlock = blocker(p.id, c.id, "answer");
   const readOnly = c.kind === "hike";
   const canAnswer = p.features.answer && c.features?.answer !== false;
+  const refreshing = refreshingUnits(k);
+  const unitsRefresh = p.id === "cx" || (p.id === "zhs" && c.kind === "hike")
+    ? `<button class="link" data-units-fresh="${esc(k)}" ${refreshing ? "disabled" : ""}>${refreshing ? "正在刷新…" : "刷新目录"}</button>` : "";
   const head = `
     <section class="hero">
       <div class="hero_main">
-        <div class="crumb"><span class="dot ${p.id}"></span>${esc(p.short)}<span>/</span>${esc(c.type || p.name)}</div>
+        <div class="crumb"><span class="dot ${p.id}"></span>${esc(p.short)}${c.type && c.type !== p.short ? `<span>/</span>${esc(c.type)}` : ""}</div>
         <h1 class="title">${esc(c.name)}</h1>
         ${fingerprint(c.shares, state.earned[k])}
       </div>
@@ -197,7 +200,7 @@ function renderCourse(p, c, tab, full = false) {
     </div>`}`;
   let body;
   if (readOnly) {
-    body = `<div class="section"><h2>学习单元</h2><span class="aside">请在智慧树学习</span></div>${gridHtml(k, true)}`;
+    body = `<div class="section"><h2>学习单元</h2><span class="aside">请在智慧树学习</span>${unitsRefresh}</div>${gridHtml(k, true)}`;
   } else if (tab === "study") {
     body = `<div class="acts">${studyActions(p, c).map(([type, icon, label, text], i) => {
       const lastOf = state.history.find((j) => j.platform === p.id && j.course === c.id && j.title === LABEL[type]);
@@ -206,7 +209,7 @@ function renderCourse(p, c, tab, full = false) {
       return `<button class="act" data-start="${type}" ${block ? "disabled" : ""}><span class="act_head"><span class="glyph">${icon}</span>${label}</span>
         <p>${text}</p><span class="foot"><span>${esc(foot)}</span>${i === 0 ? '<span class="kbd">S</span>' : ""}</span></button>`;
     }).join("")}</div>
-      <div class="section"><h2>学习单元</h2></div>
+      <div class="section"><h2>学习单元</h2>${unitsRefresh}</div>
       ${gridHtml(k)}`;
   } else if (tab === "qa") {
     body = qaBody(p, c);
@@ -348,6 +351,7 @@ async function loadPapers(p, c, again = false, fresh = false) {
     const result = await api(`/api/platforms/${p.id}/tasks?course=${encodeURIComponent(c.id)}${fresh ? "&fresh=1" : ""}`);
     const papers = result.tasks;
     state.papers[k] = papers;
+    if (fresh && p.id === "cx") forgetUnits(p.id, c.id);
     if (result.notices?.length) state.paperNotices[k] = result.notices;
     else delete state.paperNotices[k];
     delete state.paperErrors[k];

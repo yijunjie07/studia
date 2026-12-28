@@ -50,6 +50,8 @@ class Platform:
         # Bumped whenever a job drops cached lists: a read begun before then may have seen the platform from
         # before the job's change, so it is answered but not kept.
         self.epoch = 0
+        # Manual catalog refreshes supersede earlier reads of just that course.
+        self.catalog_versions = {}
         self.login = None
         # QR login id -> {"client", "qr", "refreshes"}. Each page showing a code polls its own: with one
         # shared code, a second tab starting over swapped the code out under the first, whose scans then

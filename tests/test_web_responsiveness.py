@@ -5,7 +5,7 @@ import threading
 import unittest
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import sync_playwright
 
@@ -18,6 +18,12 @@ PLATFORMS = [
 ]
 COURSE = {"id": "shared-1", "name": "课程", "type": "共享课", "kind": "shared", "progress": 0,
           "features": {"qa": True}, "shares": {"interactive": 10}}
+CX_PLATFORM = {"id": "cx", "name": "学习通", "short": "学习通", "login": "qr", "logged_in": True,
+               "features": {"answer": True, "study": True}}
+CX_COURSE = {"id": "cx-1", "name": "学习通课程", "type": "课程", "kind": "cx", "progress": 0,
+             "features": {"answer": False, "study": True}}
+HIKE_COURSE = {"id": "hike-1", "name": "翻转课堂", "type": "翻转课", "kind": "hike", "progress": 20,
+               "features": {"answer": False, "study": False, "qa": False}}
 
 
 class Fixture(SimpleHTTPRequestHandler):
@@ -53,7 +59,10 @@ class Fixture(SimpleHTTPRequestHandler):
         if path == "/api/platforms/mooc/courses":
             self.server.course_requested.set()
             self.server.release_courses.wait(10)
-        if path.endswith("/score"):
+        if path.endswith("/units") and self.server.units_handler is not None:
+            status, data = self.server.units_handler(self.path)
+            self.send_response(status)
+        elif path.endswith("/score"):
             self.server.score_requests += 1
             self.server.score_requested.set()
             self.server.release_score.wait(10)
@@ -66,12 +75,13 @@ class Fixture(SimpleHTTPRequestHandler):
         else:
             self.send_response(200)
             data = {"/api/mode": {"mode": "hosted" if self.server.admin else "local"},
-                    "/api/auth/me": {"user": {"id": "a1", "username": "admin", "role": "admin"}, "csrf": "c", "mail": False},
+                    "/api/auth/me": {"user": self.server.auth_user, "csrf": "c", "mail": False},
                     "/api/settings": {"models": [], "concurrency": {"ai": 1, "study": 1}},
-                    "/api/state": {"platforms": PLATFORMS, "jobs": self.server.own_jobs, "history": [],
+                    "/api/state": {"platforms": self.server.platforms, "jobs": self.server.own_jobs, "history": [],
                                    **({"site_jobs": self.server.site_jobs} if self.server.admin else {})},
                     "/api/platforms/mooc/courses": {"courses": []},
                     "/api/platforms/zhs/courses": {"courses": self.server.zhs_courses},
+                    "/api/platforms/cx/courses": {"courses": self.server.cx_courses},
                     "/api/platforms/zhs/qa": {"posts": [], "room": {"ask": 1, "answer": 1, "posted": {}}, "peers": False},
                     "/api/platforms/zhs/units": {"chapters": []}}.get(path, {})
         body = json.dumps(data).encode()
@@ -107,6 +117,11 @@ class WebResponsivenessTests(unittest.TestCase):
         self.server.release_score.set()
         self.server.score_requests = 0
         self.server.zhs_courses = [COURSE]
+        self.server.cx_courses = []
+        self.server.platforms = PLATFORMS
+        self.server.auth_user = {"id": "a1", "username": "admin", "role": "admin"}
+        self.server.units_handler = None
+        self.server.unit_gates = []
         self.server.score_reply = None
         self.server.admin = False
         self.server.own_jobs = []
@@ -119,6 +134,8 @@ class WebResponsivenessTests(unittest.TestCase):
     def tearDown(self):
         self.server.release_courses.set()
         self.server.release_score.set()
+        for gate in self.server.unit_gates:
+            gate.set()
         if self.server.events is not None:
             self.server.events.put(None)
         self.page.close()
@@ -427,6 +444,238 @@ class WebResponsivenessTests(unittest.TestCase):
         self.page.locator(".qa_score", has_text="—/10 分").wait_for(timeout=3000)
         self.assertEqual(self.page.locator(".score_note").text_content().strip(), "")
         self.assertEqual(errors, [])
+
+    def _units_payload(self, *names, progress=None):
+        chapters = [{"name": name, "units": [{"id": "%s-%d" % (name, i), "name": name,
+                                              "kind": "video", "state": "done"}]} for i, name in enumerate(names)]
+        data = {"chapters": chapters}
+        if progress is not None:
+            data["progress"] = progress
+        return 200, data
+
+    def _gate(self):
+        gate = threading.Event()
+        self.server.unit_gates.append(gate)
+        return gate
+
+    def test_units_refresh_scope_waiting_and_mobile_layout(self):
+        self.server.release_courses.set()
+        self.server.platforms = PLATFORMS + [CX_PLATFORM]
+        self.server.cx_courses = [CX_COURSE]
+        self.server.zhs_courses = [COURSE, HIKE_COURSE]
+        fresh_gate = self._gate()
+        fresh_started = threading.Event()
+        nonfresh_cx, hike_fresh = [], []
+
+        def units(raw_path):
+            query = parse_qs(urlsplit(raw_path).query)
+            cid, fresh = query["course"][0], query.get("fresh") == ["1"]
+            if cid == "hike-1":
+                if fresh:
+                    hike_fresh.append(raw_path)
+                    return self._units_payload("翻转新课")
+                return self._units_payload("翻转旧课")
+            if cid != "cx-1":
+                return self._units_payload()
+            if not fresh:
+                nonfresh_cx.append(raw_path)
+                return self._units_payload("第一章")
+            fresh_started.set()
+            fresh_gate.wait(10)
+            return self._units_payload("平台新加的第二章")
+
+        self.server.units_handler = units
+        self.page.goto(self.base + "#/course/cx/cx-1", wait_until="domcontentloaded")
+        button = self.page.locator("[data-units-fresh]")
+        button.wait_for(timeout=3000)
+        self.assertEqual(button.count(), 1)
+        self.assertEqual(button.text_content().strip(), "刷新目录")
+        self.page.locator(".chapter .name", has_text="第一章").wait_for(timeout=3000)
+
+        self.page.evaluate("location.hash = '#/course/zhs/hike-1'")
+        self.page.get_by_role("heading", name="翻转课堂").wait_for(timeout=3000)
+        self.assertEqual(self.page.locator("[data-units-fresh]").count(), 1)
+        self.page.get_by_text("请在智慧树学习", exact=True).wait_for(timeout=1500)
+
+        self.page.evaluate("location.hash = '#/course/zhs/shared-1'")
+        self.page.get_by_role("heading", name="课程", exact=True).wait_for(timeout=3000)
+        self.assertEqual(self.page.locator("[data-units-fresh]").count(), 0)
+
+        self.page.evaluate("location.hash = '#/course/cx/cx-1'")
+        button = self.page.locator("[data-units-fresh]")
+        button.wait_for(timeout=3000)
+        button.click()
+        self.assertTrue(fresh_started.wait(3))
+        self.page.wait_for_function(
+            "() => { const b = document.querySelector('[data-units-fresh]'); return b?.disabled && b.textContent.includes('正在刷新'); }",
+            timeout=1500,
+        )
+        fresh_gate.set()
+        self.page.locator(".chapter .name", has_text="平台新加的第二章").wait_for(timeout=3000)
+        self.assertEqual(len(nonfresh_cx), 1)
+
+        self.page.set_viewport_size({"width": 360, "height": 780})
+        self.page.wait_for_timeout(300)
+        layout = self.page.evaluate("""() => {
+            const b = document.querySelector('[data-units-fresh]');
+            const r = b.getBoundingClientRect();
+            return { visible: !!(r.width && r.height), right: r.right, width: window.innerWidth,
+                     scrollW: document.documentElement.scrollWidth };
+        }""")
+        self.assertTrue(layout["visible"])
+        self.assertLessEqual(layout["right"], layout["width"])
+        self.assertLessEqual(layout["scrollW"], layout["width"])
+
+        self.page.evaluate("location.hash = '#/course/zhs/hike-1'")
+        self.page.locator("[data-units-fresh]").wait_for(timeout=3000)
+        self.page.locator("[data-units-fresh]").click()
+        self.page.locator(".chapter .name", has_text="翻转新课").wait_for(timeout=3000)
+        self.assertEqual(len(hike_fresh), 1)
+        self.page.get_by_text("请在智慧树学习", exact=True).wait_for(timeout=1500)
+        self.assertLessEqual(self.page.evaluate("() => document.documentElement.scrollWidth"), 360)
+
+    def test_forced_units_refresh_is_not_swallowed_by_initial_read(self):
+        self.server.release_courses.set()
+        self.server.platforms = [CX_PLATFORM]
+        self.server.cx_courses = [CX_COURSE]
+        initial_gate = self._gate()
+        initial_started = threading.Event()
+        flags = []
+
+        def units(raw_path):
+            query = parse_qs(urlsplit(raw_path).query)
+            if query["course"][0] != "cx-1":
+                return self._units_payload()
+            fresh = query.get("fresh") == ["1"]
+            flags.append(fresh)
+            if not fresh:
+                initial_started.set()
+                initial_gate.wait(10)
+                return self._units_payload("初始旧目录")
+            return self._units_payload("强制最新目录")
+
+        self.server.units_handler = units
+        self.page.goto(self.base + "#/course/cx/cx-1", wait_until="domcontentloaded")
+        button = self.page.locator("[data-units-fresh]")
+        button.wait_for(timeout=3000)
+        self.assertTrue(initial_started.wait(3))
+        button.click()
+
+        self.page.locator(".chapter .name", has_text="强制最新目录").wait_for(timeout=3000)
+        self.assertIn(True, flags)
+        initial_gate.set()
+        self.page.wait_for_timeout(500)
+        self.assertEqual(self.page.locator(".chapter .name").all_text_contents(), ["强制最新目录"])
+
+    def test_units_refresh_failure_keeps_catalog_and_retry_works(self):
+        self.server.release_courses.set()
+        self.server.platforms = [CX_PLATFORM]
+        self.server.cx_courses = [CX_COURSE]
+        fail_gate = self._gate()
+        fail_started = threading.Event()
+        fresh_calls = []
+
+        def units(raw_path):
+            query = parse_qs(urlsplit(raw_path).query)
+            if query["course"][0] != "cx-1":
+                return self._units_payload()
+            if query.get("fresh") != ["1"]:
+                return self._units_payload("保留目录")
+            fresh_calls.append(1)
+            if len(fresh_calls) == 1:
+                fail_started.set()
+                fail_gate.wait(10)
+                return 503, {"error": "目录服务暂不可用"}
+            return self._units_payload("重试后目录")
+
+        self.server.units_handler = units
+        self.page.goto(self.base + "#/course/cx/cx-1", wait_until="domcontentloaded")
+        self.page.locator(".chapter .name", has_text="保留目录").wait_for(timeout=3000)
+        button = self.page.locator("[data-units-fresh]")
+        button.click()
+        self.assertTrue(fail_started.wait(3))
+        self.page.wait_for_function("() => document.querySelector('[data-units-fresh]')?.disabled", timeout=1500)
+        fail_gate.set()
+
+        self.page.locator(".toast.show", has_text="目录服务暂不可用").wait_for(timeout=3000)
+        self.page.wait_for_function(
+            "() => { const b = document.querySelector('[data-units-fresh]'); return b && !b.disabled && b.textContent.trim() === '刷新目录'; }",
+            timeout=3000,
+        )
+        self.assertEqual(self.page.locator(".chapter .name").all_text_contents(), ["保留目录"])
+        self.assertEqual(self.page.locator("[data-units-retry]").count(), 0)
+
+        button.click()
+        self.page.locator(".chapter .name", has_text="重试后目录").wait_for(timeout=3000)
+        self.assertEqual(len(fresh_calls), 2)
+
+    def test_older_forced_units_response_cannot_overwrite_newer_one(self):
+        self.server.release_courses.set()
+        self.server.platforms = [CX_PLATFORM]
+        self.server.cx_courses = [CX_COURSE]
+        self.server.units_handler = lambda path: (
+            self._units_payload("初始目录") if "fresh=1" not in path else self._units_payload("服务器旧目录")
+        )
+        self.page.goto(self.base + "#/course/cx/cx-1", wait_until="domcontentloaded")
+        self.page.locator(".chapter .name", has_text="初始目录").wait_for(timeout=3000)
+
+        pending = []
+        self.page.route("**/api/platforms/cx/units?*fresh=1*", lambda route: pending.append(route))
+        self.page.evaluate("""async () => {
+            const { loadUnits } = await import('/app/units.js');
+            loadUnits('cx', 'cx-1', true);
+            loadUnits('cx', 'cx-1', true);
+        }""")
+        for _ in range(60):
+            if len(pending) == 2:
+                break
+            self.page.wait_for_timeout(50)
+        self.assertEqual(len(pending), 2)
+
+        pending[1].fulfill(status=200, content_type="application/json", json=self._units_payload("较新刷新")[1])
+        self.page.locator(".chapter .name", has_text="较新刷新").wait_for(timeout=3000)
+        self.page.wait_for_function("() => !document.querySelector('[data-units-fresh]')?.disabled", timeout=1500)
+        pending[0].fulfill(status=200, content_type="application/json", json=self._units_payload("较早刷新")[1])
+        self.page.wait_for_timeout(500)
+        self.assertEqual(self.page.locator(".chapter .name").all_text_contents(), ["较新刷新"])
+
+    def test_units_inflight_result_from_previous_user_is_dropped(self):
+        self.server.release_courses.set()
+        self.server.admin = True
+        self.server.platforms = [CX_PLATFORM]
+        self.server.cx_courses = [CX_COURSE]
+        old_gate = self._gate()
+        old_started = threading.Event()
+
+        def units(raw_path):
+            query = parse_qs(urlsplit(raw_path).query)
+            if query["course"][0] != "cx-1":
+                return self._units_payload()
+            if query.get("fresh") == ["1"]:
+                return self._units_payload("新账号目录", progress=66)
+            old_started.set()
+            old_gate.wait(10)
+            return self._units_payload("旧账号目录", progress=10)
+
+        self.server.units_handler = units
+        self.page.goto(self.base + "#/course/cx/cx-1", wait_until="domcontentloaded")
+        button = self.page.locator("[data-units-fresh]")
+        button.wait_for(timeout=3000)
+        self.assertTrue(old_started.wait(3))
+
+        self.server.auth_user = {"id": "b2", "username": "second", "role": "member"}
+        self.page.evaluate("import('/app/router.js').then((m) => m.loadMe())")
+        self.assertEqual(self.page.evaluate("import('/app/api.js').then((m) => m.session.user.id)"), "b2")
+
+        button.click()
+        self.page.locator(".chapter .name", has_text="新账号目录").wait_for(timeout=3000)
+        old_gate.set()
+        self.page.wait_for_timeout(500)
+        self.assertEqual(self.page.locator(".chapter .name").all_text_contents(), ["新账号目录"])
+        progress = self.page.evaluate(
+            "import('/app/api.js').then((m) => m.state.courses.cx.find((c) => c.id === 'cx-1').progress)"
+        )
+        self.assertEqual(progress, 66)
 
     def _contrast_ratio(self, selector):
         return self.page.evaluate("""(sel) => {

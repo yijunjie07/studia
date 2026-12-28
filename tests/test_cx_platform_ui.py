@@ -351,7 +351,7 @@ COURSE_STUBS = {
                   'export const qaSoon=()=>false; export const rescanLink=()=>"";',
     "motion.js": 'export const LABEL={study:"自动学习",review:"每日复习"}; export const page={style:{setProperty(){}},querySelectorAll:()=>[]}; '
                  'export const setPage=(html)=>{globalThis.rendered=html}; export const setQuiet=()=>{};',
-    "units.js": 'export const gridHtml=()=>"学习单元"; export const loadUnits=()=>{}; export const unitsOf=()=>[];',
+    "units.js": 'export const forgetUnits=()=>{}, refreshingUnits=()=>false; export const gridHtml=()=>"学习单元"; export const loadUnits=()=>{}; export const unitsOf=()=>[];',
     "player.js": 'export const PAPER_TONE={}; export const answerRows=()=>[]; export const cellsHtml=()=>""; '
                  'export const isAnswer=()=>false; export const paperWord=()=>""; export const questionStates=()=>[];',
     "jobs.js": 'export const examCode=()=>{}; export const repaint=()=>{}; export const startJob=()=>{};',
@@ -556,7 +556,7 @@ globalThis.innerWidth = 1280;
 UNITS_STUBS = {
     "base.js": 'export const $ = (selector, root = document) => root.querySelector(selector);\n'
                'export const esc = (value) => String(value ?? "");\n',
-    "api.js": 'export const api = async () => ({});\nexport const key = (...parts) => parts.join(":");\n'
+    "api.js": 'export const session = {}, toast = () => {};\nexport const api = async () => ({});\nexport const key = (...parts) => parts.join(":");\n'
               "export const runOf = () => ({});\nexport const state = { units: {}, jobs: [] };\n",
     "jobs.js": "export const repaint = () => {};\n",
 }
@@ -694,6 +694,7 @@ class ReadonlyCourseUiTest(unittest.TestCase):
 
     def test_homework_shows_status_deadline_hint_and_no_action_bar(self):
         html = self.res["homeworkOnly"]
+        self.assertNotIn("学习通<span>/</span>学习通", html)
         self.assertIn("独立作业", html)
         self.assertIn("实践作业", html)
         self.assertIn("待完成", html)

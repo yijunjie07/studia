@@ -106,6 +106,26 @@ def decode_course_list(text):
     return rows
 
 
+# Explicit lock phrases from span.bntHoverTips. Never match bare "解锁" ("已解锁") or titles.
+_LOCK_TIPS = (
+    "请先完成上一章节后解锁", "完成上一章节后解锁", "请先完成上一章节",
+    "请先完成前置", "完成前置章节后解锁", "上一章后解锁",
+    "前置章节未完成", "前置任务未完成", "未解锁", "待解锁",
+    "章节未开放", "已锁定", "章节锁定",
+)
+
+
+def _lock_tip(item):
+    parts = []
+    for tip in item.find_all(class_name="bntHoverTips"):
+        parts.append(tip.text())
+        if tip.attrs.get("title"):
+            parts.append(tip.attrs["title"])
+    reason = " ".join(" ".join(parts).split()).strip()
+    compact = re.sub(r"\s+", "", reason)
+    return reason if any(marker in compact for marker in _LOCK_TIPS) else ""
+
+
 def decode_chapters(text):
     """Chapters by unit. The real page (seen 2026-12-10): each unit is a .chapter_unit whose first .chapter_item
     (no id) holds the unit's title; each chapter is a <div class="chapter_item" id="cur<knowledge id>"
@@ -139,8 +159,12 @@ def decode_chapters(text):
                 jobs = int(count.attrs.get("value", "0")) if count is not None else 0
             except ValueError:
                 jobs = 0
-            chapters.append({"id": raw_id[3:], "name": " ".join(name.split()) or "章节",
-                             "jobCount": jobs, "available": True})
+            lock_reason = _lock_tip(item)
+            entry = {"id": raw_id[3:], "name": " ".join(name.split()) or "章节",
+                     "jobCount": jobs, "available": not lock_reason, "locked": bool(lock_reason)}
+            if lock_reason:
+                entry["lock_reason"] = lock_reason
+            chapters.append(entry)
         if not chapters:
             # Older pages (the reference projects' generation): the id sits on the <li>, a locked node has none.
             old_heading = group.find("h2") or group.find("h3") or group.find("h4")

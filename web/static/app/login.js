@@ -3,7 +3,7 @@ import { $, BUILD, esc, sleep } from "./base.js";
 import { api, freshRun, go, key, learns, platformOf, session, state, toast } from "./api.js";
 import { PHONE, QA_SOON, homeOf, renderSidebar, switchPlatform } from "./sidebar.js";
 import { page } from "./motion.js";
-import { TOUCH, loadUnits, markLive } from "./units.js";
+import { TOUCH, forgetUnits, loadUnits, markLive } from "./units.js";
 import { queueIssueModal } from "./issues.js";
 import { adaptVisible, loadMyReports, noticeFixed } from "./adapt.js";
 import { earnedErrors, earnedRetry, loadPapers, stalePapers } from "./course.js";
@@ -69,7 +69,8 @@ async function browserLogin(pid, resume = false) {
 
 // Papers, units and picks read under the old login (or while it had expired) are dropped.
 function forgetPlatform(pid) {
-  for (const cache of [state.papers, state.paperErrors, state.paperNotices, state.units, state.selected]) {
+  forgetUnits(pid);
+  for (const cache of [state.papers, state.paperErrors, state.paperNotices, state.selected]) {
     for (const k of Object.keys(cache)) if (k.startsWith(`${pid}:`)) delete cache[k];
   }
   for (const k of earnedErrors) if (k.startsWith(`${pid}:`)) earnedErrors.delete(k);

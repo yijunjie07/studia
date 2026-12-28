@@ -10,6 +10,7 @@ from core.observability.findings import make_finding
 from core.observability.redact import fixture
 from core.reporting import Reporter
 from cx.api import CxCaptchaRequired
+from cx.catalog import load_catalog, newly_opened, shared_cache
 from cx.decode import course_id
 from cx.rules import (
     card_dtype,
@@ -39,12 +40,10 @@ class CxHandler:
         self.progress = _Reporter(on_progress)
         self.course_rows = course_rows
         # Chapter/card reads are shared with the answer task when the web server passes its cache in.
-        self.catalog_cache = catalog_cache if catalog_cache is not None else getattr(client, "_catalog_cache", None)
-        if self.catalog_cache is None:
-            self.catalog_cache = {}
-            setattr(client, "_catalog_cache", self.catalog_cache)
+        self.catalog_cache = shared_cache(client, catalog_cache)
         self.study_record_list = ()  # done ids observed while reading the catalog
         self.cards_read = 0
+        self.locked_count = 0
         self._course_failed = False
         self._course_processed = False
         self._current_course_name = ""
@@ -69,30 +68,27 @@ class CxHandler:
 
     def _discover(self, course):
         """Catalog once; the UI and the study runner read the same chapters, cards and findings."""
-        course_name = course.get("courseName") or "未知课程"
-        self._current_course_name = course_name
-        key = "%s:%s" % (course.get("courseId") or course.get("id"), course.get("clazzId") or course.get("classId"))
-        cached = self.catalog_cache.get(key)
-        if cached is None:
-            chapter_data = []
-            for chapter_group in self.client.chapters(course):
-                chapters = []
-                for chapter in chapter_group.get("chapters", []):
-                    if not chapter.get("id"):
-                        continue
-                    defaults, cards = self.client.cards_for(course, chapter)
-                    chapters.append((chapter, defaults, cards))
-                chapter_data.append({"name": chapter_group.get("name") or "章节", "chapters": chapters})
-            cached = (chapter_data,)
-            self.catalog_cache[key] = cached
-        chapter_data = cached[0]
+        self._current_course_name = course.get("courseName") or "未知课程"
+        chapter_data = load_catalog(self.client, course, self.catalog_cache)
         # Cards read at all, task points or not: a course of pictures and chapter tests only is not an empty read.
         self.cards_read = sum(len(cards) for group in chapter_data for _, _, cards in group["chapters"])
+        self.locked_count = sum(bool(ch.get("locked")) for group in chapter_data for ch, _, _ in group["chapters"])
+        return self._project(course, chapter_data, set())
+
+    def _project(self, course, chapter_data, seen):
         groups, work = [], []
-        seen = set()
         for chapter_group in chapter_data:
             units = []
             for chapter, defaults, cards in chapter_group["chapters"]:
+                if chapter.get("locked"):
+                    # Explicitly locked chapters show as waiting placeholders, never done or study work.
+                    units.append({
+                        "id": "locked:%s" % chapter["id"],
+                        "name": chapter.get("name") or "章节",
+                        "kind": "章节", "state": "waiting",
+                        "note": chapter.get("lock_reason") or "章节未解锁",
+                    })
+                    continue
                 knowledge = defaults.get("knowledgeid") or chapter["id"]
                 for card in cards:
                     prop = card.get("property") if isinstance(card.get("property"), dict) else {}
@@ -110,29 +106,29 @@ class CxHandler:
                         # Chapter work is answered by the AI answering task (CxExamAPI), not studied here:
                         # neither a skipped-unit finding nor a study pass/fail row (§ answer/study split).
                         continue
+                    unit_id = str(card["jobid"])
+                    if unit_id in seen:
+                        continue
                     if state == "unknown":
                         self._finding(name, card)
                     elif state == "skipped":
                         self._finding(name, card, "skipped")
                     if not chapter.get("available", True):
                         state = "skipped"
-                    # The progress key the study writes and the catalog grid share: the card's job id.
-                    unit_id = str(card["jobid"])
-                    if unit_id not in seen:
-                        seen.add(unit_id)
-                        units.append({
-                            "id": unit_id, "name": name, "kind": kind,
-                            "state": "skipped" if state == "unknown" else state,
+                    seen.add(unit_id)
+                    units.append({
+                        "id": unit_id, "name": name, "kind": kind,
+                        "state": "skipped" if state == "unknown" else state,
+                    })
+                    if state == "done":
+                        self.study_record_list += (unit_id,)
+                    if state in ("queued", "skipped", "unknown", "done"):
+                        work.append({
+                            "id": unit_id, "name": name, "state": state,
+                            "kind": kind,
+                            "card": card, "defaults": defaults, "chapter_id": knowledge,
+                            "course": course, "dtype": card_dtype(card),
                         })
-                        if state == "done":
-                            self.study_record_list += (unit_id,)
-                        if state in ("queued", "skipped", "unknown", "done"):
-                            work.append({
-                                "id": unit_id, "name": name, "state": state,
-                                "kind": kind,
-                                "card": card, "defaults": defaults, "chapter_id": knowledge,
-                                "course": course, "dtype": card_dtype(card),
-                            })
             groups.append({"name": chapter_group.get("name") or "章节", "units": units})
         return groups, work
 
@@ -168,13 +164,25 @@ class CxHandler:
         self.study_record_list = ()
         self._course_failed = False
         self._course_processed = False
-        run_resources(self, self.resources(course), name)
-        # run_resources marks a cancelled run as failed for its counters; the web
-        # runner still owns the final state, so return normally for stop/pause/step-aside.
-        if self.cancel_event.is_set():
-            # A stop, pause or step-aside is not a course failure; the job carries on later.
-            self._course_failed = False
-            return
+        self.progress.offset = 0
+        batch = list(self.resources(course))
+        seen = {node["id"] for node, in batch}
+        while batch and not self.cancel_event.is_set():
+            self._course_processed = False
+            run_resources(self, batch, name)
+            if self.cancel_event.is_set():
+                # Stop, pause and step-aside are owned by the web runner.
+                self._course_failed = False
+                return
+            if self._course_failed or not self._course_processed or not self.locked_count:
+                break
+            opened = newly_opened(self.client, course, self.catalog_cache, self.cancel_event)
+            if not opened:
+                break
+            self.locked_count -= len(opened)
+            self.progress.offset += len(batch)
+            _, work = self._project(course, [{"chapters": opened}], seen)
+            batch = [(node,) for node in work]
         if self._course_failed:
             raise RuntimeError("部分任务点未完成或完成状态未确认，请查看任务记录并到学习通核对")
 
@@ -251,10 +259,11 @@ class CxHandler:
 
 
 class _Reporter(Reporter):
-    """An optional callback, unlike the console Reporter's default stdout."""
+    """Count completed resources across successive chapters as they open."""
+    offset = 0
 
-    def __init__(self, on_progress):
-        super().__init__(on_progress=on_progress)
+    def resources(self, name, completed, total=None):
+        super().resources(name, self.offset + completed, None if total is None else self.offset + total)
 
 
 def course_rows(client):
