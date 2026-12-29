@@ -807,6 +807,8 @@ class Studia:
                     state, summary = _answer_outcome(overall)
                     if any(f.get("code") == "paper_grade" for f in job.get("findings") or ()):
                         state, summary = "partial", summary + "，成绩异常，请核对平台判分"
+                    elif job.get("grade_pending"):
+                        state, summary = "partial", summary + "，成绩待核对"
                     # Each failure was classified per paper. A blocked batch adds no protocol error.
                     non_adaptation_error = True
             elif job.get("kind") == "study" and not job.get("replay_of"):
@@ -1239,6 +1241,8 @@ class Studia:
                     result["failure_class"] = "transient"
             status = result["status"]
             if status == "submitted":
+                if result.get("grade_pending"):
+                    job["grade_pending"] = True
                 for finding in result.get("findings") or ():
                     if finding.get("code") == "paper_grade":
                         job.setdefault("findings", []).append(finding)

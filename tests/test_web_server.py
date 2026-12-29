@@ -634,6 +634,20 @@ class WebServerTest(unittest.TestCase):
                 self.assertNotIn("private", json.dumps([check, run]))
                 self.assertNotIn("3-甲卷", platform.entries.get("c1", {}))
 
+    def test_unverified_zero_stays_visible_without_filing_a_report(self):
+        platform = self.app.platforms["mooc"]
+        selected = [({"_site": "zyk", "courseId": "c1"}, {"id": "e1", "name": "测验"}, 3)]
+        job = _new_job("answer", "AI 答题", "mooc", "c1", "课程", papers=["测验"])
+        self.app.jobs[job["id"]] = job
+        runner = Mock()
+        runner.run_paper.return_value = {"status": "submitted", "stop_queue": True,
+                                         "grade_pending": True, "message": "平台返回 0 分，明细不全"}
+        self.app._run_job(job, lambda: self.app._answer_papers(platform, runner, selected, None, job), None)
+        self.assertEqual(job["state"], "partial")
+        self.assertIn("已交卷 1 份", job["summary"])
+        self.assertIn("成绩待核对", job["summary"])
+        self.assertNotIn("issue_check", job)
+
     def test_answer_propagates_cancel_and_handles_ai_service_error(self):
         from ai.client import AIServiceError
 
