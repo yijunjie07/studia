@@ -27,6 +27,7 @@ _ATTACHMENTS = ZjyUnitRule("study", "attachments", "知识点讲解")
 _ANSWERED = ZjyUnitRule("answered", label="在答题里")
 _TEXTBOOK = ZjyUnitRule("unsupported", label="数字教材请在平台学习")
 _ARCHIVE = ZjyUnitRule("unsupported", label="压缩包请在平台下载")
+_OTHER = ZjyUnitRule("unsupported", label="其他资源请在平台查看")
 _FALLBACK = ZjyUnitRule("study", "instant", "未收录类型（兜底）", known=False)
 
 # The page's own split by file extension (toPre), and the catalog's fileType words.
@@ -47,6 +48,8 @@ def resolve_zjy_rule(file_type: Optional[str], raw: Any = None) -> ZjyUnitRule:
     """The rule for one courseware; `raw` is its file. A 虚拟仿真 says nothing about how it is learned (it may be a
     plain video), nor does a type not seen before: those go by the file itself."""
     kind = str(file_type or "").strip().lower()
+    if kind in ("other", "其他", "其它"):
+        return _OTHER
     if kind in RULES:
         return RULES[kind]
     by_file = RULES.get(str(file_of(raw).get("url") or "").rsplit(".", 1)[-1].lower())

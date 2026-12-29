@@ -210,6 +210,27 @@ class StudiaRunTest(unittest.TestCase):
             self.assertEqual((check["job_state"], filed["state"]), ("partial", "partial"))
             self.assertTrue(data["issue_check"]["filed"])
 
+    def test_zjy_skips_are_visible_without_filing_an_issue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            got = []
+            app = self._studia(directory, got)
+            data = self._job(app)
+            platform = app.platforms["mooc"]
+            site = platform.client = Mock(study_pace=None)
+            site.clone.return_value = site
+            site.study_nodes.return_value = [{"id": "1", "fileType": "其他", "name": "附录"},
+                                            {"id": "2", "fileType": "全景", "name": "演示"}]
+            site.cell_info.return_value = {"fileUrl": {"url": "example"}}
+            site.study_record.return_value = {"code": 500, "msg": "该资源类型无法学习"}
+            row = {"_site": "zjy", "courseInfoId": "ci", "classId": "c", "courseName": "语文"}
+            app._run_job(data, lambda: app._study(platform, row, 0, data), None)
+            site.cell_info.assert_called_once_with("2", "c")
+            site.study_record.assert_called_once()
+            check, run = got[0]
+            self.assertIsNone(check)
+            self.assertEqual(run["story"]["units"], {"done": 0, "skipped": 2, "failed": 0})
+            self.assertEqual(data["summary"], "本次课件全部跳过")
+
     def test_unknown_file_handled_by_fallback_keeps_its_success(self):
         with tempfile.TemporaryDirectory() as directory:
             got = []

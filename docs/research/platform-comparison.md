@@ -1,6 +1,6 @@
 # Studia 与三平台开源项目对比
 
-截至 2026-12-28，Studia 与同类项目的功能差距集中在学习通。智慧树的校内翻转课已经有只读目录，智慧职教更值得补齐课件异常处理。对照三平台覆盖、多人托管和问题回放，在本次核查的项目中，尚未找到三项都领先 Studia 的项目。
+截至 2026-12-29，Studia 与同类项目的功能差距集中在学习通。智慧树的校内翻转课已经有只读目录，智慧职教校内课的课件异常处理已通过离线回归测试。对照三平台覆盖、多人托管和问题回放，在本次核查的项目中，尚未找到三项都领先 Studia 的项目。
 
 对比基于当前工作树和各项目的公开源码、发行记录、问题反馈及自动化测试。功能覆盖按具体入口判断，区分章节测验、独立作业和考试。本次未用同一账号、同一课程做实测，线上成功率仍待验证。
 
@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 学习通 | [chaoxing-gui](https://github.com/RRRRUDDDD/chaoxing-gui)、[uxuescript](https://github.com/unraous/uxuescript) | 独立作业、闯关章节、人工复核和不同考试页面 |
 | 智慧树 | [pjm314159/zhs](https://github.com/pjm314159/zhs)、[fuckZHS](https://github.com/VermiIIi0n/fuckZHS) | 多覆盖 Hike 校内翻转课 |
-| 智慧职教 | [ICVE Toolkit Android](https://github.com/Ne0x-ai/icve-toolkit-android) | 在运行中判断课件能否学习，根据平台响应降低并发量 |
+| 智慧职教 | [ICVE Toolkit Android](https://github.com/Ne0x-ai/icve-toolkit-android) | 遇到限流时，参考项目减少并发量，Studia 延长同一登录下的写入间隔 |
 | 三平台网页适配 | [OCS](https://github.com/ocsjs/ocsjs) | 覆盖多代页面，新版职教云仍有兼容限制 |
 | 多人服务与桌面发行 | [University Helper](https://github.com/sweetcornna/university-helper) | 每位用户有独立数据库，同时提供桌面安装包，覆盖学习通和智慧树 |
 
@@ -32,9 +32,10 @@ Studia 在 2026-12-10 合入学习通。现有音视频、文档、阅读、图�
 
 ## 智慧职教
 
-**课件异常处理上，ICVE Toolkit Android 有几处做得更细。** 对照 MOOC / AI 优课、资源库、职教云校内课三站和多人托管能力，所查项目中尚未找到整体领先的同类工具。Studia 将三站合并到同一登录和课表，校内课题库考试的实测覆盖仍有限。
+对照 MOOC / AI 优课、资源库、职教云校内课三站和多人托管能力，所查项目中尚未找到整体领先的同类工具。Studia 将三站合并到同一登录和课表，校内课题库考试的实测覆盖仍有限。
 
-- **Ne0x-ai/icve-toolkit-android** 的客户端覆盖三个站点。2026-12-25 发布的 v2.15.2 既预先过滤已知的不可学习资源，也能在运行中识别平台明确返回的“资源类型无法学习”，继续处理后续课件。它还解析服务端要求的等待时间，遇到限流会减小并发量，并有跨课程限流和不可学习资源的回归测试。Studia 已处理压缩包和指定等待时长的限流，仍可补齐其他文件类型的动态判定。[站点](https://github.com/Ne0x-ai/icve-toolkit-android/blob/v2.15.2/app/src/main/python/zjy_client.py#L65-L67) · [发布记录](https://github.com/Ne0x-ai/icve-toolkit-android/releases/tag/v2.15.2) · [资源判定与限流处理](https://github.com/Ne0x-ai/icve-toolkit-android/blob/v2.15.2/app/src/main/python/speed_course.py#L76-L160) · [跳过课件](https://github.com/Ne0x-ai/icve-toolkit-android/blob/v2.15.2/app/src/main/python/speed_course.py#L465-L475) · [测试](https://github.com/Ne0x-ai/icve-toolkit-android/blob/v2.15.2/tests/test_backend_bugs.py#L802-L965) · [Studia 对照](https://github.com/yijunjie07/studia/pull/200)
+- **Ne0x-ai/icve-toolkit-android** 的客户端覆盖三个站点。2026-12-25 发布的 v2.15.2 既预先过滤已知的不可学习资源，也能在运行中识别平台明确返回的“资源类型无法学习”，继续处理后续课件。它还解析服务端要求的等待时间，遇到限流会减小并发量，并有跨课程限流和不可学习资源的回归测试。[站点](https://github.com/Ne0x-ai/icve-toolkit-android/blob/v2.15.2/app/src/main/python/zjy_client.py#L65-L67) · [发布记录](https://github.com/Ne0x-ai/icve-toolkit-android/releases/tag/v2.15.2) · [资源判定与限流处理](https://github.com/Ne0x-ai/icve-toolkit-android/blob/v2.15.2/app/src/main/python/speed_course.py#L73-L160) · [目录过滤](https://github.com/Ne0x-ai/icve-toolkit-android/blob/v2.15.2/app/src/main/python/speed_course.py#L266-L280) · [跳过课件](https://github.com/Ne0x-ai/icve-toolkit-android/blob/v2.15.2/app/src/main/python/speed_course.py#L465-L475) · [测试](https://github.com/Ne0x-ai/icve-toolkit-android/blob/v2.15.2/tests/test_backend_bugs.py#L802-L965)
+  - Studia 参考了上述目录过滤、课件拒绝判定与限流恢复逻辑。目录和详情中明确标为 `other`、`其他`、`其它` 的课件会跳过。对业务码 500，只有资源类型拒绝的完整提示才触发跳过，避免把临时故障或权限问题当成正常结果。同一登录下各课程共用写入间隔，限流后立即延长，连续 5 次成功后逐步恢复。这些场景已用模拟响应验证。[支持说明](../ZJY.md) · [课件规则](../../zjy/rules.py) · [限流逻辑](../../zjy/api.py) · [回归测试](../../tests/test_zjy.py)
 - **11273/mooc-work-answer** 是 Studia 的早期上游。v3.3.4 提供 Windows、macOS 和 Linux 成品及校验文件，支持 Markdown、Word 题目导出。其新版菜单尚未接入旧版 AI 答题流程，职教云另有独立项目。[来源](https://github.com/yijunjie07/studia/blob/8461391/README.md#L110) · [发行包](https://github.com/11273/mooc-work-answer/releases/tag/v3.3.4) · [功能表](https://github.com/11273/mooc-work-answer/blob/v3.3.4/README.md#L14-L37) · [导出选项](https://github.com/11273/mooc-work-answer/blob/v3.3.4/StartWork.py#L75-L96)
 - **OCS 5.11.2** 有 AI 优课和资源库适配，但检测到新版职教云学习页后会切回旧版。评估新版校内课兼容性时要单独看这个限制。[AI 优课](https://github.com/ocsjs/ocsjs/blob/5.11.2/packages/scripts/src/projects/icve.ts#L443-L450) · [职教云与资源库](https://github.com/ocsjs/ocsjs/blob/5.11.2/packages/scripts/src/projects/zjy.ts#L67-L109)
 

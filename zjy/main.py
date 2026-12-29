@@ -14,7 +14,7 @@ from core.observability.redact import snapshot
 from core.reporting import Reporter
 from core.study import check_study_response, run_resources
 from core.util import parse_duration
-from zjy.api import StudyPace, study_retry_after
+from zjy.api import StudyPace, UnlearnableResource, raise_if_unlearnable, study_retry_after
 from zjy.rules import CONTAINERS, file_of, file_total, is_done, opens_at, resolve_zjy_rule
 
 _logger = Logger(__name__).get_log()
@@ -22,18 +22,6 @@ MAX_LEVEL = 5  # 父节点 1、子节点 2、课件 3; deeper than any course se
 # One report adds at most five seconds of study time, however much it claims (seen 2026-12-25).
 REPORT_SECONDS = 5
 FIELDS = ("id", "name", "fileType", "courseId", "courseInfoId", "speed")
-_UNLEARNABLE = re.compile(r"该?(?:资源|课件|文件)类型(?:无法学习|不支持学习)(?:[，,]请核对数据)?[。.!！]?")
-
-
-class _UnlearnableResource(RuntimeError):
-    """The platform refused this courseware type as not learnable."""
-
-
-def _unlearnable_message(payload) -> str:
-    if not isinstance(payload, dict) or str(payload.get("code")) != "500":
-        return ""
-    message = str(payload.get("msg") or payload.get("message") or "").strip()
-    return message if _UNLEARNABLE.fullmatch("".join(message.split())) else ""
 
 
 def is_fast(course: Dict[str, Any]) -> bool:
@@ -183,10 +171,9 @@ class ZjyHandler:
             self.logging.info("职教云 · 课程「%s」·「%s」%s 才开放，跳过", self._current_course_name, name, node["_opens"])
             return "skipped"
         self.progress.detail(name)
-        if not rule.known:
-            self._record_finding("unknown_type", name, kind, rule.label, node, replay=True)
+        report_unknown = not rule.known
         try:
-            cell = self.client.cell_info(node["id"], course["classId"])
+            cell = self._study_cell(node, course, rule)
             if not is_done(cell.get("studentStudyRecord") or {}):
                 record = self.report(cell, rule, node, course)
                 if not is_done(record):
@@ -200,7 +187,8 @@ class ZjyHandler:
             self.logging.info("职教云 · 课程「%s」· 已完成「%s」（%s）", self._current_course_name, name, kind or "资源")
             self.cancel_event.wait(random.uniform(1.0, 2.0))
             return "success"
-        except _UnlearnableResource as exc:
+        except UnlearnableResource as exc:
+            report_unknown = False
             self.logging.warning("职教云 · 课程「%s」· 跳过「%s」· %s", self._current_course_name, name, exc)
             return "skipped"
         except CancelledError:
@@ -215,6 +203,20 @@ class ZjyHandler:
                                summarize_fields(node, keys=FIELDS))
             self._record_finding("resource_error", name, kind, str(exc), node)
             return "error"
+        finally:
+            if report_unknown:
+                self._record_finding("unknown_type", name, kind, rule.label, node, replay=True)
+
+    def _study_cell(self, node, course, rule):
+        """Check the latest type before writing, including after a cooldown."""
+        cell = self.client.cell_info(node["id"], course["classId"])
+        # All attachments share one total. Omitting any of them would change the denominator.
+        files = cell.get("knowledgeExplainStudyDetails") if rule.strategy == "attachments" else None
+        for item in (cell, *(files or ())):
+            current = resolve_zjy_rule(item.get("fileType"))
+            if current.action == "unsupported":
+                raise UnlearnableResource(current.label)
+        return cell
 
     def report(self, cell, rule, node, course) -> Dict[str, Any]:
         """Return the platform's last progress check, including a completion observed during backoff."""
@@ -224,7 +226,7 @@ class ZjyHandler:
             if delay is not None:
                 self.logging.warning("职教云 · 操作过于频繁，等待 %s 秒后核对「%s」进度", delay, node.get("name"))
                 with self._pace.turn(self.cancel_event):
-                    check = self.client.cell_info(node["id"], course["classId"])
+                    check = self._study_cell(node, course, rule)
                     current = check.get("studentStudyRecord")
                     # An explicit null means unopened. A missing or malformed record proves nothing.
                     if "studentStudyRecord" not in check:
@@ -280,15 +282,23 @@ class ZjyHandler:
             raise CancelledError()
         try:
             response = self.client.study_record(record)
+            delay = study_retry_after(response)
+            if delay is None:
+                raise_if_unlearnable(response)
+                check_study_response(response)
+        except RequestRateLimited:
+            # Even without a usable retry time, slow down other courses on this login.
+            self._pace.note_limit(0)
+            raise
+        except Exception:
+            self._pace.note_error()
+            raise
+        else:
+            if delay is not None:
+                self._pace.note_limit(delay)
+                return delay
         finally:
+            # Apply the new spacing to the very next write, even with Retry-After: 0.
             self._pace.defer(self._pace.spacing(random.uniform(2.0, 3.0)))
-        delay = study_retry_after(response)
-        if delay is not None:
-            self._pace.note_limit(delay)
-            return delay
-        reason = _unlearnable_message(response)
-        if reason:
-            raise _UnlearnableResource(reason)
-        check_study_response(response)
         self._pace.note_success()
         return None
