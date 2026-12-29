@@ -1,3 +1,5 @@
+import html
+import json
 import unittest
 from unittest.mock import patch
 
@@ -213,6 +215,23 @@ def compound_draft():
         <input type="hidden" name="knowledgeid" value="0">
         <input type="hidden" name="mooc2" value="1">
       </form>"""
+
+
+def reading_saved_draft(value):
+    form = compound_draft().replace('name="answertype20" value="0"', 'name="answertype20" value="15"')
+    form = form.replace('itemid="item-secret"', 'itemid="ia-secret"')
+    form = form.replace('itemid="item-secret2"', 'itemid="ib-secret"')
+    form = form.replace("secret-answer-json", html.escape(value, quote=True))
+    last_choice = '<div class="answer_p">丁</div></div>'
+    return form.replace(last_choice, last_choice + """
+              <div class="answerBg"><span class="num_option_dx" data="E">E</span><div class="answer_p">戊</div></div>
+            </div>
+          </div>
+          <div class="reading_answer" itemid="ic-secret" qtype="3">
+            <div class="reader_answer_tit">(3) 判断小题</div>
+            <div class="stem_answer">
+              <div class="hoverDiv"><span class="num_option" data="true">A</span><div class="answer_p">对</div></div>
+              <div class="hoverDiv"><span class="num_option" data="false">B</span><div class="answer_p">错</div></div>""")
 
 
 @patch("cx.api.time.sleep")
@@ -486,6 +505,23 @@ class CxHomeworkTest(unittest.TestCase):
             draft.payload(["B", "", "", ""], submit=False)
         self.assertTrue(all(m == "GET" for m, _, _ in session.calls))
 
+    def test_saved_reading_choices_with_formulas_remain_bound_to_their_part(self, _sleep):
+        formula = '<img class="ans-latex-moudle" data="%22x%2By%22" src="https://example.org/hidden">'
+        answers = ('[{"item-secret2":{"type":1,"answer":"CD"},'
+                   '"item-secret":{"type":0,"answer":"B"}}]')
+        form = compound_draft().replace("secret-answer-json", answers.replace('"', "&quot;"))
+        form = form.replace("材料第一段", "变量" + formula).replace("乙</div>", formula + "</div>", 1)
+        session = Session(*draft_read(form))
+        result = CxApi(session=session).homework_preview(COURSE, "9001")
+        reading = result["questions"][1]
+        self.assertEqual([p.get("savedAnswer") for p in reading["parts"]], ["B", "CD"])
+        self.assertIn("[公式：x+y]", reading["material"])
+        self.assertEqual(reading["parts"][0]["options"][1], "B. [公式：x+y]")
+        self.assertNotIn("version", result)
+        self.assertNotIn("item-secret", str(result))
+        self.assertNotIn("example.org", str(result))
+        self.assertEqual([method for method, _, _ in session.calls], ["GET"] * 3)
+
     def test_aria_hidden_reading_number_still_delimits_visible_material(self, _sleep):
         form = compound_draft().replace(
             '<h3 class="mark_name">2. <span class="colorShallow">(阅读理解)</span>阅读下文</h3>',
@@ -553,6 +589,143 @@ class CxHomeworkTest(unittest.TestCase):
                 self.assertNotIn("parts", q)
                 self.assertNotIn("material", q)
                 self.assertIn("请在学习通查看", q["note"])
+
+    def reading_preview(self, form):
+        session = Session(*draft_read(form))
+        preview = CxApi(session=session).homework_preview(COURSE, "9001")
+        self.assertEqual([method for method, _, _ in session.calls], ["GET"] * 3)
+        self.assertNotIn("version", preview)
+        question = preview["questions"][1]
+        self.assertNotIn("kind", question)
+        self.assertEqual(question["answer"], "")
+        self.assertEqual(question["note"], "暂存答案请在学习通核对")
+        self.assertNotIn("savedAnswer", question)
+        return question
+
+    def test_reading_saved_answers_align_by_itemid_not_order_or_position(self, _sleep):
+        raw = json.dumps([{
+            "ic-secret": {"type": 3, "answer": False},
+            "ib-secret": {"type": 1, "answer": "ED"},
+            "ia-secret": {"type": 0, "answer": "B"},
+        }])
+        question = self.reading_preview(reading_saved_draft(raw))
+        self.assertEqual([part.get("savedAnswer") for part in question["parts"]], ["B", "DE", "错"])
+        for leaked in ("ia-secret", "ib-secret", "ic-secret", "answer20"):
+            self.assertNotIn(leaked, str(question))
+
+        plain = json.dumps({"ib-secret": {"type": 1, "answer": "D"},
+                            "ic-secret": {"type": 3, "answer": True}})
+        parts = self.reading_preview(reading_saved_draft(plain))["parts"]
+        self.assertNotIn("savedAnswer", parts[0])
+        self.assertEqual([part.get("savedAnswer") for part in parts[1:]], ["D", "对"])
+
+        draft = decode_homework_draft(reading_saved_draft(raw), {
+            "courseId": "101", "classId": "202", "cpi": "303", "workId": "9001", "answerId": "404",
+        })
+        self.assertIsNone(draft.form)
+        with self.assertRaisesRegex(ValueError, "只能在学习通处理"):
+            draft.payload([""], submit=False)
+
+    def test_reading_saved_answers_confirm_valid_parts_and_skip_others(self, _sleep):
+        raw = json.dumps({
+            "ia-secret": {"type": 0, "answer": "A"},
+            "ib-secret": {"type": 1, "answer": "CC"},
+            "ic-secret": {"type": 3, "answer": True},
+            "unrelated-item": {"type": 0, "answer": "C"},
+        })
+        question = self.reading_preview(reading_saved_draft(raw))
+        self.assertEqual(question["parts"][0].get("savedAnswer"), "A")
+        self.assertNotIn("savedAnswer", question["parts"][1])
+        self.assertEqual(question["parts"][2].get("savedAnswer"), "对")
+        self.assertNotIn("unrelated-item", str(question))
+
+    def test_reading_saved_answers_reject_untrusted_json_entries(self, _sleep):
+        malformed = ["{broken", "[" * 1200 + "]" * 1200, "", "null", "123", '"B"', "true", "[]",
+                     "[{}, {}]", "[1]", '{"ia-secret":{"type":0,"answer":"A"},"ia-secret":{"type":0,"answer":"B"}}']
+        for raw in malformed:
+            with self.subTest(raw=raw[:80]):
+                self.assertNotIn("savedAnswer", str(self.reading_preview(reading_saved_draft(raw))))
+
+        # Duplicate keys inside one entry invalidate only that subquestion.
+        duplicate = ('{"ia-secret":{"type":0,"answer":"B","answer":"C"},'
+                     '"ib-secret":{"type":1,"answer":"CD"},"ic-secret":{"type":3,"answer":false}}')
+        parts = self.reading_preview(reading_saved_draft(duplicate))["parts"]
+        self.assertEqual([part.get("savedAnswer") for part in parts], [None, "CD", "错"])
+
+        invalid = [
+            ("ia-secret", 0, ["AB", "Z", "", 1, True]),
+            ("ib-secret", 1, ["DD", "CZ", "cd", "", ["C", "D"]]),
+            ("ic-secret", 3, ["true", 1, 0, "对"]),
+        ]
+        for key, kind, answers in invalid:
+            for answer in answers:
+                with self.subTest(kind=kind, answer=answer):
+                    raw = json.dumps({key: {"type": kind, "answer": answer}})
+                    self.assertNotIn("savedAnswer", str(self.reading_preview(reading_saved_draft(raw))))
+
+        for wrong_type in (1, 2, 99, "0", False, None):
+            with self.subTest(wrong_type=wrong_type):
+                raw = json.dumps({"ia-secret": {"type": wrong_type, "answer": "B"}})
+                self.assertNotIn("savedAnswer", str(self.reading_preview(reading_saved_draft(raw))))
+
+    def test_reading_saved_answers_dom_identity_and_option_data_checks(self, _sleep):
+        raw = json.dumps({
+            "ia-secret": {"type": 0, "answer": "B"},
+            "ib-secret": {"type": 1, "answer": "CD"},
+            "ic-secret": {"type": 3, "answer": False},
+        })
+        base = reading_saved_draft(raw)
+
+        def saved_map(html_text):
+            parts = self.reading_preview(html_text)["parts"]
+            return [part.get("savedAnswer") for part in parts]
+
+        self.assertEqual(saved_map(base), ["B", "CD", "错"])
+        # Duplicate DOM itemid: ambiguous for both duplicates, unrelated one still confirmable.
+        dup_item = base.replace('itemid="ib-secret"', 'itemid="ia-secret"')
+        self.assertEqual(saved_map(dup_item), [None, None, "错"])
+        # Missing DOM itemid.
+        no_item = base.replace('itemid="ia-secret"', '')
+        self.assertEqual(saved_map(no_item), [None, "CD", "错"])
+        hidden_item = base.replace('itemid="ib-secret"', 'itemid="ia-secret" hidden')
+        self.assertEqual(saved_map(hidden_item), [None, "错"])
+        for field_type in ("hidden", "text"):
+            duplicate = '<input type="%s" name="answer20" value="{}">' % field_type
+            form = base.replace('<div class="readComprehensionQues">', duplicate + '<div class="readComprehensionQues">')
+            self.assertEqual(saved_map(form), [None, None, None])
+        text_input = base.replace('type="hidden" name="answer20"', 'type="text" name="answer20"')
+        self.assertEqual(saved_map(text_input), [None, None, None])
+        # Printed label conflicts with a letter in data: do not guess.
+        conflict = base.replace('<span class="num_option" data="A">A</span>',
+                                '<span class="num_option" data="B">A</span>')
+        self.assertEqual(saved_map(conflict), [None, "CD", "错"])
+        # Unrelated non-letter internal IDs are fine, and are never accepted as answers.
+        internal = base.replace('data="A">A</span>', 'data="id-opt-9">A</span>')
+        self.assertEqual(saved_map(internal), ["B", "CD", "错"])
+        raw_id_answer = json.dumps({"ia-secret": {"type": 0, "answer": "id-opt-9"}})
+        id_answer_form = reading_saved_draft(raw_id_answer).replace('data="B">B</span>',
+                                                                    'data="id-opt-9">B</span>')
+        self.assertEqual(saved_map(id_answer_form), [None, None, None])
+        # Never fall back to inputs with another qid's name.
+        other_qid = base.replace('name="answer20"', 'name="answer29"')
+        self.assertEqual(saved_map(other_qid), [None, None, None])
+
+    def test_saved_answers_never_leak_to_shared_matching_or_incomplete_compound(self, _sleep):
+        payload = html.escape(json.dumps({"x": {"type": 0, "answer": "A"}}), quote=True)
+        form = compound_draft()
+        form = form.replace('name="answer21" value="A"', 'name="answer21" value="%s"' % payload)
+        form = form.replace('name="answer30" value=""', 'name="answer30" value="%s"' % payload)
+        preview = CxApi(session=Session(*draft_read(form))).homework_preview(COURSE, "9001")
+        self.assertNotIn("savedAnswer", str(preview))
+        self.assertNotIn(payload, str(preview))
+
+        raw = json.dumps({"item-secret": {"type": 0, "answer": "A"}})
+        broken = compound_draft().replace('<div class="answer_p">乙</div>', '')
+        broken = broken.replace('name="answer20" value="secret-answer-json"',
+                                'name="answer20" value="%s"' % html.escape(raw, quote=True))
+        result = CxApi(session=Session(*draft_read(broken))).homework_preview(COURSE, "9001")
+        self.assertNotIn("parts", result["questions"][1])
+        self.assertNotIn("savedAnswer", str(result))
 
     def test_preview_checks_identity_and_never_retries_the_draft_request(self, _sleep):
         form = draft_form()
@@ -861,6 +1034,168 @@ class CxHomeworkTest(unittest.TestCase):
         with self.assertRaises(PlatformUnavailable):
             CxApi(session=session).homeworks({"courseId": "101", "clazzId": "202"})
         self.assertEqual(session.calls, [])
+
+
+class CxHomeworkFormulaTest(unittest.TestCase):
+    PARAMS = {"courseId": "101", "classId": "202", "cpi": "303", "workId": "9001", "answerId": "404"}
+
+    @staticmethod
+    def formula(data):
+        return '<img class="ans-latex-moudle" src="https://formula-img.example/x.png" data="%s">' % data
+
+    def preview(self, form):
+        session = Session(*draft_read(form))
+        result = CxApi(session=session).homework_preview(COURSE, "9001")
+        self.assertEqual([method for method, _, _ in session.calls], ["GET"] * 3)
+        return result
+
+    def test_inline_formula_in_stem_and_options_is_read_only(self):
+        form = choice_draft()
+        form = form.replace(
+            "选出偶数",
+            '求 %s 与 %s 的和' % (self.formula("x%2By"), self.formula("%22%5C%5Cfrac%7B1%7D%7B2%7D%22")),
+        )
+        form = form.replace('<div class="answer_p">4</div>',
+                            '<div class="answer_p">%s</div>' % self.formula("a+b%2Bc"))
+        form = form.replace("2 是奇数", "判断 %s" % self.formula("%E5%BC%8F%3D1"))
+
+        result = self.preview(form)
+        self.assertNotIn("version", result)
+        first, second = result["questions"]
+        self.assertIs(first.get("hasFormula"), True)
+        self.assertIs(second.get("hasFormula"), True)
+        self.assertNotIn("kind", first)
+        self.assertNotIn("kind", second)
+        self.assertIn("[公式：x+y]", first["title"])
+        self.assertIn("[公式：\\frac{1}{2}]", first["title"])
+        self.assertIn("C. [公式：a+b+c]", first["options"])
+        self.assertIn("[公式：式=1]", second["title"])
+        quoted = self.preview(choice_draft().replace(
+            "选出偶数", '值 %s' % self.formula("&quot;x%2By&quot;")))
+        self.assertIn("[公式：x+y]", quoted["questions"][0]["title"])
+        self.assertIs(quoted["questions"][0].get("hasFormula"), True)
+        text = str(result)
+        self.assertNotIn("formula-img.example", text)
+        self.assertNotIn("src=", text)
+        self.assertNotIn("<img", text)
+
+        draft = decode_homework_draft(form, self.PARAMS)
+        self.assertIsNone(draft.form)
+        with self.assertRaisesRegex(ValueError, "只能在学习通处理"):
+            draft.payload(["AC", "对"], submit=False)
+
+    def test_inline_formula_in_compound_and_matching_fields(self):
+        form = compound_draft()
+        form = form.replace("材料第一段", "材料第一段 %s" % self.formula("m%3D1"))
+        form = form.replace("第一问", "第一问 %s" % self.formula("%5Calpha"))
+        form = form.replace('<div class="answer_p">甲</div>',
+                            '<div class="answer_p">甲 %s</div>' % self.formula("x"))
+        form = form.replace('<div class="p_wid805">选项乙</div>',
+                            '<div class="p_wid805">%s</div>' % self.formula("opt"))
+        form = form.replace("子题乙", "子题乙 %s" % self.formula("t%2B1"))
+        result = self.preview(form)
+        self.assertNotIn("version", result)
+        normal, reading, shared, _ = result["questions"]
+        self.assertNotIn("hasFormula", normal)
+        self.assertEqual(normal["kind"], "single")
+        self.assertIs(reading.get("hasFormula"), True)
+        self.assertIs(shared.get("hasFormula"), True)
+        self.assertNotIn("kind", reading)
+        self.assertNotIn("kind", shared)
+        self.assertIn("[公式：m=1]", reading["material"])
+        self.assertIn("[公式：\\alpha]", reading["parts"][0]["title"])
+        self.assertEqual(reading["parts"][0]["options"][0], "A. 甲 [公式：x]")
+        self.assertEqual(shared["options"][1], "B. [公式：opt]")
+        self.assertIn("[公式：t+1]", shared["parts"][1]["title"])
+
+        matching = matching_draft().replace(
+            '<div class="wid350">杭州</div>',
+            '<div class="wid350">杭州 %s</div>' % self.formula("%E2%88%9A2"))
+        mresult = self.preview(matching)
+        self.assertNotIn("version", mresult)
+        row = mresult["questions"][1]
+        self.assertIs(row.get("hasFormula"), True)
+        self.assertEqual(row["groups"][0][0], "1. 杭州 [公式：√2]")
+        self.assertNotIn("kind", row)
+
+    def test_formula_appearing_after_preview_blocks_save_and_submit(self):
+        plain = choice_draft()
+        changed = plain.replace("2 是奇数", self.formula("x%2By"))
+        for operation in ("save", "submit"):
+            with self.subTest(operation=operation):
+                session = Session(*draft_read(plain), *draft_read(changed))
+                api = CxApi(session=session)
+                version = api.homework_preview(COURSE, "9001")["version"]
+                with self.assertRaises(ValueError):
+                    if operation == "save":
+                        api.homework_save(COURSE, "9001", version, ["A", "对"])
+                    else:
+                        api.homework_submit(COURSE, "9001", version, confirmed=True)
+                self.assertEqual([method for method, _, _ in session.calls], ["GET"] * 6)
+
+    def test_unsafe_malformed_mixed_or_oversized_formulas_fall_back_cleanly(self):
+        bad_values = [
+            "%ZZ", "x%", "%E4%B8", "50%", "x%0Cy",
+            "%22%5Cud800%22", "data%3Aimage%2Fsvg%2Bxml%3Bbase64%2Cfoo",
+            "%22unclosed", "https%3A%2F%2Fevil.example%2Fx",
+            "%3Cimg%20src%3D%27https%3A%2F%2Fevil.example%2Fa%27%3E",
+            "a" * 1100, "a" * 5000,
+        ]
+        snippets = [self.formula(data) for data in bad_values]
+        snippets.extend([
+            self.formula("") + self.formula("x+y"),
+            '<img class="ans-latex-moudle">' + self.formula("x+y"),
+            self.formula("x+y") + '<img src="https://real-img.example/a.png">',
+            self.formula("x+y") + '<video src="https://real-img.example/v.mp4"></video>',
+            self.formula("x+y").replace("ans-latex-moudle", "other-class"),
+        ])
+        for snippet in snippets:
+            with self.subTest(snippet=snippet[:60]):
+                form = choice_draft().replace("选出偶数", "选出 %s" % snippet)
+                result = self.preview(form)
+                self.assertNotIn("version", result)
+                first = result["questions"][0]
+                self.assertNotIn("hasFormula", first)
+                self.assertNotIn("kind", first)
+                self.assertEqual(first["answer"], "")
+                self.assertEqual(first["options"], [])
+                self.assertIn("学习通", first["note"])
+                text = str(first)
+                for leak in ("evil.example", "real-img.example", "<img", "<video", "src=", "%ZZ", "https://"):
+                    self.assertNotIn(leak, text)
+
+    def test_incomplete_compound_formula_preview_stays_conservative(self):
+        form = compound_draft()
+        form = form.replace("材料第一段", "材料第一段 %s" % self.formula("m"))
+        form = form.replace('<div class="answer_p">乙</div>', "")
+        result = self.preview(form)
+        self.assertNotIn("version", result)
+        reading = result["questions"][1]
+        self.assertNotIn("hasFormula", reading)
+        self.assertNotIn("parts", reading)
+        self.assertNotIn("material", reading)
+        self.assertNotIn("kind", reading)
+        self.assertEqual(reading["answer"], "")
+        self.assertIn("学习通", reading["note"])
+
+    def test_formula_stem_can_continue_after_heading_without_hidden_text(self):
+        hidden = self.formula("private").replace("<img ", "<img hidden ")
+        form = choice_draft().replace("选出偶数</h3>", "求值" + hidden + "</h3><p>" + self.formula("x%3Cy") + "</p>")
+        result = self.preview(form)
+        self.assertNotIn("private", str(result))
+        self.assertIn("[公式：x<y]", result["questions"][0]["title"])
+        self.assertNotIn("version", result)
+        hidden_number = form.replace('<h3 class="mark_name">1.', '<h3 class="mark_name" aria-hidden="true">1.')
+        first = self.preview(hidden_number)["questions"][0]
+        self.assertIn("[公式：x<y]", first["title"])
+        self.assertNotIn("求值", first["title"])
+
+    def test_formula_choice_with_conflicting_label_never_shows_a_saved_letter(self):
+        form = choice_draft().replace("选出偶数", self.formula("x"))
+        form = form.replace('data="C">C</span>', 'data="C">B</span>')
+        result = self.preview(form)
+        self.assertEqual(result["questions"][0]["answer"], "")
+        self.assertNotIn("version", result)
 
 
 if __name__ == "__main__":
