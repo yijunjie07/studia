@@ -163,10 +163,11 @@ class Courses:
                 # Publish assessment rules with their list. An older request may
                 # still be waiting on one of the same courses.
                 for cid, entry in rules.items():
-                    if entry is None:
-                        platform.cache.pop(("shares", cid), None)
-                    else:
-                        platform.cache[("shares", cid)] = entry
+                    key = ("shares", cid)
+                    if entry is not None:
+                        platform.cache[key] = entry
+                    elif key in platform.cache and time.time() - platform.cache[key][0] >= CACHE_TTL:
+                        platform.cache.pop(key)
                 if pid == "cx":
                     for row in rows:
                         known = platform.cache.get(("progress", _course_id(pid, row)))
