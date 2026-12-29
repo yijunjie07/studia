@@ -3,9 +3,32 @@ from unittest.mock import MagicMock, patch
 
 from core.exam_errors import ExamError
 from core.util import parse_duration
+from zyk.api import ZykApi
 from zyk.exam_api import ZykExamAPI
 from zyk.main import ZykHandler, course_units
 from zyk.rules import compute_study_total, is_node_completed, resolve_zyk_rule
+
+
+class ZykCourseListTest(unittest.TestCase):
+    def page(self, payload):
+        api = object.__new__(ZykApi)
+        api.get = MagicMock(return_value=payload)
+        return api.my_course_list(strict=False)
+
+    def test_data_list_wrapper_keeps_real_total(self):
+        got = self.page({"code": 200, "data": [{"id": "1"}], "total": 37})
+        self.assertEqual((got["rows"], got["total"]), ([{"id": "1"}], 37))
+
+    def test_nested_data_page_keeps_rows_and_total(self):
+        got = self.page({"code": 200, "data": {"rows": [{"id": "1"}], "total": 37}})
+        self.assertEqual((got["rows"], got["total"]), ([{"id": "1"}], 37))
+
+    def test_later_page_without_a_total_does_not_replace_the_first_page_total(self):
+        api = object.__new__(ZykApi)
+        api.get = MagicMock(return_value={"code": 200, "data": [{"id": "2"}]})
+        got = api.my_course_list(page_num=2)
+        self.assertEqual(got["rows"], [{"id": "2"}])
+        self.assertNotIn("total", got)
 
 
 class ZykRulesTest(unittest.TestCase):

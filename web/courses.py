@@ -19,7 +19,7 @@ from zhs.api import CaptchaRequired
 from zyk.diagnostics import grade_fields
 from web.errors import HttpError
 from web.icve import SITES, client_of, site_of
-from web.platforms import CACHE_TTL, WAITING_TTL, _course_id, course_features, read_only_course
+from web.platforms import CACHE_TTL, WAITING_TTL, _course_id, course_features, identify_courses, read_only_course
 
 STATUS_LABEL = {"submitted": "已提交", "draft": "未提交", "not_started": "未作答", "unknown": "状态未知", "read_failed": "读取失败"}
 
@@ -143,22 +143,29 @@ class Courses:
         rows = result if pid == "cx" and isinstance(result, list) else result.get("rows") if isinstance(result, dict) else None
         if not isinstance(rows, list):
             raise PlatformUnavailable("课程列表读取失败，请稍后重试")
+        with self.app.lock:
+            if platform.client is not client:
+                raise HttpError(409, "登录已更新，请刷新列表")
+            rows = identify_courses(platform, rows)
         shares = self._score_shares(platform, client, rows)
         if pid == "cx":  # the progress last worked out from the course's task points (units below)
             with platform.cache_lock:
                 for row in rows:
                     known = platform.cache.get(("progress", _course_id(pid, row)))
-                    if row.get("studySpeed") is None and known:
+                    if row.get("studySpeed") is None and known and time.time() - known[0] < CACHE_TTL:
                         row["studySpeed"] = known[1]
+        unread = result.get("unread") or [] if isinstance(result, dict) else []
         with self.app.lock:
+            if platform.client is not client:
+                raise HttpError(409, "登录已更新，请刷新列表")
             platform.rows = rows
-        platform.unread = result.get("unread") or [] if isinstance(result, dict) else []
+            platform.unread = unread
         courses = [_course(pid, row, shares.get(_course_id(pid, row))) for row in rows]
         alike = Counter((course["name"], course["type"]) for course in courses)
         for course, row in zip(courses, rows):  # the same course from two teachers
             if alike[course["name"], course["type"]] > 1 and row.get("presidingTeacher"):
                 course["type"] = " · ".join(filter(None, (course["type"], row["presidingTeacher"])))
-        return {"courses": courses, "unread": platform.unread}
+        return {"courses": courses, "unread": unread}
 
     def _score_shares(self, platform, client, rows):
         """Each shared course's assessment rule (course id -> shares), read side by side and kept a while.
@@ -168,7 +175,7 @@ class Courses:
         def read(row):
             z = row["zhs"]
             try:
-                return self.cached(platform, ("shares", z["courseId"]), False,
+                return self.cached(platform, ("shares", _course_id(platform.id, row)), False,
                                     lambda: client.score_shares(z["courseId"], z["recruitId"]))
             except AuthenticationExpired:
                 raise
@@ -191,7 +198,7 @@ class Courses:
             raise HttpError(400, "这门课没有考核得分可读")
         client = self.app.client(platform)
         try:
-            return {"earned": self.cached(platform, ("earned", z["courseId"]), fresh,
+            return {"earned": self.cached(platform, ("earned", course_id), fresh,
                                            lambda: client.score_earned(z["courseId"], z["recruitId"]))}
         except AuthenticationExpired:
             raise self.app.expire(platform)
@@ -208,15 +215,23 @@ class Courses:
 
     def features(self, platform, row):
         """course_features for one course, narrowed by the assessment shares read with its score."""
-        shares = (platform.cache.get(("shares", (row.get("zhs") or {}).get("courseId"))) or (0, None))[1]
+        shares = platform.cache.get(("shares", _course_id(platform.id, row)), (0, None))[1]
         return course_features(platform.id, row, shares)
 
     @staticmethod
-    def _drop_catalog(platform, course_id):
+    def _drop_catalog(platform, course_id, kind=None):
         """Called with cache_lock held. A late card read must write to its old snapshot."""
-        platform.cache.pop(("units", course_id), None)
-        if platform.id == "cx":
-            platform.cache.pop(("tasks", course_id), None)
+        # Chaoxing's units and papers share the same cards. Elsewhere refresh them independently.
+        shared = platform.id == "cx"
+        sources = ("units", "tasks") if shared or kind is None else (kind,)
+        for source in sources:
+            key = (source, course_id)
+            platform.cache.pop(key, None)
+            platform.catalog_versions[course_id if shared else key] = object()
+        if "tasks" in sources:
+            platform.entries.pop(course_id, None)
+        if shared:
+            platform.cache.pop(("progress", course_id), None)
             cache = getattr(platform.client, "_catalog_cache", None)
             if isinstance(cache, dict):
                 current = cache.copy()
@@ -229,12 +244,10 @@ class Courses:
             if hit and not fresh and time.time() - hit[0] < CACHE_TTL:
                 return hit[1]
             kind, cid = key
-            catalog_read = kind == "units" or (kind == "tasks" and platform.id == "cx")
-            if catalog_read and (fresh or (hit and platform.id == "cx")):
-                self._drop_catalog(platform, cid)
-                platform.catalog_versions[cid] = platform.catalog_versions.get(cid, 0) + 1
-            track_version = catalog_read or kind in ("homeworks", "class_quizzes")
-            version = platform.catalog_versions.get(cid) if track_version else None
+            if kind in ("units", "tasks") and (fresh or hit):
+                self._drop_catalog(platform, cid, kind)
+            scope = cid if platform.id == "cx" else key
+            version = platform.catalog_versions.get(scope)
             epoch = platform.epoch
             pending = platform.score_reads.get(key) if key[0] == "earned" and not fresh else None
             leader = pending is None
@@ -254,7 +267,7 @@ class Courses:
         if kind == "class_quizzes" and any(item["status"] == "读取失败" for item in value):
             return value  # Let the next list read retry an unavailable detail.
         with platform.cache_lock:
-            current = platform.epoch == epoch and (not track_version or platform.catalog_versions.get(cid) == version)
+            current = platform.epoch == epoch and platform.catalog_versions.get(scope) == version
             if current and (pending is None or platform.score_reads.get(key) is pending):
                 platform.cache[key] = (time.time(), value)
             if pending:
@@ -270,8 +283,7 @@ class Courses:
         row = self.find_row(platform, course_id)
         if read_only_course(pid, row):
             raise HttpError(400, "翻转课请在智慧树学习")
-        if pid == "cx":
-            client = self.app.client(platform)
+        client = self.app.client(platform)
         with platform.cache_lock:
             hit = platform.cache.get(("tasks", course_id))
         if hit and time.time() - hit[0] >= WAITING_TTL and any(t.get("waiting") for t in hit[1][1]):
@@ -282,10 +294,10 @@ class Courses:
         if pid == "cx":
             self._cx_extras(platform, client, row, course_id, fresh, out)
         with self.app.lock, platform.cache_lock:
-            if pid == "cx" and platform.client is not client:
+            if platform.client is not client:
                 raise HttpError(409, "登录已更新，请刷新列表")
             cached = platform.cache.get(("tasks", course_id))
-            if (pid != "cx" and site_of(row) != "zyk") or (cached and cached[1][0] is listed):
+            if cached and cached[1][0] is listed:
                 platform.entries[course_id] = listed
         return out
 
@@ -357,7 +369,7 @@ class Courses:
                 raise HttpError(409, "登录已更新，请刷新作业列表")
             if action == "submit":
                 platform.cache.pop(("homeworks", course), None)
-                platform.epoch += 1  # Prevent a list read started before submission from restoring the draft.
+                platform.catalog_versions[course] = object()  # A late list must not restore the draft.
         return result
 
     def _read_tasks(self, platform, row, *, review_grades=False):
@@ -384,6 +396,10 @@ class Courses:
         for entry in entries:
             _, item, category = entry
             task_id = _task_id(pid, item, category)
+            if task_id in listed:
+                if listed[task_id] == entry:
+                    continue
+                raise HttpError(502, "平台返回了标识冲突的试卷，请刷新列表后再试")
             listed[task_id] = entry
             availability = task_availability(item, category)
             done = item.get("_completion_status") == "submitted"
@@ -466,7 +482,7 @@ class Courses:
         with platform.cache_lock:
             cached = platform.cache.get(("units", course_id))
             if cached and cached[1] is original:
-                platform.cache[("progress", course_id)] = (time.time(), progress)
+                platform.cache[("progress", course_id)] = (cached[0], progress)
                 row["studySpeed"] = progress
         return {"chapters": chapters, "progress": progress}
 
@@ -489,10 +505,8 @@ class Courses:
         """The job changed this course's progress and papers; read them afresh next time."""
         with platform.cache_lock:
             self._drop_catalog(platform, course_id)
-            platform.cache.pop(("tasks", course_id), None)
             platform.cache.pop(("homeworks", course_id), None)
             platform.cache.pop(("class_quizzes", course_id), None)
             for stale in [k for k in platform.cache if k[0] == "earned"]:  # points may have moved
                 platform.cache.pop(stale, None)
             platform.score_reads.clear()
-            platform.epoch += 1

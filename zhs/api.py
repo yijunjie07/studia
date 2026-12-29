@@ -135,8 +135,13 @@ def _percent(value):
     """Course progress arrives as 58, "58.3" or "58.3%"; None when absent."""
     try:
         return round(float(str(value).strip().rstrip("%")))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _shared_key(item):
+    return (str(item.get("recruitId") or ""),
+            str(item.get("secret") or item.get("recruitAndCourseId") or item.get("id") or item.get("courseId") or ""))
 
 
 # 考核项 → scoreAssessRuleDto 的字段，按成绩分析页的顺序（统一源自 zhs/rules.py）。
@@ -452,23 +457,29 @@ class ZHSApi:
         courses = []
         total_pages = 1
         page = 1
-        while page <= total_pages and page <= 200:
+        seen = set()
+        while page <= total_pages:
             result = self.secure(
                 url,
                 {"status": 0, "pageNo": page, "pageSize": 5},
                 key="home",
                 ok=200,
             )
-            data = result.get("result")
+            data = result.get("result") if isinstance(result, dict) else None
             if not isinstance(data, dict) or not isinstance(data.get("courseOpenDtos"), list):
                 raise PlatformResponseError("智慧树课程列表返回格式异常，请稍后重试")
-            if page == 1:
-                try:
-                    total = int(data.get("totalCount") or 0)
-                except (TypeError, ValueError):
-                    total = 0
-                total_pages = max(1, (total + 4) // 5)
-            courses.extend(data["courseOpenDtos"])
+            items = data["courseOpenDtos"]
+            total = self._int_or_zero(data.get("totalCount"))
+            total_pages = max(total_pages, (total + 4) // 5)
+            if total_pages > 200:
+                raise PlatformResponseError("智慧树课程列表页数过多，无法完整读取，请稍后重试")
+            if not items and (page > 1 or total > 0):
+                raise PlatformResponseError("智慧树课程列表分页不完整，请稍后重试")
+            keys = {_shared_key(item) for item in items if isinstance(item, dict)}
+            if page > 1 and not keys.difference(seen):
+                raise PlatformResponseError("智慧树课程列表分页重复，请稍后重试")
+            courses.extend(items)
+            seen.update(keys)
             page += 1
         return courses
 
@@ -582,10 +593,12 @@ class ZHSApi:
         with ThreadPoolExecutor(len(sources)) as pool:
             reads = [(name, pool.submit(read), row_of) for name, read, row_of in sources]
         failed = []
-        hike_ids = set()
+        seen = set()
         for name, read, row_of in reads:
             try:
                 items = read.result()
+                if not isinstance(items, list):
+                    raise PlatformResponseError("智慧树%s列表返回格式异常，请稍后重试" % name)
             except Exception as exc:
                 if isinstance(exc, AuthenticationExpired) and name != "翻转课":
                     raise
@@ -595,11 +608,12 @@ class ZHSApi:
             for row in map(row_of, items):
                 if not row:
                     continue
-                if name == "翻转课":
-                    course_id = row["zhs"]["courseId"]
-                    if course_id in hike_ids:
-                        continue
-                    hike_ids.add(course_id)
+                info = row["zhs"]
+                key = (info["kind"], _shared_key(info) if info["kind"] == "shared"
+                       else (info["courseId"], info.get("classId")))
+                if key in seen:
+                    continue
+                seen.add(key)
                 rows.append(row)
 
         if not rows and "共享课" in failed and "智慧课程" in failed:
@@ -610,18 +624,19 @@ class ZHSApi:
         return result
 
     def _shared_row(self, item):
+        if not isinstance(item, dict):
+            return None
         # The live list names the course key "secret"; older responses used recruitAndCourseId.
         secret = item.get("secret") or item.get("recruitAndCourseId")
-        try:
-            recruit_id = int(item.get("recruitId"))
-        except (TypeError, ValueError):
-            recruit_id = 0
-        if not secret or recruit_id <= 0:
+        recruit_id = self._int_or_zero(item.get("recruitId"))
+        if not isinstance(secret, str) or not secret.strip() or recruit_id <= 0:
             logger.warning("跳过缺少共享课标识的课程：%s", item.get("courseName"))
             return None
         course_id = self._int_or_zero(item.get("courseId"))
         if course_id <= 0:
-            course_info = item.get("courseInfo") or {}
+            course_info = item.get("courseInfo")
+            if not isinstance(course_info, dict):
+                course_info = {}
             course_id = self._int_or_zero(course_info.get("courseId"))
         row = {
             "courseName": item.get("courseName") or "未命名课程",
@@ -652,6 +667,8 @@ class ZHSApi:
         }
 
     def _ai_row(self, item):
+        if not isinstance(item, dict):
+            return None
         course_id = self._int_or_zero(item.get("courseId"))
         class_id = self._int_or_zero(item.get("classId"))
         if course_id <= 0 or class_id <= 0:
@@ -670,7 +687,7 @@ class ZHSApi:
     def _int_or_zero(value):
         try:
             return int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 0
 
     def shared_gologin(self, secret):

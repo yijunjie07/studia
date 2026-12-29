@@ -1,4 +1,4 @@
-"""Shared complete pagination for exam catalogs."""
+"""Complete pagination for exam and course catalogs."""
 from core.exam_errors import ExamError
 
 
@@ -29,13 +29,15 @@ def _find_total(payload):
 
 
 def collect_catalog(fetch_page, rows_of, row_key, page_size=100, max_pages=100):
-    """Collect unique rows by total when reported, else by the existing short-page rule."""
+    """Without a total, stop on a short page or keep a single page when page_size is None."""
     items, seen = [], set()
     total = None
     for page in range(1, max_pages + 1):
         payload = fetch_page(page)
         rows = rows_of(payload)
         page_total = _find_total(payload)
+        if page == 1 and page_total is None and page_size is None:
+            return rows
         if page_total is not None:
             if total is not None and page_total != total:
                 raise ExamError("试卷列表总数前后不一致，停止处理")

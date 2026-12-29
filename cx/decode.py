@@ -213,12 +213,28 @@ def _input_card_count(text):
     return None
 
 
+def card_key(card, knowledge_id, position):
+    """Keep distinct resources at the same page position without inventing job IDs."""
+    kid = str(knowledge_id)
+    kind = str(card.get("type") or "")
+    jobid = card.get("jobid")
+    if jobid not in (None, ""):
+        return (kid, kind, "job", str(jobid))
+    prop = card["property"]
+    resource = (prop.get("objectId") or prop.get("objectid") or card.get("objectId") or card.get("objectid")
+                or prop.get("workid") or card.get("workid") or card.get("originJobId") or card.get("id")
+                or prop.get("url") or card.get("url"))
+    if not resource and card["name"] == "未命名任务":
+        return (kid, kind, "position", position)
+    return (kid, kind, "resource", str(resource or ""), str(card["name"]))
+
+
 def decode_cards(text):
     defaults, cards, _, _ = decode_cards_page(text)
     return defaults, cards
 
 
-def decode_cards_page(text):
+def decode_cards_page(text, knowledge_id=None):
     """Return (defaults, cards, card_count, rendered); `rendered` is False for template placeholders."""
     defaults, cards, seen = {}, [], set()
     payloads = []
@@ -242,6 +258,7 @@ def decode_cards_page(text):
         if assignments:
             return defaults, cards, card_count, False  # `var mArg = "";` or `$mArg` placeholder
         raise ValueError("任务卡片缺少 defaults")
+    expected = str(knowledge_id) if knowledge_id not in (None, "") else ""
     for payload in payloads:
         if not isinstance(payload.get("defaults"), dict):
             raise ValueError("任务卡片缺少 defaults")
@@ -252,10 +269,13 @@ def decode_cards_page(text):
                 card_count = parse_card_count(candidate)
                 if card_count is not None:
                     break
-        has_identity = any(str(page_defaults.get(key) or "") for key in ("knowledgeid", "knowledgeId"))
-        if not has_identity and payload.get("attachments"):
+        chapter_ids = {str(page_defaults[k]) for k in ("knowledgeid", "knowledgeId") if page_defaults.get(k)}
+        if len(chapter_ids) > 1 or (expected and chapter_ids and expected not in chapter_ids):
+            raise ValueError("任务卡片章节与请求不符")
+        if not chapter_ids and payload.get("attachments"):
             raise ValueError("任务卡片缺少章节身份")
-        if has_identity:
+        page_id = next(iter(chapter_ids), "")
+        if page_id:
             defaults.update(page_defaults)
         attachments = payload.get("attachments", [])
         if not isinstance(attachments, list):
@@ -273,9 +293,7 @@ def decode_cards_page(text):
             # Chapter-test cards name themselves in property.title, not property.name (seen 2026-12-12).
             card["name"] = (prop.get("name") or prop.get("title") or card.get("name") or card.get("title")
                             or "未命名任务")
-            key = (str(page_defaults.get("knowledgeid") or page_defaults.get("knowledgeId") or ""),
-                   str(card.get("type") or ""),
-                   str(card.get("jobid")) if card.get("jobid") not in (None, "") else "position:%d" % position)
+            key = card_key(card, page_id, position)
             if key not in seen:
                 seen.add(key)
                 cards.append(card)

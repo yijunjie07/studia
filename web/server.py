@@ -253,6 +253,7 @@ class Studia:
                 platform.client.close()
             with platform.cache_lock:
                 platform.client, platform.rows, platform.entries, platform.cache = None, [], {}, {}
+                platform.offerings.clear()
                 platform.unread = []
                 platform.score_reads = {}
                 platform.catalog_versions.clear()
@@ -399,7 +400,7 @@ class Studia:
         if read_only_course(platform.id, row):
             raise HttpError(400, "翻转课请在智慧树学习")
         room = self.qa.room(platform, row) if kind in ("qa", "ask") else None  # reads the score: before the lock
-        shares = (platform.cache.get(("shares", (row.get("zhs") or {}).get("courseId"))) or (0, None))[1]
+        shares = platform.cache.get(("shares", course_id), (0, None))[1]
         if kind == "study" and not course_features(platform.id, row)["study"]:
             raise HttpError(400, "这门课是快速课，没有课件可学")
         if kind in ("review", "qa", "ask"):
@@ -729,13 +730,14 @@ class Studia:
         return {"jobs": self._running(), "history": [_job_public(j) for j in self.history]}
 
     def _selected(self, platform, course_id, task_ids):
-        entries = platform.entries.get(course_id) or {}
-        selected = [entries[str(task_id)] for task_id in task_ids if str(task_id) in entries]
-        if not selected or (platform.id == "cx" and len(selected) != len(task_ids)):
+        ids = [str(task_id) for task_id in task_ids] if isinstance(task_ids, list) else []
+        with platform.cache_lock:
+            entries = platform.entries.get(course_id) or {}
+            selected = [entries[key] for key in ids if key in entries]
+        if not selected or len(selected) != len(ids) or len(set(ids)) != len(ids):
             raise HttpError(400, "请先选择试卷（试卷列表可能已过期，请刷新）")
         if icve.site_of(selected[0][0]) == "zyk":
-            if len(selected) != len(task_ids) or any(not task_availability(item, category).available
-                                                     for _, item, category in selected):
+            if any(not task_availability(item, category).available for _, item, category in selected):
                 raise HttpError(400, "部分资源库试卷已提交或不可作答，请刷新试卷列表后再试")
         return selected
 

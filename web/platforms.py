@@ -1,5 +1,6 @@
 """The platforms Studia studies on, and one person's account on each: its client, cached lists and logins in progress."""
 import base64
+import hashlib
 import re
 import threading
 
@@ -8,7 +9,7 @@ from cx.main import CxHandler
 from cx.decode import course_id as cx_course_id
 from zhs.api import ZHSApi, course_offers
 from zhs.main import ZHSHandler, course_units as zhs_units
-from web.icve import IcveApi, course_units as icve_units, site_of
+from web.icve import IcveApi, course_units as icve_units, offering_key, site_of
 from zjy.main import is_fast
 
 # The platform's unit and paper lists take seconds to tens of seconds; reuse them for a while.
@@ -41,16 +42,16 @@ class Platform:
         self.spec = PLATFORMS[pid]
         self.client = None
         self.rows = []
+        self.offerings = {}
         self.unread = []  # names of the 智慧职教 sites whose courses the last list could not read
         self.entries = {}
         # (kind, course id) -> (time, value) for the slow unit and paper lists.
         self.cache = {}
         self.score_reads = {}
         self.cache_lock = threading.Lock()
-        # Bumped whenever a job drops cached lists: a read begun before then may have seen the platform from
-        # before the job's change, so it is answered but not kept.
+        # A previous login's reads must not populate the new account's cache.
         self.epoch = 0
-        # Manual catalog refreshes supersede earlier reads of just that course.
+        # Manual refreshes and finished jobs supersede earlier reads of just that course.
         self.catalog_versions = {}
         self.login = None
         # QR login id -> {"client", "qr", "refreshes"}. Each page showing a code polls its own: with one
@@ -71,6 +72,8 @@ class Platform:
 
 
 def _course_id(pid, row):
+    if "_web_id" in row:
+        return row["_web_id"]
     if pid == "cx":
         return cx_course_id(row)
     if pid == "zhs":
@@ -82,6 +85,29 @@ def _course_id(pid, row):
         if row.get(key) not in (None, ""):
             return re.sub(r"[^\w-]", "_", str(row[key]))
     return re.sub(r"[^\w-]", "_", str(row.get("courseName") or "course"))
+
+
+def identify_courses(platform, rows):
+    """Keep legacy links for unique courses. A reused ID must never select the first class by accident."""
+    courses = {}
+    for raw in rows:
+        row = dict(raw)
+        row.pop("_web_id", None)
+        cid = _course_id(platform.id, row)
+        if platform.id == "zhs":
+            z = row["zhs"]
+            offering = (z.get("kind"), z.get("recruitId"), z.get("classId"), z.get("secret"))
+        elif platform.id == "mooc":
+            offering = offering_key(site_of(row), row)
+        else:
+            offering = cid  # Chaoxing's ID already includes the class.
+        platform.offerings.setdefault(cid, set()).add(offering)
+        courses.setdefault((cid, offering), row)
+    for (cid, offering), row in courses.items():
+        if len(platform.offerings[cid]) > 1:
+            suffix = hashlib.sha256(repr(offering).encode()).hexdigest()[:16]
+            row["_web_id"] = "%s-%s" % (cid, suffix)
+    return list(courses.values())
 
 
 def read_only_course(pid, row):

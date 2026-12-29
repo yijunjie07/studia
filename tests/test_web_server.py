@@ -409,6 +409,7 @@ class WebServerTest(unittest.TestCase):
                 self.assertIn("刷新", json.loads(body)["error"])
             self.assertEqual(self.app.jobs_state()["jobs"], [])
 
+    @patch.dict("web.server.JOBS")  # _go is mocked, so no worker will retire these jobs.
     def test_zyk_draft_redo_and_other_sites_keep_original_selection(self):
         platform = self.app.platforms["mooc"]
         row = {"_site": "zyk", "courseName": "资源库课", "courseId": "czyk"}
@@ -831,6 +832,100 @@ class WebServerTest(unittest.TestCase):
         self.assertNotIn(("tasks", "c1"), platform.cache)
         self.assertEqual(self.app.courses.cached(platform, ("tasks", "c1"), False, lambda: "92 分"), "92 分")
         self.assertEqual(platform.cache[("tasks", "c1")][1], "92 分")
+
+    def test_slow_paper_list_cannot_replace_newer_choices_after_refresh(self):
+        platform = self.app.platforms["mooc"]
+        row = {"courseId": "c1"}
+        platform.rows, platform.client = [row], Mock()
+        entered, release = threading.Event(), threading.Event()
+
+        def catalog(client, course, *, review_grades):
+            if not review_grades:
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return [(row, {"id": "new" if review_grades else "old"}, 1)]
+
+        read = self.app.courses.tasks
+        with patch("web.courses._mooc_catalog", side_effect=catalog), ThreadPoolExecutor(1) as pool:
+            slow = pool.submit(read, "mooc", "c1")
+            try:
+                self.assertTrue(entered.wait(2))
+                read("mooc", "c1", fresh=True)
+            finally:
+                release.set()
+            slow.result()
+        self.assertEqual(list(platform.entries["c1"]), ["1-new"])
+        self.assertEqual(read("mooc", "c1")["tasks"][0]["id"], "1-new")
+
+    def test_old_choices_retire_on_failed_refresh_and_after_a_job(self):
+        platform = self.app.platforms["zhs"]
+        row = {"zhs": {"kind": "ai", "courseId": 1, "classId": 2}}
+        platform.rows, platform.client = [row], Mock()
+        valid = [(row, {"id": "old"}, 1)]
+        with patch("web.courses.catalog", side_effect=[valid, PlatformUnavailable("超时"), valid]) as catalog:
+            self.app.courses.tasks("zhs", "ai-1")
+            with self.assertRaises(PlatformUnavailable):
+                self.app.courses.tasks("zhs", "ai-1", fresh=True)
+            with self.assertRaises(HttpError):
+                self.app._selected(platform, "ai-1", ["old"])
+            self.app.courses.tasks("zhs", "ai-1")
+            self.assertEqual(catalog.call_count, 3)
+            self.app.courses.forget(platform, "ai-1")
+            with self.assertRaises(HttpError):
+                self.app._selected(platform, "ai-1", ["old"])
+
+    def test_duplicate_or_stale_task_ids_cannot_start_a_partial_or_repeated_batch(self):
+        platform = self.app.platforms["mooc"]
+        row = {"courseId": "c1"}
+        platform.rows, platform.client = [row], Mock()
+        platform.entries["c1"] = {"1-a": (row, {"id": "a"}, 1)}
+        with patch.object(self.app, "_go", return_value={}) as launch:
+            for selection in (["1-a", "1-a"], ["1-a", "1-b"], {"1-a": True}):
+                with self.subTest(selection=selection):
+                    status, body = self.request("POST", "/api/jobs", body={
+                        "platform": "mooc", "type": "answer", "course": "c1", "tasks": selection})
+                    self.assertEqual(status, 400, body)
+                    self.assertIn("刷新", json.loads(body)["error"])
+            launch.assert_not_called()
+        self.assertFalse(self.app.jobs)
+
+    def test_paper_list_cannot_silently_switch_between_colliding_ids(self):
+        platform = self.app.platforms["mooc"]
+        row = {"courseId": "c1"}
+        platform.rows, platform.client = [row], Mock()
+        entries = [(row, {"id": eid, "name": eid}, 1) for eid in ("e/1", "e_1")]
+        with patch("web.courses._mooc_catalog", return_value=entries), self.assertRaises(HttpError) as caught:
+            self.app.courses.tasks("mooc", "c1")
+        self.assertEqual(caught.exception.status, 502)
+        self.assertNotIn("c1", platform.entries)
+
+    def test_finishing_another_course_during_a_list_read_keeps_the_new_choices(self):
+        platform = self.app.platforms["mooc"]
+        row = {"courseId": "c1"}
+        platform.rows, platform.client = [row], Mock()
+
+        def catalog(client, course, *, review_grades):
+            self.app.courses.forget(platform, "another")
+            return [(row, {"id": "a"}, 1)]
+
+        with patch("web.courses._mooc_catalog", side_effect=catalog):
+            self.app.courses.tasks("mooc", "c1")
+        self.assertEqual(list(platform.entries["c1"]), ["1-a"])
+
+    def test_paper_read_finishing_after_logout_is_discarded(self):
+        platform = self.app.platforms["mooc"]
+        row = {"courseId": "c1"}
+        platform.rows, platform.client = [row], Mock()
+
+        def catalog(client, course, *, review_grades):
+            self.app.drop(platform)
+            return [(row, {"id": "a"}, 1)]
+
+        with patch("web.courses._mooc_catalog", side_effect=catalog), self.assertRaises(HttpError) as caught:
+            self.app.courses.tasks("mooc", "c1")
+        self.assertEqual(caught.exception.status, 409)
+        self.assertFalse(platform.entries)
+        self.assertFalse(platform.cache)
 
     def test_settings_never_return_full_api_key(self):
         from core.ai_config import AIConfig

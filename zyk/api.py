@@ -119,13 +119,12 @@ class ZykApi(BaseAPIClient):
     ) -> Dict[str, Any]:
         endpoint = "/teacher/courseInfoStudent/myCourseList"
         params = {"pageNum": page_num, "pageSize": page_size}
-        res = course_page(authenticated_get(self, endpoint, params=params) if strict else self.get(endpoint, params=params))
-        if isinstance(res, dict) and isinstance(res.get("rows"), list):
-            return res
+        res = course_page(authenticated_get(self, endpoint, params=params, unwrap=False) if strict
+                          else self.get(endpoint, params=params, origin_response=True))
         if isinstance(res, list):
-            return {"rows": res, "total": len(res)}
-        if isinstance(res, dict) and isinstance(res.get("data"), list):
-            return {"rows": res["data"], "total": len(res["data"])}
+            res = {"data": res, "rows": res}
+        if page_num == 1 and isinstance(res, dict) and isinstance(res.get("data"), list) and res.get("total") is None:
+            return {"rows": res["rows"], "total": len(res["rows"])}
         return res if isinstance(res, dict) else {"rows": []}
 
     def read_list(self, endpoint: str, params: Dict[str, Any], what: str) -> List[Any]:

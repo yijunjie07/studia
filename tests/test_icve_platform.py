@@ -202,11 +202,105 @@ class IcveTest(unittest.TestCase):
         rows = [dict(ROWS["zjy"], _site="zjy"), dict(ROWS["zjy"], _site="zjy", courseInfoId="i4")]
         self.assertEqual([_course_id("mooc", row) for row in rows], ["zjy-i3", "zjy-i4"])
 
+    def test_two_classes_in_one_offering_can_be_opened_in_either_order(self):
+        self.sign_in()
+        platform = self.app.platforms["mooc"]
+        rows = [ROWS["zjy"], dict(ROWS["zjy"], classId="k4", className="二班")]
+        self.clients["zjy"].my_course_list.return_value = {"rows": rows}
+        courses = self.app.courses
+        one, two = courses.list("mooc")["courses"][-2:]
+        self.assertNotEqual(one["id"], two["id"])
+        rows.reverse()
+        self.assertEqual(courses.list("mooc")["courses"][-2:], [two, one])
+        self.assertEqual(courses.find_row(platform, two["id"])["classId"], "k4")
+        self.assertEqual(courses.find_row(platform, one["id"])["classId"], "k3")
+
     def test_the_page_hears_of_a_finished_sign_in(self):
         tab = queue.Queue()
         self.app.subscribers.add(tab)
         self.sign_in()
         self.assertEqual(tab.get_nowait(), {"type": "account"})
+
+
+class IcveCoursePagesTest(unittest.TestCase):
+    def make_api(self, pages_by_site):
+        clients = {site: site_client(site) for site in SITES}
+        for site, pages in pages_by_site.items():
+            clients[site].my_course_list.side_effect = pages
+        api = IcveApi(access_token=json.dumps({site: site + "-tok" for site in SITES}))
+        api._clients = clients
+        return api, clients
+
+    def test_pages_until_total_with_overlap_deduped_and_old_first_kwargs(self):
+        r1, r2, r3, r4 = (dict(ROWS["mooc"], id=k, courseId=k) for k in ("a", "b", "c", "d"))
+        mooc_pages = [
+            {"rows": [r1, r2], "total": 4},
+            {"rows": [r2, r3], "total": 4},
+            {"rows": [r4], "total": 4},
+        ]
+        api, clients = self.make_api({"mooc": mooc_pages})
+        found = api.my_course_list(page_size=2, strict=True)
+        mooc_rows = [r for r in found["rows"] if r["_site"] == "mooc"]
+        self.assertEqual([r["id"] for r in mooc_rows], ["a", "b", "c", "d"])
+        self.assertEqual(found["unread"], [])
+        calls = clients["mooc"].my_course_list.call_args_list
+        self.assertEqual(calls[0].kwargs, {"page_size": 2, "strict": True})
+        self.assertEqual(calls[1].kwargs, {"page_num": 2, "page_size": 2, "strict": True})
+
+    def test_missing_total_keeps_single_page(self):
+        api, clients = self.make_api({})
+        api.my_course_list()
+        for client in clients.values():
+            client.my_course_list.assert_called_once_with(page_size=9999, strict=True)
+
+    def test_first_empty_page_and_changing_totals_do_not_replace_the_snapshot(self):
+        good = {"rows": [ROWS["mooc"]], "total": 1}
+        new = dict(ROWS["mooc"], id="new", courseId="c2")
+        for broken in ([{"rows": [], "total": 1}, good],
+                       [{"rows": [new], "total": 2}, {"rows": [ROWS["mooc"]], "total": 3}],
+                       [{"rows": [new], "total": 0}]):
+            with self.subTest(broken=broken):
+                api, clients = self.make_api({"mooc": [good] + broken})
+                previous = api.my_course_list()
+                found = api.my_course_list()
+                self.assertEqual(found["unread"], ["MOOC"])
+                self.assertEqual(found["rows"], previous["rows"])
+                if not broken[0]["rows"]:
+                    self.assertEqual(clients["mooc"].my_course_list.call_count, 2)
+
+    def test_zjy_keeps_distinct_classes_and_offerings_deduped(self):
+        base = ROWS["zjy"]
+        a = dict(base, id="e1", courseInfoId="ci1", classId="k1")
+        b = dict(base, id="e1", courseInfoId="ci1", classId="k2")  # another class
+        c = dict(base, id="e1", courseInfoId="ci2", classId="k1")  # another offering
+
+        api, _ = self.make_api({"zjy": [{"rows": [a, b], "total": 3}, {"rows": [a, b, c], "total": 3}]})
+        zjy_rows = [r for r in api.my_course_list()["rows"] if r["_site"] == "zjy"]
+        self.assertEqual([(r["courseInfoId"], r["classId"]) for r in zjy_rows],
+                         [("ci1", "k1"), ("ci1", "k2"), ("ci2", "k1")])
+
+    def test_incomplete_site_keeps_snapshot_unread_and_skips_mark_bare(self):
+        good = [dict(ROWS["zjy"], id="old", courseInfoId="old-ci")]
+        api, clients = self.make_api({"zjy": [{"rows": good, "total": 1}]})
+        with patch("web.icve.mark_bare") as bare:
+            first = api.my_course_list()
+            self.assertEqual(bare.call_count, 1)
+        self.assertEqual(len(first["rows"]), 3)
+
+        page = {"rows": [dict(ROWS["zjy"], id="new")], "total": 5}
+        for broken in (PlatformUnavailable("page failed"), {"rows": [], "total": 5}, page, None):
+            clients["zjy"].my_course_list.side_effect = [page, broken]
+            with self.subTest(broken=broken), patch("web.icve.mark_bare") as bare:
+                found = api.my_course_list()
+                self.assertEqual(bare.call_count, 0)
+            zjy_ids = [r["id"] for r in found["rows"] if r["_site"] == "zjy"]
+            self.assertEqual(zjy_ids, ["old"])
+            self.assertIn("职教云", found["unread"])
+
+    def test_auth_expiry_on_later_page_propagates(self):
+        api, _ = self.make_api({"zjy": [{"rows": [ROWS["zjy"]], "total": 3}, AuthenticationExpired("过期")]})
+        with self.assertRaises(AuthenticationExpired):
+            api.my_course_list()
 
 
 if __name__ == "__main__":

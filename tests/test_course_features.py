@@ -105,6 +105,52 @@ class CourseFeaturesTest(unittest.TestCase):
         (course,) = app.courses.list("zhs")["courses"]
         self.assertEqual((course["shares"], course["features"]["review"]), (None, True))
 
+    def test_shared_offerings_and_ai_classes_keep_separate_routes_and_scores(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        app = Studia(SettingsStore(directory.name), oauth=Mock(return_value=None))
+        platform = app.platforms["zhs"]
+        client = platform.client = Mock()
+        other = dict(SHARED, zhs=dict(SHARED["zhs"], recruitId=33, secret="s3"))
+        rows = [SHARED, other, AI, dict(AI, zhs=dict(AI["zhs"], classId=10))]
+        client.my_course_list.return_value = {"rows": rows}
+        client.score_shares.side_effect = lambda cid, rid: NEITHER if rid == 33 else EARNS
+        client.score_earned.side_effect = lambda cid, rid: {"total": 42 if rid == 33 else 80}
+        found = app.courses.list("zhs")["courses"]
+        self.assertEqual(len({c["id"] for c in found}), 4)
+        self.assertEqual([c["shares"] for c in found[:2]], [EARNS, NEITHER])
+        first, second = found[:2]
+        self.assertEqual([app.courses.score("zhs", c["id"])["earned"]["total"] for c in found[:2]], [80, 42])
+        for course, row in zip(found, rows):
+            routed = app.courses.find_row(platform, course["id"])
+            self.assertEqual(routed["zhs"], row["zhs"])
+            self.assertEqual(app.courses.features(platform, routed), course["features"])
+        with self.assertRaises(HttpError):
+            app.courses.find_row(platform, "shared-1000091138")
+        client.my_course_list.return_value = {"rows": [other]}
+        self.assertEqual(app.courses.list("zhs")["courses"][0]["id"], second["id"])
+        with self.assertRaises(HttpError):
+            app.courses.find_row(platform, first["id"])
+
+    def test_slow_list_cannot_restore_courses_after_logout(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        app = Studia(SettingsStore(directory.name), oauth=Mock(return_value=None))
+        platform = app.platforms["zhs"]
+        client = platform.client = Mock()
+
+        def late_read():
+            app.drop(platform)
+            return {"rows": [SHARED]}
+
+        client.my_course_list.side_effect = late_read
+        with self.assertRaises(HttpError) as caught:
+            app.courses.list("zhs")
+        self.assertEqual(caught.exception.status, 409)
+        self.assertEqual(platform.rows, [])
+        self.assertEqual(platform.cache, {})
+        client.score_shares.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
