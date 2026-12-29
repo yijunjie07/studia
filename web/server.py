@@ -1076,7 +1076,8 @@ class Studia:
 
     def _study(self, platform, row, minutes, job):
         # Which study code a 智慧职教 course runs is up to the site it is on.
-        spec = icve.SITES[icve.site_of(row)] if platform.id == "mooc" else platform.spec
+        site = icve.site_of(row) if platform.id == "mooc" else None
+        spec = icve.SITES[site] if site else platform.spec
         client = self.client(platform)
         kwargs = {"client": icve.client_of(client, row), "course_rows": [row], "on_progress": self.progress_of(job),
                   "cancel_event": job["cancel"], "max_workers": self.store.concurrency()["study"]}
@@ -1097,6 +1098,8 @@ class Studia:
                 ai.session.close()
             if captcha_ai is not None:
                 captcha_ai.session.close()
+        if site == "zjy" and set(job.get("unit_marks", {}).values()) == {"skipped"}:
+            return "本次课件全部跳过"
         return "今日复习完成" if minutes else "学习完成"
 
     @staticmethod
@@ -1449,7 +1452,7 @@ def _manual_study_units(findings, marks):
     for item in findings:
         if not isinstance(item, dict) or item.get("code") not in ("unknown_type", "skipped_unit", "unverified_unit"):
             continue
-        # MOOC and 职教云 record an unfamiliar type before trying their fallback. Match by ID, since
+        # MOOC and 职教云 keep unfamiliar types even when their fallback succeeds. Match by ID, since
         # different resources in the course may have the same name.
         evidence = item.get("evidence")
         unit = evidence.get("unit") if isinstance(evidence, dict) else None

@@ -49,6 +49,21 @@ def platform_message(payload) -> str:
     return str(msg).strip()[:60] if msg else ""
 
 
+_UNLEARNABLE = re.compile(r"该?(?:资源|课件|文件)类型(?:无法学习|不支持学习)(?:[，,]请核对数据)?[。.!！]?")
+
+
+class UnlearnableResource(RuntimeError):
+    """A courseware type that the platform excludes from study progress."""
+
+
+def raise_if_unlearnable(payload) -> None:
+    if not isinstance(payload, dict) or str(payload.get("code")) != "500":
+        return
+    message = str(payload.get("msg") or payload.get("message") or "").strip()
+    if _UNLEARNABLE.fullmatch("".join(message.split())):
+        raise UnlearnableResource(message)
+
+
 MAX_RETRY_AFTER = 300  # longer or unstated 429 cooldowns stop the task instead of sleeping blindly
 MAX_PACE_STRETCH = 4.0  # shared write spacing stretches at most 4x after explicit rate limits
 MAX_LIMIT_STREAK = 5  # repeated limits without a clean run stop the task even if retries succeed
@@ -160,6 +175,11 @@ class StudyPace:
             if self.limit_streak >= MAX_LIMIT_STREAK:
                 raise RequestRateLimited("职教云多次限流（操作过于频繁），请稍后继续学习")
 
+    def note_error(self) -> None:
+        """Break the clean-write streak on failures without changing the load level."""
+        with self.lock:
+            self.clean_writes = 0
+
     def note_success(self) -> None:
         with self.lock:
             self.clean_writes += 1
@@ -206,7 +226,7 @@ class ZjyApi(BaseAPIClient):
 
     # ------------------------------------------------------------ reads
 
-    def read(self, method: str, url: str, what: str, **kwargs) -> Any:
+    def read(self, method: str, url: str, what: str, *, cell_detail: bool = False, **kwargs) -> Any:
         """One read, asked again when the platform trips over itself (code 500, a 5xx, a dropped connection).
         A read that keeps failing raises: taken as empty it would show a course without any units."""
         problem, retry = "", True
@@ -231,6 +251,8 @@ class ZjyApi(BaseAPIClient):
                 if status != 200:
                     problem, retry = "职教云返回 HTTP %s" % status, status >= 500
                 else:
+                    if cell_detail:
+                        raise_if_unlearnable(payload)
                     message = platform_message(payload)
                     problem, retry = "职教云返回 code=%s%s" % (code, "（%s）" % message if message else ""), code == "500"
             finally:
@@ -257,7 +279,7 @@ class ZjyApi(BaseAPIClient):
     def cell_info(self, cell_id: str, class_id: str) -> Dict[str, Any]:
         """One courseware as its page opens it: the file, and this student's record on it (None: never opened)."""
         payload = self.read("GET", self.default_base_url + "/spoc/courseDesign/getCellInfo", "课件",
-                            params={"id": cell_id, "classId": class_id})
+                            cell_detail=True, params={"id": cell_id, "classId": class_id})
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
             raise PlatformUnavailable("课件没读到：职教云返回的格式不对，请稍后重试")
