@@ -7,6 +7,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from core.issue_check import (
@@ -20,12 +21,15 @@ from core.issue_check import (
     summarize_issue_gaps,
 )
 from core.settings import SettingsError, SettingsStore
+from mooc.answer import AnswerRunner
 from mooc.main import AIMoocHandler
+from tests.test_zyk_attempts import FakeClock, FakeSession, paper as zyk_paper, question as zyk_question
 from web.accounts import AccountError, Accounts
 from web.hosting import HostedAccess, Hub
-from web.server import JOBS, HttpError, Studia
+from web.server import JOBS, HttpError, Studia, _new_job
 from zhs.api import CaptchaRequired
 from zhs.main import ZHSHandler
+from zyk.exam_api import ZykExamAPI
 
 
 class IssueCheckCoreTest(unittest.TestCase):
@@ -997,6 +1001,75 @@ class StudiaJobCheckAndHostedFlowTest(unittest.TestCase):
             self.assertIsNone(job.get("issue_check"))
             job, _ = self._run_stub_job(app, failing(PlatformResponseError("智慧树课程列表返回格式异常，请稍后重试")))
             self.assertEqual([it["code"] for it in job["issue_check"]["items"]], ["job_error"])
+
+    def _check_zyk_zero_case(self, questions, detail_rows, expected_reports, *, receipt=1):
+        with tempfile.TemporaryDirectory() as directory:
+            hub = Hub(directory, "http://127.0.0.1:8080", key=os.urandom(32))
+            uid = hub.accounts.create_user("syn-member", "synthetic-password-123")
+            app = hub.app(uid)
+            platform = app.platform("mooc")
+            course = {"id": "syn-info", "_site": "zyk", "courseId": "syn-course", "courseName": "合成课程"}
+            rows, opened = [], []
+
+            def handler(method, url, kwargs):
+                if url.endswith("/teacher/exam/record/list"):
+                    return {"code": 200, "rows": list(rows)}
+                if url.endswith("/teacher/exam/paper"):
+                    opened.append(kwargs["params"]["id"])
+                    return dict(zyk_paper(), questions=questions)
+                if method == "POST":
+                    rows.append({"id": "syn-rec-%d" % len(rows), "status": 2, "score": 0})
+                    return {"code": 200, "data": receipt}
+                if url.endswith("/teacher/taskExamProblemRecord/examRecordPaperList"):
+                    return {"code": 200, "data": detail_rows}
+                raise AssertionError("unexpected request: %s %s" % (method, url))
+
+            client = SimpleNamespace(user_id="syn-user", access_token="syn-token",
+                                     default_base_url="https://zyk.invalid/prod-api")
+            api = ZykExamAPI(client, session=FakeSession(handler))
+            ai = Mock()
+            ai.config.model = "synthetic-model"
+            ai.answer.return_value = {"answer": "A", "confidence": 0.9, "explanation": "说明"}
+            items = [(course, {"id": "syn-exam-%d" % i, "name": "合成测验%d" % i}, 3) for i in (1, 2)]
+            job = _new_job("answer", "AI 答题", "mooc", "syn-course", "合成课程",
+                           papers=[item["name"] for _, item, _ in items])
+            app.jobs[job["id"]] = job
+            JOBS[job["id"]] = app
+
+            def target():
+                runner = AnswerRunner(api, ai, output_dir=str(Path(directory) / "reports"),
+                                      auto_submit=True, output=Mock(), clock_factory=FakeClock,
+                                      cancel_event=job["cancel"])
+                return app._answer_papers(platform, runner, items, ai, job)
+
+            app._run_job(job, target, platform)
+
+            # The batch must stop after the first paper, never opening the second one.
+            self.assertEqual(opened, ["syn-exam-1"])
+            reports = hub.accounts.issue_reports()
+            self.assertEqual(len(reports), expected_reports)
+            if expected_reports:
+                self.assertEqual(reports[0]["source"], "auto")
+                self.assertEqual([f["code"] for f in job["issue_check"]["items"]], ["paper_grade"])
+            else:
+                self.assertNotIn("issue_check", job)
+                if rows:
+                    self.assertIn("成绩待核对", job["summary"])
+
+    def test_zyk_zero_paper_points_not_auto_reported(self):
+        self._check_zyk_zero_case([dict(zyk_question(), score="0")], [], 0)
+
+    def test_zyk_missing_grade_detail_not_auto_reported(self):
+        self._check_zyk_zero_case(zyk_paper()["questions"], [], 0)
+
+    def test_zyk_right_positive_zero_grade_auto_reported(self):
+        detail = [dict(zyk_question(), score=5, stuAnswer="0", isRight=1, fraction=0)]
+        self._check_zyk_zero_case(zyk_paper()["questions"], detail, 1)
+
+    def test_zyk_conflicting_receipt_and_record_ids_do_not_trigger_a_grade_report(self):
+        detail = [dict(zyk_question(), score=5, stuAnswer="0", isRight=1, fraction=0)]
+        self._check_zyk_zero_case(zyk_paper()["questions"], detail, 0, receipt={"id": "other-record"})
+
 
 def _studia_js_functions(*names):
     """Top-level function declarations from the page's modules (web/static/app), each ending at its column-0 brace."""

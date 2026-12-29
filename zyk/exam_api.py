@@ -119,7 +119,7 @@ class ZykExamAPI:
         self._synthetic_tasks = {}
         self._pre_submit = {}
         self._submitted_record_ids = {}
-        self._verified_tasks = set()
+        self._verified_receipts = {}  # verified task -> original receipt ID, if supplied
         self._zero_grades = {}
         self._quiz_fields = {}
         self._judgement_maps = {}
@@ -135,7 +135,7 @@ class ZykExamAPI:
             if isinstance(params, dict):
                 params = dict(params)
                 task_id = str(params.get("taskId") or "")
-                current = task_id in self._verified_tasks
+                current = task_id in self._verified_receipts
                 grade_key = (params.get("examId"), task_id)
                 if grade_key in self._zero_grades:
                     self._zero_grades[grade_key] = {}  # a failed read is distinct from no read yet
@@ -254,7 +254,7 @@ class ZykExamAPI:
         for task_id, task_exam_id in self._synthetic_tasks.items():
             if task_exam_id != str(exam_id):
                 continue
-            if task_id in self._verified_tasks or self._new_submitted_records(task_id, records):
+            if task_id in self._verified_receipts or self._new_submitted_records(task_id, records):
                 records.append({"id": task_id, "status": "2"})
             else:
                 records.append({"id": task_id, "status": "0"})
@@ -424,7 +424,7 @@ class ZykExamAPI:
                     if real_id:
                         self._submitted_record_ids[task_key] = str(real_id)
             if matched:
-                self._verified_tasks.add(task_key)
+                self._verified_receipts[task_key] = expected_id
                 if len(matched) == 1 and _graded_zero(matched[0]):
                     self._zero_grades[exam_id, task_key] = None
                 grade = grade_fields(matched[0]) if len(matched) == 1 else "多条记录，无法唯一对应成绩"
@@ -450,8 +450,38 @@ class ZykExamAPI:
                 logger.warning("资源库零分明细读取失败 · exam_id=%s", exam_id, extra=_PAPER_DIAGNOSTIC)
         return self._zero_grades.pop(key)
 
-    def grade_warning(self, course, exam_id, task_id, expected):
-        """Use the verified record only. The memory read usually already supplied its details."""
+    def grade_review(self, course, exam_id, task_id, expected):
+        """Pause on an unexplained zero. File only a conflict confirmed on the same attempt."""
         if (exam_id, task_id) not in self._zero_grades:
-            return ""
-        return zero_grade_warning(self._read_grade(course, exam_id, task_id), expected)
+            return None
+        # A single new row can confirm hand-in even if the platform returned a different ID.
+        # In that case it cannot safely establish which attempt earned the zero.
+        record_id = self._submitted_record_ids.get(task_id, task_id)
+        receipt_id = self._verified_receipts.get(task_id)
+        if receipt_id and receipt_id != record_id:
+            self._zero_grades.pop((exam_id, task_id))
+            return {"message": "平台返回 0 分，交卷回执与作答记录不一致", "conflict": False}
+        stats = self._read_grade(course, exam_id, task_id)
+        message = zero_grade_warning(stats, expected)
+        if not message:
+            return None
+        pending = {"message": message, "conflict": False}
+        if not stats or stats["total"] != expected or stats["filled"] != expected:
+            return pending
+        if not stats["right_positive"] and stats["fraction_sum"] in (None, "0"):
+            return pending
+
+        # The grade can settle between the first receipt and the detail read.
+        try:
+            latest = [r for r in self.records(exam_id) if str(r.get("id") or r.get("taskId")) == record_id]
+        except ExamError:
+            return pending
+        if len(latest) != 1:
+            return pending
+        grade = latest[0]
+        logger.info("资源库零分复核 · exam_id=%s · %s", exam_id, grade_fields(grade), extra=_SUBMISSION)
+        if _graded_zero(grade):
+            return {"message": message, "conflict": True}
+        if str(grade.get("status")) == "2" and nonnegative_number(grade.get("score")) is not None:
+            return None
+        return pending
