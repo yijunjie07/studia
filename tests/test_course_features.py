@@ -151,6 +151,18 @@ class CourseFeaturesTest(unittest.TestCase):
                 self.assertEqual(course["shares"], NEITHER)
                 self.assertFalse(app.courses.features(platform, platform.rows[0])["qa"])
 
+    def test_expired_shares_cannot_block_features_after_a_failed_refresh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = Studia(SettingsStore(directory))
+            platform = app.platforms["zhs"]
+            client = platform.client = Mock()
+            client.my_course_list.return_value = {"rows": [SHARED]}
+            client.score_shares.side_effect = RuntimeError("timeout")
+            platform.cache[("shares", "shared-1000091138")] = (0, NEITHER)
+            course, = app.courses.list("zhs")["courses"]
+            self.assertEqual(course["features"], app.courses.features(platform, platform.rows[0]))
+            self.assertTrue(course["features"]["qa"])
+
     def test_out_of_order_list_keeps_latest_classes_and_notices(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

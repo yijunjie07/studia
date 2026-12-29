@@ -832,6 +832,9 @@ class Studia:
                     state = "error" if job.get("replay_of") else "partial"
                     non_adaptation_error = True
                     summary = "部分课件未完成，请查看任务记录"
+                elif status == "skipped" and not job.get("replay_of"):
+                    marks = set((job.get("unit_marks") or {}).values())
+                    summary = "课件已全部完成" if marks == {"done"} else "本次课件全部跳过"
         except KeyboardInterrupt:
             state, summary = "stopped", "已停止"
         except (CaptchaRequired, CxCaptchaRequired, StudyTimeLimit, NeedsRetry) as exc:
@@ -1112,8 +1115,6 @@ class Studia:
                 ai.session.close()
             if captcha_ai is not None:
                 captcha_ai.session.close()
-        if site == "zjy" and set(job.get("unit_marks", {}).values()) == {"skipped"}:
-            return "本次课件全部跳过"
         return "今日复习完成" if minutes else "学习完成"
 
     @staticmethod

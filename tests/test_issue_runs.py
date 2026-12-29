@@ -270,6 +270,24 @@ class StudiaRunTest(unittest.TestCase):
                 self.assertNotIn("复习完成", data["summary"])
                 self.assertIsNone(got[-1][0])
 
+    def test_whole_course_skipped_does_not_claim_new_progress(self):
+        with tempfile.TemporaryDirectory() as directory:
+            got = []
+            app = self._studia(directory, got)
+            for mark in ("skipped", "done"):
+                data = self._job(app)
+
+                def target():
+                    progress = Reporter(app.progress_of(data))
+                    progress.begin("学习管理", 1, "门课程")
+                    progress.unit("id", "课件", mark)
+                    progress.result("课程", "skipped")
+                    return "学习完成"
+
+                app._run_job(data, target, None)
+                self.assertEqual(data["summary"], "本次课件全部跳过" if mark == "skipped" else "课件已全部完成")
+                self.assertIsNone(got[-1][0])
+
     def test_unknown_file_handled_by_fallback_keeps_its_success(self):
         with tempfile.TemporaryDirectory() as directory:
             got = []

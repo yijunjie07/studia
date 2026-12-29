@@ -162,8 +162,11 @@ class Courses:
             if sequence > platform.list_applied:
                 # Publish assessment rules with their list. An older request may
                 # still be waiting on one of the same courses.
-                platform.cache.update({("shares", cid): entry for cid, entry in rules.items()})
-                shares = {cid: entry[1] for cid, entry in rules.items()}
+                for cid, entry in rules.items():
+                    if entry is None:
+                        platform.cache.pop(("shares", cid), None)
+                    else:
+                        platform.cache[("shares", cid)] = entry
                 if pid == "cx":
                     for row in rows:
                         known = platform.cache.get(("progress", _course_id(pid, row)))
@@ -174,7 +177,7 @@ class Courses:
                 platform.unread = (result.get("unread") or []) if isinstance(result, dict) else []
             else:
                 rows = platform.rows
-                shares = {cid: value for (kind, cid), (_, value) in platform.cache.items() if kind == "shares"}
+            shares = {cid: value for (kind, cid), (_, value) in platform.cache.items() if kind == "shares"}
             unread = platform.unread
         courses = [_course(pid, row, shares.get(_course_id(pid, row))) for row in rows]
         alike = Counter((course["name"], course["type"]) for course in courses)
@@ -185,7 +188,7 @@ class Courses:
 
     def _score_shares(self, platform, client, rows):
         """Each shared course's assessment rule (course id -> timestamp, shares), read side by side.
-        A course whose rule cannot be read is left out, so it keeps the platform's features."""
+        A failed refresh clears the expired rule when this list is applied."""
         shared = [row for row in rows if (row.get("zhs") or {}).get("kind") == "shared"]
 
         def read(row):
@@ -209,7 +212,7 @@ class Courses:
             return {}
         with ThreadPoolExecutor(min(len(shared), INTERACTIVE_WORKERS)) as pool:
             found = list(pool.map(read, shared))
-        return {_course_id(platform.id, row): value for row, value in zip(shared, found) if value is not None}
+        return {_course_id(platform.id, row): value for row, value in zip(shared, found)}
 
     def score(self, pid, course_id, fresh=False):
         """One shared course's earned points per share (the 成绩分析 page), read when its page opens."""
