@@ -251,6 +251,25 @@ class StudiaRunTest(unittest.TestCase):
             self.assertEqual(run["story"]["units"], {"done": 0, "skipped": 2, "failed": 0})
             self.assertEqual(data["summary"], "本次课件全部跳过")
 
+    def test_daily_review_does_not_claim_success_after_a_failure_or_skip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            got = []
+            app = self._studia(directory, got)
+            for status, state in (("error", "error"), ("skipped", "partial")):
+                data = self._job(app)
+                data.update(kind="review", platform="zhs", title="每日复习")
+
+                def target():
+                    progress = Reporter(app.progress_of(data))
+                    progress.begin("智慧树学习", 1, "门课程")
+                    progress.result("课程", status)
+                    return "今日复习完成"
+
+                app._run_job(data, target, None)
+                self.assertEqual(data["state"], state)
+                self.assertNotIn("复习完成", data["summary"])
+                self.assertIsNone(got[-1][0])
+
     def test_unknown_file_handled_by_fallback_keeps_its_success(self):
         with tempfile.TemporaryDirectory() as directory:
             got = []
