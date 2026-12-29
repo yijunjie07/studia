@@ -823,8 +823,8 @@ class WebResponsivenessTests(unittest.TestCase):
         reply = {"version": "ver-compound", "questions": [
             {"kind": "single", "title": "1. 阅读材料", "material": material,
              "options": ["A. 共用甲", "B. 共用乙"],
-             "parts": [{"title": "（1）子题一", "options": ["A. 子甲", "B. 子乙"]},
-                       {"title": "（2）子题二", "options": ["A. 子丙", "B. 子丁"]}],
+             "parts": [{"title": "（1）子题一", "options": ["A. 子甲", "B. 子乙"], "savedAnswer": "AB"},
+                       {"title": "（2）子题二", "options": ["A. 子丙", "B. 子丁"], "savedAnswer": "对"}],
              "answer": "private-raw-answer", "note": "暂存答案请在学习通核对"},
             {"kind": "single", "title": "2. 连线题", "groups": [["1. 春", "2. 秋"], [long_item, "B. 暖"]],
              "answer": "", "note": "暂存答案请在学习通核对"},
@@ -861,6 +861,8 @@ class WebResponsivenessTests(unittest.TestCase):
         self.assertEqual(parts.nth(0).locator(".draft_opts li").all_text_contents(), ["A. 子甲", "B. 子乙"])
         self.assertIn("（2）子题二", parts.nth(1).locator(".draft_qtitle").text_content())
         self.assertEqual(parts.nth(1).locator(".draft_opts li").all_text_contents(), ["A. 子丙", "B. 子丁"])
+        self.assertEqual(parts.nth(0).locator(".draft_ans").text_content(), "暂存答案：AB")
+        self.assertEqual(parts.nth(1).locator(".draft_ans").text_content(), "暂存答案：对")
         pos = q0.evaluate("""el => {
             const shared = el.querySelector(":scope > .draft_opts");
             const first = el.querySelector(".draft_part");
@@ -897,6 +899,47 @@ class WebResponsivenessTests(unittest.TestCase):
                                      ".some((el) => el.scrollWidth > el.clientWidth + 1)")
         self.assertFalse(overflow)
         self.assertEqual(len(self.server.preview_bodies), 1)
+        self.assertEqual(errors, [])
+
+    def test_cx_homework_draft_formula_only_readonly_and_part_saved_answer_filter(self):
+        self.server.release_courses.set()
+        self.server.admin = True
+        self.server.platforms = [CX_PLATFORM]
+        self.server.cx_courses = [dict(CX_COURSE, features={"answer": True, "study": True})]
+        self.server.cx_tasks = [{"id": "homework-123", "name": "公式与阅读草稿", "category": "独立作业", "status": "暂存",
+                                 "preview": True, "available": False, "done": False}]
+        self.page.goto(self.base + "#/course/cx/cx-1/answer", wait_until="domcontentloaded")
+        button = self.page.locator('[data-hw-preview="homework-123"]')
+        button.wait_for(timeout=3000)
+        errors = []
+        self.page.on("pageerror", lambda err: errors.append(str(err)))
+
+        formula = {"kind": "single", "hasFormula": True, "title": "1. 已知 [公式：x<y] 求值",
+                   "options": ["A. [公式：x+y]", "B. 2"], "answer": "B"}
+        self.server.preview_handler = lambda body: (200, {"version": "v", "questions": [formula]})
+        button.click()
+        dialog = self.page.locator("dialog.draft_preview[open]")
+        dialog.locator(".draft_q").wait_for(timeout=3000)
+        self.assertEqual(dialog.locator("input, [data-hw-save], [data-hw-submit]").count(), 0)
+        self.assertIn("只读", dialog.locator(".draft_ans.note").text_content())
+        self.assertIn("[公式：x<y]", dialog.locator(".draft_qtitle").text_content())
+        self.assertIn("暂存答案：B", dialog.locator(".draft_q").text_content())
+        dialog.locator("[data-cancel]").click()
+
+        # Only allow saved choice letters present in the part and boolean labels.
+        bad = [None, 123, "123", "AA", "C", "ID", '{"answer":"A"}', "<img src=x>"]
+        parts = [{"title": "判断", "options": [], "savedAnswer": "错"}]
+        parts.extend({"title": "单选", "options": ["A. 甲", "B. 乙"], "savedAnswer": value,
+                      "answer": "RAW_PART"} for value in bad)
+        reply = {"version": "v", "questions": [{"kind": "single", "title": "阅读", "parts": parts}]}
+        self.server.preview_handler = lambda body: (200, reply)
+        button.click()
+        dialog.locator(".draft_part").first.wait_for(timeout=3000)
+        self.assertEqual(dialog.locator(".draft_part .draft_ans").all_text_contents(), ["暂存答案：错"])
+        self.assertNotIn("RAW_PART", dialog.text_content())
+        self.assertEqual(dialog.locator("img, script, input, [data-hw-save], [data-hw-submit]").count(), 0)
+        self.assertEqual(self.server.save_bodies, [])
+        self.assertEqual(self.server.submit_bodies, [])
         self.assertEqual(errors, [])
 
     def test_cx_homework_draft_preview_handles_loading_errors_and_stale_contexts(self):

@@ -343,7 +343,9 @@ B 的两个细节：取不到 `knowledge_id` ⇒ 章节锁定（`available=False
 
 桌面端从 `/visit/stucoursemiddle` 打开作业页签，核对课程、班级和选课编号后，允许一次到 `/mooc2-ans/mycourse/stu` 的官方跳转。从该页提取作业入口参数，读取 `/mooc-ans/mooc2/work/list`。章节页 `studentcourse` 可能缺少作业入口。实号已验证课程入口和空列表，以下草稿操作通过离线样本验证。[对照实现](https://github.com/RRRRUDDDD/chaoxing-gui/blob/main/api/homework.py)
 
-1. 仅在用户点击「预览草稿」时重新核对暂存状态和作答编号，并读取 `dowork`。纯文字阅读理解按大题显示共享材料、子题和各自的选项。共用备选答案只在子题前列一次，连线题按左右两组分别列出。含这些题型的草稿整份只读，复杂题的暂存答案请在学习通核对。遇到图片或结构不完整的题目时，预览会提示回学习通查看。
+1. 仅在用户点击「预览草稿」时重新核对暂存状态和作答编号，并读取 `dowork`。阅读理解按大题展示材料和子题。共用选项只列一次，连线题按左右两组分别列出。含复杂题或公式图片的草稿整份只读。
+   - 阅读子题按唯一的 `itemid` 对应大题暂存记录，校验子题类型与选项后显示本人的单选、多选或判断答案。编号重复、题型冲突或无法匹配时，省略该答案，需回学习通核对。[作业记录格式](https://github.com/RRRRUDDDD/chaoxing-gui/blob/2edf5632c205962b0e3465fba59443203f7d2931/api/homework.py#L690-L712)
+   - 公式图片从 `img.ans-latex-moudle` 的 `data` 读取内嵌 LaTeX，按纯文本显示。遇到普通图片、公式编码无效或题目结构不完整时，预览会提示回学习通查看。[公式字段](https://github.com/unraous/uxuescript/blob/928f7802bb125af832e2facd60f26f7ad0f817cf/injected/chaoxing/questions/extract.js#L29-L55)
 2. 只有整份为纯文字单选、多选或判断题、题数和表单字段都能核对时，才允许编辑。每个登录会话为每份作业保留一个有效版本，15 分钟后过期。保存或提交前重新读题，比较作答编号、题号、选项和已存答案。一次操作消费一个版本。
 3. 手动暂存使用原表单的 `addStudentWorkNewWeb` 接口，查询参数和表单都带 `pyFlag=1`。回查答案一致后返回新版本。仅在答案已全部暂存、用户二次确认后才交卷，此时两处 `pyFlag` 都为空。两种操作都带 `saveStatus=1`。交卷成功以作业列表回查为准。超时、跳转或验证码会停止操作，需在平台核对结果。
 

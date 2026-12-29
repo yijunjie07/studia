@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 from itertools import chain
 from typing import Optional, Tuple
@@ -307,6 +308,26 @@ _STEM_END = {"clear", "stem_answer", "readComprehensionQues", "B-info", "B-answe
 _COMPOUND_MARKERS = {"readComprehensionQues", "reading_answer", "reader_answer_tit",
                      "B-info", "B-answer-ct", "B-tit", "B-answerCon", "line_wid_half", "lineCt"}
 _COMPOUND_TYPES = {"阅读理解", "连线题", "共用选项", "共用备选答案", "共用备选答案题"}
+_FORMULA_CLASS = "ans-latex-moudle"
+_FORMULA_UNSAFE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]|</|<!--|<[a-z][^<>]*>"
+    r"|(?:https?|ftp|file|javascript|data):|//|\bwww\.", re.I)
+
+
+def _latex_text(image):
+    """Only decode inline data. Keep the image as a media blocker on failure."""
+    encoded = image.attrs.get("data") or ""
+    if not encoded or len(encoded) > 4096 or re.search(r"%(?![0-9a-fA-F]{2})", encoded):
+        return None
+    try:
+        value = unquote(encoded, errors="strict").strip()
+        if value.startswith('"'):
+            value = json.loads(value).strip()
+    except ValueError:
+        return None
+    if not value or len(value) > 1000 or _FORMULA_UNSAFE.search(value):
+        return None
+    return "[公式：%s]" % value
 
 
 def _preview_content(node):
@@ -328,6 +349,9 @@ def _preview_content(node):
             # Some pages hide only the number. Keep its position, never its contents.
             if child.tag == "h3" and "mark_name" in child.classes:
                 visible.children.append(_Node("h3", {"class": "mark_name"}))
+            continue
+        if child.tag == "img" and _FORMULA_CLASS in child.classes:
+            visible.children.append(_latex_text(child) or _Node("img", {}))
             continue
         visible.children.append(_preview_content(child))
     return visible
@@ -359,13 +383,19 @@ def _outer_blocks(root, classes):
             yield from _outer_blocks(child, classes)
 
 
+def _option_label(block):
+    node = block.find(class_name="num_option") or block.find(class_name="num_option_dx") or block.find("span")
+    if not node:
+        return "", ""
+    return node.text().rstrip(".．、:：").upper(), (node.attrs.get("data") or "").strip()
+
+
 def _option_lines(blocks, text_class):
     """Use printed labels in DOM order. The platform's data values may be unrelated IDs."""
     options = {}
     for block in blocks:
-        label_node = block.find(class_name="num_option") or block.find(class_name="num_option_dx") or block.find("span")
+        label, _ = _option_label(block)
         texts = list(block.find_all(class_name=text_class))
-        label = label_node.text().rstrip(".．、:：").upper() if label_node else ""
         if not re.fullmatch(r"[A-Z]{1,2}|[0-9]+", label) or label in options:
             return None
         if len(texts) != 1 or not texts[0].text():
@@ -391,7 +421,52 @@ def _matching_groups(node):
     return groups
 
 
-def _draft_parts(node, shared):
+def _unique_object(pairs):
+    """Reject just the ambiguous JSON object, preserving unrelated subquestions."""
+    result = dict(pairs)
+    return result if len(result) == len(pairs) else None
+
+
+def _reading_saved_answers(node, qid):
+    """Only associate a draft with an unambiguous field and subquestion ID."""
+    inputs = [field for field in node.find_all("input") if field.attrs.get("name") == "answer" + qid]
+    if len(inputs) != 1 or inputs[0].attrs.get("type") != "hidden":
+        return {}
+    raw = inputs[0].attrs.get("value") or ""
+    if not raw:
+        return {}
+    try:
+        saved = json.loads(raw, object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError):
+        return {}
+    if isinstance(saved, list) and len(saved) == 1:
+        saved = saved[0]
+    if not isinstance(saved, dict):
+        return {}
+    counts = Counter(sub.attrs.get("itemid") for sub in node.find_all(class_name="reading_answer"))
+    return {key: value for key, value in saved.items() if key.strip() and counts[key] == 1}
+
+
+def _saved_reading_answer(entry, qtype, blocks):
+    if not isinstance(entry, dict) or type(entry.get("type")) is not int or str(entry["type"]) != qtype:
+        return None
+    answer = entry.get("answer")
+    if qtype == "3" and isinstance(answer, bool):
+        return "对" if answer else "错"
+    if qtype not in ("0", "1") or not isinstance(answer, str) or not answer:
+        return None
+    if (qtype == "0" and len(answer) != 1) or len(answer) > len(blocks) or len(set(answer)) != len(answer):
+        return None
+    labels = set()
+    for block in blocks:
+        label, data = _option_label(block)
+        if not re.fullmatch("[A-Z]", label) or (re.fullmatch("[A-Za-z]{1,2}", data) and data.upper() != label):
+            return None
+        labels.add(label)
+    return "".join(sorted(answer)) if set(answer) <= labels else None
+
+
+def _draft_parts(node, shared, saved):
     part_class, title_class = ("B-answer-ct", "B-tit") if shared else ("reading_answer", "reader_answer_tit")
     parts = []
     for sub in _outer_blocks(node, {part_class}):
@@ -399,20 +474,25 @@ def _draft_parts(node, shared):
         if not heading or not heading.text() or sub.find(class_name=part_class):
             return None
         title = "\n".join([heading.text(), *_following_texts(sub, heading)])
-        options = []
+        part = {"title": title, "options": []}
         if not shared:
-            blocks = _outer_blocks(sub, {"hoverDiv", "answerBg"})
+            qtype = sub.attrs.get("qtype")
+            blocks = list(_outer_blocks(sub, {"hoverDiv", "answerBg"}))
             options = _option_lines(blocks, "answer_p")
-            if options is None or len(options) == 1 or (not options and sub.attrs.get("qtype") in ("0", "1")):
+            if options is None or len(options) == 1 or (not options and qtype in ("0", "1")):
                 return None
-        parts.append({"title": title, "options": options})
+            part["options"] = options
+            answer = _saved_reading_answer(saved.get(sub.attrs.get("itemid")), qtype, blocks)
+            if answer:
+                part["savedAnswer"] = answer
+        parts.append(part)
     # A stray title means one of the subquestions lost its wrapper.
     if len(parts) != len(list(node.find_all(class_name=title_class))):
         return None
     return parts
 
 
-def _compound_question(node, question):
+def _compound_question(node, question, qid):
     content = _preview_content(node)
     heading = content.find(class_name="mark_name")
     if not heading:
@@ -432,7 +512,8 @@ def _compound_question(node, question):
             return question
         question["groups"] = groups
     else:
-        parts = _draft_parts(content if shared else readings[0], shared)
+        saved = {} if shared else _reading_saved_answers(node, qid)
+        parts = _draft_parts(content if shared else readings[0], shared, saved)
         if not parts:
             return question
         if shared:
@@ -446,34 +527,45 @@ def _compound_question(node, question):
     if material:
         question["material"] = material
     question["note"] = "暂存答案请在学习通核对"
+    if node.find("img", _FORMULA_CLASS):
+        question["hasFormula"] = True
     return question
 
 
 def _draft_question(node, qid, index):
-    heading = node.find(class_name="mark_name")
     question = {"title": "第 %d 题" % index, "options": [], "answer": "", "note": "请在学习通查看此题"}
-    if heading is None or not heading.text():
-        return question
     # Structural markers take precedence over a stale hidden single-choice or judge type.
     if ((node.attrs.get("typename") or "").strip() in _COMPOUND_TYPES
             or any(child.classes & _COMPOUND_MARKERS for child in node.find_all())):
-        return _compound_question(node, question)
-    if any(child.tag in ("script", "style", "iframe", "video", "audio", "img", "svg")
-           for child in node.find_all()):
+        return _compound_question(node, question, qid)
+    has_formula = node.find("img", _FORMULA_CLASS) is not None
+    content = _preview_content(node) if has_formula else node
+    heading = content.find(class_name="mark_name")
+    if not heading:
+        return question
+    if (any(child.tag in _PREVIEW_MEDIA for child in content.find_all())
+            or any(child.tag in ("script", "style") for child in node.find_all())):
         question["note"] = "此题含图片或其他内容，请在学习通查看"
         return question
-    question["title"] = heading.text()
+    title = heading.text()
+    if has_formula:
+        title = "\n".join([title or question["title"], *_following_texts(content, heading)])
+    if not title:
+        return question
+    question["title"] = title
     fields = {field.attrs.get("name"): field.attrs.get("value") or "" for field in node.find_all("input")
               if field.attrs.get("type") == "hidden"}
     kind = fields.get("answertype" + qid)
     answer = fields.get("answer" + qid)
     if kind in ("0", "1"):
         options = {}
-        for block in node.find_all(class_name="answerBg"):
+        for block in content.find_all(class_name="answerBg"):
             choice = block.find(class_name="num_option") or block.find(class_name="num_option_dx")
             label = choice.attrs.get("data") if choice else ""
             text = block.find(class_name="answer_p")
             if not re.fullmatch("[A-Z]", label or "") or label in options or not text or not text.text():
+                return question
+            if has_formula and choice.text() and _option_label(block)[0] != label:
                 return question
             options[label] = text.text()
         if (len(options) < 2 or answer is None or set(answer) - options.keys()
@@ -498,7 +590,9 @@ def _draft_question(node, qid, index):
         return question
     if answer is not None:
         question.update(answer=answer, note="" if answer else "未作答")
-        if kind in ("0", "1", "3"):
+        if has_formula:
+            question["hasFormula"] = True
+        elif kind in ("0", "1", "3"):
             question["kind"] = {"0": "single", "1": "multiple", "3": "judge"}[kind]
     return question
 

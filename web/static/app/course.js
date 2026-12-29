@@ -197,9 +197,10 @@ function openHomeworkPreview(c, x) {
 
   const KINDS = ["single", "multiple", "judge"];
   const hasCompound = (q) => q?.material != null || q?.parts != null || q?.groups != null;
+  const forcesReadonly = (q) => hasCompound(q) || q?.hasFormula === true;
   const isEditable = (r) => typeof r?.version === "string" && r.version.trim() !== ""
     && Array.isArray(r.questions) && r.questions.length > 0
-    && r.questions.every((q) => KINDS.includes(q?.kind) && !hasCompound(q));
+    && r.questions.every((q) => KINDS.includes(q?.kind) && !forcesReadonly(q));
   const letterOf = (o) => (String(o).trim().match(/^([A-Z])/) || ["", ""])[1];
   const normAnswer = (q) => {
     const a = String(q?.answer ?? "").trim();
@@ -245,9 +246,19 @@ function openHomeworkPreview(c, x) {
       if (String(q?.answer ?? "").trim()) return `<p class="draft_ans">暂存答案：${esc(q.answer)}</p>`;
       return `<p class="draft_ans note">${esc(String(q?.note ?? "").trim() || "未暂存答案")}</p>`;
     };
-    if (questions.some(hasCompound)) {
+    const partAnswerHtml = (p) => {
+      const answer = p.savedAnswer;
+      if (typeof answer !== "string" || !answer) return "";
+      if (answer !== "对" && answer !== "错") {
+        if (!/^[A-Z]+$/.test(answer) || new Set(answer).size !== answer.length) return "";
+        if (!Array.isArray(p.options) || ![...answer].every((letter) =>
+          p.options.some((option) => typeof option === "string" && option.startsWith(letter + ". ")))) return "";
+      }
+      return `<p class="draft_ans">暂存答案：${esc(answer)}</p>`;
+    };
+    if (questions.some(forcesReadonly)) {
       $(".draft_body", dialog).insertAdjacentHTML("beforebegin",
-        '<p class="draft_ans note">整份只读，复杂题答案请在学习通核对</p>');
+        '<p class="draft_ans note">整份只读，暂存答案请在学习通核对</p>');
     }
     $(".draft_body", dialog).innerHTML = questions.length ? questions.map((q) => {
       const parts = Array.isArray(q?.parts) ? q.parts.filter(Boolean) : [];
@@ -257,7 +268,7 @@ function openHomeworkPreview(c, x) {
         ${material.trim() ? `<p class="draft_material">${esc(material)}</p>` : ""}
         ${optionsHtml(q?.options)}
         ${parts.map((p) => `<div class="draft_part"><p class="draft_qtitle">${esc(p.title)}</p>
-          ${optionsHtml(p.options)}</div>`).join("")}
+          ${optionsHtml(p.options)}${partAnswerHtml(p)}</div>`).join("")}
         ${groups.map((g, i) => `<div class="draft_group"><p class="draft_grouptitle">第 ${i + 1} 组</p>
           ${optionsHtml(g)}</div>`).join("")}
         ${answerHtml(q)}</div>`;
