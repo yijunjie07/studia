@@ -264,6 +264,21 @@ class CxHomeworkTest(unittest.TestCase):
                 self.assertTrue(item["note"])
                 self.assertNotIn("version", result)
 
+    def test_matching_labels_must_be_unambiguous_across_both_columns(self, _sleep):
+        form = matching_draft().replace('<div class="line_wid_half fl">',
+                                        '</div><div class="stem_answer"><div class="line_wid_half fl">')
+        label = '<span data="internal-3">'
+        for prefix, expected in (("<span></span>", ["1. 杭州", "2. 广州"]), ("<span>9.</span>", None)):
+            with self.subTest(prefix=prefix):
+                session = Session(*draft_read(form.replace(label, prefix + label)))
+                preview = CxApi(session=session).homework_preview(COURSE, "9001")
+                question = preview["questions"][1]
+                self.assertNotIn("version", preview)
+                if expected:
+                    self.assertEqual(question.get("groups"), [expected, ["B. 浙江", "A. 广东"]])
+                else:
+                    self.assertNotIn("groups", question)
+
     def test_matching_markup_prevents_reusing_an_editable_version(self, _sleep):
         original = choice_draft()
         changed = original.replace("2 是奇数</h3>", '2 是奇数</h3><div class="line_wid_half fl"></div>')
@@ -407,6 +422,63 @@ class CxHomeworkTest(unittest.TestCase):
         self.assertTrue(all(method == "GET" and not kwargs["allow_redirects"] for method, _, kwargs in session.calls))
         self.assertEqual(session.calls[-1][2]["params"]["answerId"], "404")
 
+    def test_plain_stem_includes_visible_sibling_paragraphs_and_stays_editable(self, _sleep):
+        form = choice_draft().replace(
+            "选出偶数</h3>",
+            '选出偶数</h3><p>第一段 <span hidden>hidden-secret</span></p>'
+            '<p style="display:none">style-secret</p><p>第二段</p>'
+        ).replace(
+            "2 是奇数</h3>",
+            "2 是奇数</h3><p>判断补充</p>",
+        )
+        session = Session(*draft_read(form))
+        preview = CxApi(session=session).homework_preview(COURSE, "9001")
+        self.assertIn("version", preview)
+        first, second = preview["questions"]
+        self.assertEqual(first["title"], "1. (多选题) 选出偶数\n第一段\n第二段")
+        self.assertEqual(first["kind"], "multiple")
+        self.assertEqual(first["answer"], "AC")
+        self.assertEqual(second["title"], "2. (判断题) 2 是奇数\n判断补充")
+        self.assertEqual(second["kind"], "judge")
+        self.assertEqual(second["answer"], "错")
+        for leaked in ("hidden-secret", "style-secret"):
+            self.assertNotIn(leaked, str(preview))
+        self.assertEqual([method for method, _, _ in session.calls], ["GET"] * 3)
+
+    def test_conflicting_option_data_and_visible_label_makes_whole_draft_read_only(self, _sleep):
+        form = choice_draft().replace('data="C">C</span>', 'data="C">D</span>')
+        session = Session(*draft_read(form))
+        preview = CxApi(session=session).homework_preview(COURSE, "9001")
+        self.assertNotIn("version", preview)
+        first = preview["questions"][0]
+        self.assertNotIn("kind", first)
+        self.assertEqual(first["options"], [])
+        self.assertEqual(first["answer"], "")
+        self.assertTrue(first["note"])
+        self.assertEqual([method for method, _, _ in session.calls], ["GET"] * 3)
+
+    def test_sibling_paragraph_change_invalidates_old_version_without_writing(self, _sleep):
+        original = choice_draft().replace("选出偶数</h3>", "选出偶数</h3><p>原条件</p>")
+        changed = original.replace("<p>原条件</p>", "<p>新条件</p>")
+        for submit in (False, True):
+            with self.subTest(submit=submit):
+                session = Session(*draft_read(original), *draft_read(changed))
+                api = CxApi(session=session)
+                version = api.homework_preview(COURSE, "9001")["version"]
+                with self.assertRaisesRegex(ValueError, "草稿已变化"):
+                    if submit:
+                        api.homework_submit(COURSE, "9001", version, confirmed=True)
+                    else:
+                        api.homework_save(COURSE, "9001", version, ["A", "错"])
+                self.assertEqual([method for method, _, _ in session.calls], ["GET"] * 6)
+
+    def test_plain_stem_after_hidden_question_number_is_still_visible(self, _sleep):
+        form = choice_draft().replace('<h3 class="mark_name">2. (判断题) 2 是奇数</h3>',
+                                      '<h3 class="mark_name" aria-hidden="true">2.</h3><p>判断正误</p>')
+        session = Session(*draft_read(form))
+        preview = CxApi(session=session).homework_preview(COURSE, "9001")
+        self.assertIn("判断正误", preview["questions"][1]["title"])
+
     def test_preview_rejects_non_drafts_and_untrusted_or_ambiguous_links(self, _sleep):
         target = DRAFT_URL + "?courseId=101&classId=202&cpi=303&workId=9001&answerId=404&enc=private"
         cases = [draft_item(label) for label in ("未交", "已过期", "已完成", "未开始", "已保存，已关闭", "未知状态")]
@@ -546,6 +618,25 @@ class CxHomeworkTest(unittest.TestCase):
         self.assertEqual(row["parts"][0], {"title": "(1)\n子题甲", "options": []})
         self.assertEqual(row["material"], "共用材料")
         self.assertNotIn("version", result)
+
+    def test_only_the_shared_option_container_provides_choices(self, _sleep):
+        for label in ("A", "C"):
+            with self.subTest(label=label):
+                extra = '<div class="padbtom10"><span>%s.</span><div class="p_wid805">注释</div></div>' % label
+                form = compound_draft().replace("<p>共用材料</p>", "<p>共用材料</p>" + extra)
+                session = Session(*draft_read(form))
+                preview = CxApi(session=session).homework_preview(COURSE, "9001")
+                row = preview["questions"][2]
+                self.assertEqual(row["options"], ["A. 选项甲", "B. 选项乙"])
+                self.assertEqual(len(row["parts"]), 2)
+                self.assertNotIn("version", preview)
+
+    def test_shared_options_also_work_without_the_padding_class(self, _sleep):
+        form = compound_draft().replace('class="stem_answer padleft20"', 'class="stem_answer"')
+        session = Session(*draft_read(form))
+        preview = CxApi(session=session).homework_preview(COURSE, "9001")
+        self.assertEqual(preview["questions"][2]["options"], ["A. 选项甲", "B. 选项乙"])
+        self.assertNotIn("version", preview)
 
     def test_draft_omits_hidden_text_controls_and_scripts_from_all_compound_fields(self, _sleep):
         hidden = ('<script>private()</script><p hidden>private</p><textarea>private</textarea>'

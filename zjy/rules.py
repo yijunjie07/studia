@@ -7,7 +7,7 @@ from typing import Any, Callable, Dict, Optional
 
 from core.task_capabilities import PLATFORM_TIMEZONE
 
-CONTAINERS = ("父节点", "子节点", "文件夹")
+CONTAINERS = ("父节点", "子节点", "文件夹", "章", "节", "单元", "模块", "项目", "任务", "篇", "节点", "dir", "folder")
 _TIMED = (("controlType", "fixedPublishTime"), ("topicControlType", "topicFixedPublishTime"),
           ("cellControlType", "cellFixedPublishTime"))
 
@@ -44,10 +44,23 @@ _KINDS = {
 RULES = {word: rule for rule, words in _KINDS.items() for word in words.split()}
 
 
+def is_container(node: Dict[str, Any]) -> bool:
+    """Only probe directory rows. Some file and activity rows also carry isLeaf=0."""
+    kind = str(node.get("fileType") or "").strip().lower()
+    if node.get("examId") or resolve_zjy_rule(kind) in (_ATTACHMENTS, _ANSWERED):
+        return False
+    has_file = node.get("fileUrl") or node.get("linkUrl")
+    if kind in CONTAINERS and not (has_file and node.get("isLeaf") in (1, "1")):
+        return True
+    return node.get("isLeaf") in (0, "0") and not has_file
+
+
 def resolve_zjy_rule(file_type: Optional[str], raw: Any = None) -> ZjyUnitRule:
     """The rule for one courseware; `raw` is its file. A 虚拟仿真 says nothing about how it is learned (it may be a
     plain video), nor does a type not seen before: those go by the file itself."""
     kind = str(file_type or "").strip().lower()
+    if kind in ("exam", "homework"):
+        return _ANSWERED
     if kind in ("other", "其他", "其它"):
         return _OTHER
     if kind in RULES:

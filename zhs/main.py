@@ -112,9 +112,9 @@ def _hike_resource_kind(node):
 
 def _hike_units(node):
     children = node.get("childList")
-    if children is not None:
-        if not isinstance(children, list):
-            raise ZHSError("智慧树翻转课章节返回格式异常")
+    if children is not None and not isinstance(children, list):
+        raise ZHSError("智慧树翻转课章节返回格式异常")
+    if children:
         for child in children:
             if isinstance(child, dict):
                 yield from _hike_units(child)
@@ -124,6 +124,9 @@ def _hike_units(node):
     if node_id <= 0:
         return
     kind = _hike_resource_kind(node)
+    # Empty childList is a leaf only when video/file metadata proves it is a resource.
+    if children is not None and kind == "其他":
+        return
     total = _hike_number(node.get("totalTime")) if kind != "其他" else 0
     studied = _hike_number(node.get("studyTime"))
     done = total > 0 and studied >= total
