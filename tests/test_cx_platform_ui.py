@@ -351,7 +351,7 @@ COURSE_STUBS = {
                   'export const qaSoon=()=>false; export const rescanLink=()=>"";',
     "motion.js": 'export const LABEL={study:"自动学习",review:"每日复习"}; export const page={style:{setProperty(){}},querySelectorAll:()=>[]}; '
                  'export const setPage=(html)=>{globalThis.rendered=html}; export const setQuiet=()=>{};',
-    "units.js": 'export const forgetUnits=()=>{}, refreshingUnits=()=>false; export const gridHtml=()=>"学习单元"; export const loadUnits=()=>{}; export const unitsOf=()=>[];',
+    "units.js": 'export const forgetUnits=()=>{}, refreshingUnits=()=>false, hasUnfinishedVideos=()=>false, unitsSyncState=()=>({}); export const gridHtml=()=>"学习单元"; export const loadUnits=()=>{}; export const unitsOf=()=>[];',
     "player.js": 'export const PAPER_TONE={}; export const answerRows=()=>[]; export const cellsHtml=()=>""; '
                  'export const isAnswer=()=>false; export const paperWord=()=>""; export const questionStates=()=>[];',
     "jobs.js": 'export const examCode=()=>{}; export const repaint=()=>{}; export const startJob=()=>{};',
@@ -441,7 +441,7 @@ KEY_STUBS = {
         "export const page = { querySelector: (selector) => ({ click: () => globalThis.calls.push(`click:${selector}`) }),"
         " querySelectorAll: () => [] };\n"
     ),
-    "units.js": "export const loadUnits = () => {};\n",
+    "units.js": "export const loadUnits = () => {}, toggleUnitsSync = () => {}, stopUnitsSync = () => {};\n",
     "board.js": (
         "export const siteCount = () => 0;\n"
         "export const jobMenu = { hidden: true, dataset: {} };\n"

@@ -7,6 +7,7 @@ import tempfile
 import threading
 import unittest
 import zipfile
+from contextlib import contextmanager
 from email.utils import formatdate
 from unittest.mock import Mock, patch
 from urllib.parse import unquote
@@ -24,7 +25,7 @@ from mooc.answer import AnswerRunner, attempt_state
 from web.replay import replay_unit
 from web.sandbox import icve_course, study_nodes
 from web.server import Studia
-from zjy.api import ZjyApi, encrypt_param
+from zjy.api import StudyPace, ZjyApi, encrypt_param
 from zjy.exam_api import ZjyExamAPI
 from zjy.main import ZjyHandler, course_units, mark_bare
 from zjy.rules import file_total, resolve_zjy_rule
@@ -365,6 +366,85 @@ class StudyTest(unittest.TestCase):
         self.assertTrue(cancel.is_set())
         self.assertEqual(handler.findings, [])
 
+    def test_retry_after_cooldown_stays_inside_shared_pace_turn(self, _):
+        site, clock = FakeSite(self.tree(leaf(1))), StudyClock()
+        site.study_pace = StudyPace()
+        in_turn = [0]
+        real_turn = site.study_pace.turn
+
+        @contextmanager
+        def tracked_turn(cancel):
+            with real_turn(cancel):
+                in_turn[0] += 1
+                try:
+                    yield
+                finally:
+                    in_turn[0] -= 1
+
+        site.study_pace.turn = tracked_turn
+        save, calls = site.study_record, []
+
+        def throttled_once(record):
+            calls.append(in_turn[0])
+            if len(calls) == 1:
+                return THROTTLED
+            return save(record)
+
+        site.study_record = throttled_once
+        with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now), \
+                patch("zjy.main.random.uniform", return_value=0):
+            handler = ZjyHandler(client=site, course_rows=[COURSE], cancel_event=clock)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(calls), calls)
+        self.assertTrue(handler._course_processed)
+
+    def test_repeated_rate_limits_across_records_stop_within_a_bound(self, _):
+        site, clock = FakeSite(self.tree(*[leaf(i, "img") for i in range(1, 13)])), StudyClock()
+        site.study_pace = StudyPace()
+        save, calls = site.study_record, []
+
+        def throttle_every_first_attempt(record):
+            calls.append(record["sourceId"])
+            if len(calls) % 2 == 1:
+                return THROTTLED
+            return save(record)
+
+        site.study_record = throttle_every_first_attempt
+        with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now), \
+                patch("zjy.main.random.uniform", return_value=0):
+            with self.assertRaisesRegex(RequestRateLimited, "频繁|限流"):
+                ZjyHandler(client=site, course_rows=[COURSE], cancel_event=clock)
+        self.assertLess(len(calls), 24)
+        self.assertLess(len(site.records), 12)
+        self.assertGreater(site.study_pace.next_write, clock.now)  # cooldown still shared after stopping
+
+    def test_cancel_during_recheck_does_not_resend(self, _):
+        site, clock = FakeSite(self.tree(leaf(1))), StudyClock()
+        site.study_pace = StudyPace()
+        writes = []
+
+        def limited(record):
+            writes.append(record)
+            return THROTTLED
+
+        site.study_record = limited
+        real_cell_info = site.cell_info
+        checked = []
+
+        def cancel_on_recheck(cell_id, class_id):
+            check = real_cell_info(cell_id, class_id)
+            if writes and not checked:
+                checked.append(True)
+                clock.set()
+            return check
+
+        site.cell_info = cancel_on_recheck
+        with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now), \
+                patch("zjy.main.random.uniform", return_value=0):
+            handler = ZjyHandler(client=site, course_rows=[COURSE], cancel_event=clock)
+        self.assertEqual(len(writes), 1)
+        self.assertFalse(handler._course_processed)
+
     def test_attachments_of_an_explanation_are_reported_one_by_one(self, _):
         site = FakeSite(self.tree(leaf(9, "知识点讲解", fileUrl=None)))
         site.details = {"knowledgeExplainStudyDetails": [
@@ -633,6 +713,7 @@ class ApiTest(unittest.TestCase):
         self.assertTrue(handler._course_processed)
 
         for message in ("操作过于频繁", "请稍等 99 分钟后再试",
+                        "请稍等 0 秒后再试", "5秒内请求过多", "请在5秒之前完成",
                         "请稍等 -5 秒后再试", "请稍等 1.5 秒后再试", "请稍等 1 分钟 30 秒后再试"):
             with self.subTest(message=message):
                 api, clock = self.http_study(node)
@@ -681,6 +762,54 @@ class ApiTest(unittest.TestCase):
             handler = ZjyHandler(client=api, course_rows=[COURSE], cancel_event=clock)
         self.assertEqual(api.session.post.call_count, 1)
         self.assertEqual([f["code"] for f in handler.findings], ["resource_error"])
+
+    def test_dynamic_pace_stretches_on_limit_and_recovers_gradually(self):
+        clock, pace = StudyClock(), StudyPace()
+        client = Mock(study_pace=pace)
+        handler = ZjyHandler(client=client, course_rows=[], cancel_event=clock, max_workers=2)
+        responses = [THROTTLED] + [{"code": 200, "msg": "操作成功"}] * 50
+        client.study_record = Mock(side_effect=lambda record: responses.pop(0))
+        with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now), \
+                patch("zjy.main.random.uniform", return_value=3.0):
+            base_interval = 3.0
+            with pace.turn(clock):
+                delay = handler._send({"sourceId": "a"})
+            self.assertEqual(delay, 60)
+            self.assertGreater(pace.stretch, 1.0)
+            self.assertEqual(handler.max_workers, 2)  # unchanged, never grown
+
+            # A normal write after the cooldown is spaced by the stretched interval.
+            with pace.turn(clock):
+                self.assertIsNone(handler._send({"sourceId": "b"}))
+            self.assertGreater(pace.next_write - clock.now, base_interval)
+
+            # Normal responses gradually recover toward (never below) the base interval.
+            for _ in range(40):
+                with pace.turn(clock):
+                    handler._send({"sourceId": "c"})
+            self.assertEqual(pace.stretch, 1.0)
+
+        # The shared pace stretches spacing for another course on the same login too.
+        other = ZjyHandler(client=client, course_rows=[], cancel_event=clock, max_workers=1)
+        client.study_record = Mock(return_value=THROTTLED)
+        with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now), \
+                patch("zjy.main.random.uniform", return_value=3.0):
+            with other._pace.turn(clock):
+                other._send({"sourceId": "x"})
+        self.assertGreater(handler._pace.stretch, 1.0)
+
+    def test_unknown_study_write_response_is_never_resent(self):
+        for outcome in (None, {}, requests.Timeout("slow")):
+            with self.subTest(outcome=outcome):
+                site = FakeSite({0: [leaf(1, "img")]})
+                if isinstance(outcome, Exception):
+                    site.study_record = Mock(side_effect=outcome)
+                else:
+                    site.study_record = Mock(return_value=outcome)
+                with patch("zjy.main.random.uniform", return_value=0):
+                    handler = ZjyHandler(client=site, course_rows=[COURSE], max_workers=1)
+                self.assertEqual(site.study_record.call_count, 1)
+                self.assertFalse(handler._course_processed)
 
     @patch("zjy.api.requests.get")
     def test_pptx_pages_reads_only_the_directory_from_the_file_server(self, get):

@@ -33,10 +33,13 @@ function tally(chapters) {
 
 // The last request for each course owns the result. Removing it also retires in-flight reads.
 const unitReads = new Map();
+const syncOwner = () => `${session.mode}:${session.user?.id || "local"}`;
 let unitsOwner;
 function syncUnitsOwner() {
-  const owner = `${session.mode}:${session.user?.id || "local"}`;
+  const owner = syncOwner();
   if (unitsOwner !== undefined && owner !== unitsOwner) {
+    cancelSync();
+    syncError = null;
     state.units = {};
     unitReads.clear();
   }
@@ -45,6 +48,8 @@ function syncUnitsOwner() {
 
 function forgetUnits(pid, cid) {
   const matches = (k) => cid ? k === key(pid, cid) : k.startsWith(`${pid}:`);
+  if (syncRun && matches(syncRun.k)) cancelSync();
+  if (syncError && matches(syncError.k)) syncError = null;
   for (const k of Object.keys(state.units)) if (matches(k)) delete state.units[k];
   for (const k of unitReads.keys()) if (matches(k)) unitReads.delete(k);
 }
@@ -87,34 +92,94 @@ function markLive(k) {
   }
 }
 
-async function loadUnits(pid, cid, force = false) {
+async function loadUnits(pid, cid, force = false, signal) {
   syncUnitsOwner();
   const k = key(pid, cid);
   if (!force && (state.units[k] || unitReads.has(k))) return;
+  // Manual refresh during a sync uses the same single-flight request and resets its timer.
+  if (force && !signal && syncRun?.k === k) return runUnitsSync(syncRun);
   const request = { force };
   unitReads.set(k, request);
   if (force) repaint();
   try {
-    const read = await api(`/api/platforms/${pid}/units?course=${encodeURIComponent(cid)}${force ? "&fresh=1" : ""}`);
+    const read = await api(`/api/platforms/${pid}/units?course=${encodeURIComponent(cid)}${force ? "&fresh=1" : ""}`, { signal });
     syncUnitsOwner();
-    if (unitReads.get(k) !== request) return;
+    if (unitReads.get(k) !== request || signal?.aborted) return;
     const course = (state.courses[pid] || []).find((c) => c.id === cid);
     state.units[k] = { chapters: read.chapters, bare: course?.kind === "zjy" };
     markLive(k);
     // A locked chapter has an unknown number of task points. Clear an older percentage too.
     if (course && "progress" in read) course.progress = read.progress;
+    if (syncError?.k === k) syncError = null;
     return true;
   } catch (error) {
     syncUnitsOwner();
-    if (unitReads.get(k) !== request) return;
+    if (unitReads.get(k) !== request || signal?.aborted || error?.name === "AbortError") return;
+    if (signal) syncError = { k, owner: syncOwner(), text: error.message || "刷新目录失败，请重试" };
     if (!state.units[k]?.chapters) state.units[k] = { error: error.message };
-    else if (force) toast(error.message || "刷新目录失败，请重试");
+    else if (force && !signal) toast(error.message || "刷新目录失败，请重试");
   } finally {
     if (unitReads.get(k) === request) {
       unitReads.delete(k);
       repaint();
     }
   }
+}
+
+/* Progress sync for 智慧树翻转课: the person studies on 智慧树; we only re-read the read-only catalog. */
+const SYNC_INTERVAL = 60000;
+let syncRun = null;    // { k, pid, cid, hash, owner, timer, controller }
+let syncError = null;  // { k, owner, text }
+const hasUnfinishedVideos = (chapters) =>
+  !!chapters?.some((ch) => ch.units.some((u) => u.kind === "video" && u.state !== "done"));
+
+const syncContextOk = (run) => location.hash === run.hash && run.owner === syncOwner()
+  && !document.body.classList.contains("signed-out");
+
+function cancelSync() {
+  if (!syncRun) return;
+  clearTimeout(syncRun.timer);
+  syncRun.controller?.abort();
+  window.removeEventListener("hashchange", stopUnitsSync);
+  syncRun = null;
+}
+function stopUnitsSync() {
+  cancelSync();
+  repaint();
+}
+async function runUnitsSync(run) {
+  if (syncRun !== run || run.controller) return;
+  if (!syncContextOk(run)) { stopUnitsSync(); return; }
+  clearTimeout(run.timer);
+  const controller = new AbortController();
+  run.controller = controller;
+  // Reuses loadUnits(force=true) -> fresh=1: a read-only catalog read, never a write or a study job.
+  const ok = await loadUnits(run.pid, run.cid, true, controller.signal);
+  if (syncRun !== run) return;
+  run.controller = null;
+  if (!ok || !syncContextOk(run) || !hasUnfinishedVideos(unitsOf(run.k))) {
+    stopUnitsSync();
+    return;
+  }
+  run.timer = setTimeout(() => runUnitsSync(run), SYNC_INTERVAL);
+}
+function toggleUnitsSync(pid, cid) {
+  const k = key(pid, cid);
+  if (syncRun?.k === k) return stopUnitsSync();
+  cancelSync();
+  if (pid !== "zhs" || !cid.startsWith("hike-") || unitReads.has(k) || !hasUnfinishedVideos(unitsOf(k))) return;
+  syncError = null;
+  const run = { k, pid, cid, hash: location.hash, owner: syncOwner(), timer: 0, controller: null };
+  syncRun = run;
+  window.addEventListener("hashchange", stopUnitsSync);
+  runUnitsSync(run);
+}
+function unitsSyncState(k) {
+  if (syncRun && (syncRun.owner !== syncOwner() || location.hash !== syncRun.hash)) cancelSync();
+  return {
+    active: syncRun?.k === k,
+    error: syncError?.k === k && syncError.owner === syncOwner() ? syncError.text : "",
+  };
 }
 
 const TOUCH = matchMedia("(hover: none)").matches;
@@ -135,4 +200,4 @@ document.addEventListener("mouseover", (event) => {
   tip.classList.add("show");
 });
 
-export { TOUCH, findUnit, forgetUnits, gridHtml, loadUnits, markLive, refreshingUnits, tally, unitsOf };
+export { TOUCH, findUnit, forgetUnits, gridHtml, hasUnfinishedVideos, loadUnits, markLive, refreshingUnits, stopUnitsSync, tally, toggleUnitsSync, unitsOf, unitsSyncState };

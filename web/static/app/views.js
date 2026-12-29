@@ -76,7 +76,7 @@ const VIEWS = {
       const open = (state.papers[key(p.id, c.id)] || []).filter((x) => x.available && !x.done && !x.redo && x.status !== "读取失败").length;
       // What is running and what is left to answer are separate facts: show both, never one hiding the other.
       const status = job ? `<span class="live">${WAIT_WORD[job.state] || LIVE_WORD[job.title] || "进行中"}</span>`
-        : last?.state === "waiting" ? '<span class="live waiting">等你操作</span>' : "";
+        : ["waiting", "partial"].includes(last?.state) ? `<span class="live waiting">${STATE_WORD[last.state]}</span>` : "";
       // The history keeps only the latest jobs; lastRun remembers every course.
       const ran = last ? last.ended || last.started : state.lastRun?.[key(p.id, c.id)];
       const papers = open ? `<span class="todo">${open} 份未作答</span>` : state.paperErrors[key(p.id, c.id)] ? "试卷没读到" : "";

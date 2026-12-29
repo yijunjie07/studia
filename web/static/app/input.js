@@ -3,7 +3,7 @@ import { $, COLOR, ICON, esc, ring } from "./base.js";
 import { courseOf, focusedJob, go, key, platformOf, session, state, toggleTheme } from "./api.js";
 import { closeMe, closePlat, homeOf, openPlat, platKey, renderSidebar, switchPlatform } from "./sidebar.js";
 import { page } from "./motion.js";
-import { loadUnits } from "./units.js";
+import { loadUnits, stopUnitsSync, toggleUnitsSync } from "./units.js";
 import { closeJobMenu, jobAct, jobMenu, openJobMenu } from "./board.js";
 import { STAMP, loadEarned, loadPapers } from "./course.js";
 import { closeSheet, openSheet, renderFocus, renderPlayer, sheet } from "./player.js";
@@ -56,7 +56,7 @@ function pageClick(event) {
   const platBtn = t.closest("[data-plat-switch]");
   if (platBtn) { if (state.platOpen) closePlat(); else openPlat(); return; }
   if (t.closest("[data-me]")) { if (state.meOpen) closeMe(); else { state.meOpen = true; renderSidebar(); } return; }
-  if (t.closest("[data-signout]")) { signOut(); return; }
+  if (t.closest("[data-signout]")) { stopUnitsSync(); signOut(); return; }
   const target = t.closest("[data-go]"); if (target) { closeSheet(); go(target.dataset.go); }
   if (t.closest("[data-find]")) openFinder();
   if (t.closest("[data-toggle-theme]")) toggleTheme();
@@ -98,6 +98,8 @@ function pageClick(event) {
       if (p?.features.answer && c && c.features?.answer !== false) loadPapers(p, c, true);
     });
   }
+  const unitsSync = t.closest("[data-units-sync]");
+  if (unitsSync) { const [pid, ...rest] = unitsSync.dataset.unitsSync.split(":"); toggleUnitsSync(pid, rest.join(":")); }
   const retry = t.closest("[data-units-retry]");
   if (retry) { const [pid, ...rest] = retry.dataset.unitsRetry.split(":"); delete state.units[retry.dataset.unitsRetry]; loadUnits(pid, rest.join(":")); repaint(); }
 }

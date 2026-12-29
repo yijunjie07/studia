@@ -772,6 +772,7 @@ class Studia:
             len(papers), "、".join(papers[:5]), " 等" if len(papers) > 5 else ""
         )) if papers else ""
         started_logged = False
+        attempt_start = 0
         non_adaptation_error = False
         protocol_error = None
         try:
@@ -780,6 +781,9 @@ class Studia:
                 if not started_logged:
                     logger.info("任务开始 · %s · 课程「%s」（%s）· %s%s", pname, course_name, course_id, title, paper_note)
                     started_logged = True
+                else:
+                    # Resuming reads the course again. Only that last pass can say what still needs a person.
+                    attempt_start = len(job.get("findings") or ())
                 try:
                     summary = target() or "已完成"
                 except KeyboardInterrupt:
@@ -791,6 +795,13 @@ class Studia:
                     break
             if job["cancel"].is_set():
                 state, summary = "stopped", "已停止"
+            elif job.get("kind") == "study" and not job.get("replay_of"):
+                latest = (job.get("findings") or ())[attempt_start:]
+                pending = _manual_study_units(latest, job.get("unit_marks") or {})
+                if pending:
+                    state = "partial"
+                    summary = "%d 项需人工处理，请在%s查看「%s」%s" % (
+                        len(pending), pname, pending[0], "等内容" if len(pending) > 1 else "")
         except KeyboardInterrupt:
             state, summary = "stopped", "已停止"
         except (CaptchaRequired, CxCaptchaRequired, StudyTimeLimit, NeedsRetry) as exc:
@@ -1385,6 +1396,25 @@ def _new_job(kind, title, pid, course_id, course_name, **extra):
             "started": time.time(), "ended": None, "lines": [], "progress": {}, "resumes": 0, "findings": [], **extra}
 
 
+def _manual_study_units(findings, marks):
+    """Only flagged, unresolved tasks need attention. Normal skips include previously completed work."""
+    pending = []
+    for item in findings:
+        if not isinstance(item, dict) or item.get("code") not in ("unknown_type", "skipped_unit", "unverified_unit"):
+            continue
+        # MOOC and 职教云 record an unfamiliar type before trying their fallback. Match by ID, since
+        # different resources in the course may have the same name.
+        evidence = item.get("evidence")
+        unit = evidence.get("unit") if isinstance(evidence, dict) else None
+        if item["code"] == "unknown_type" and isinstance(unit, dict) and unit.get("parser") in ("mooc.unit", "zjy.unit"):
+            data = unit.get("data")
+            source_id = data.get("id") if isinstance(data, dict) else None
+            if source_id is not None and marks.get(str(source_id)) == "done":
+                continue
+        pending.append(item.get("name") or "未命名任务")
+    return pending
+
+
 def _replay_outcome(job, state, summary, findings):
     """How a finished 回放 went, for its report: (ok, one plain sentence), or None when it was stopped. It got
     through when every kept paper was handed in (every kept unit handled) and the code found nothing it couldn't
@@ -1442,6 +1472,7 @@ ROUTES = [
     ("GET", r"/api/platforms/(\w+)/exam-location", lambda app, m, q, b: app.exam_entry.location_status(m[1], (q.get("course") or [""])[0], (q.get("task") or [""])[0])),
     ("POST", r"/api/platforms/(\w+)/exam-location", lambda app, m, q, b: app.exam_entry.location_qr(m[1], b)),
     ("GET", r"/api/platforms/(\w+)/tasks", lambda app, m, q, b: app.courses.tasks(m[1], (q.get("course") or [""])[0], (q.get("fresh") or [""])[0] == "1")),
+    ("POST", r"/api/platforms/cx/homework-(preview|save|submit)", lambda app, m, q, b: app.courses.homework(m[1], b)),
     ("GET", r"/api/jobs", lambda app, m, q, b: app.jobs_state()),
     ("POST", r"/api/jobs", lambda app, m, q, b: app.start_job(b)),
     ("POST", r"/api/jobs/stop", lambda app, m, q, b: app.stop_job((b or {}).get("id"))),

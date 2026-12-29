@@ -245,7 +245,7 @@ function setPage(html) {
 
 const LABEL = { study: "自动学习", review: "每日复习", answer: "AI 答题", qa: "问答区答题", ask: "问答区提问" };
 const TYPE_OF = Object.fromEntries(Object.entries(LABEL).map(([k, v]) => [v, k]));
-const STATE_WORD = { done: "完成", error: "失败", waiting: "等你操作", stopped: "已停止", running: "进行中", queued: "排队中", paused: "已暂停" };
+const STATE_WORD = { done: "完成", partial: "部分完成", error: "失败", waiting: "等你操作", stopped: "已停止", running: "进行中", queued: "排队中", paused: "已暂停" };
 
 export {
   EASE_IO, LABEL, STATE_WORD, STILL, TYPE_OF, applySpeed, demoSpeed, filled, moves, page, patch, rise, scanned,

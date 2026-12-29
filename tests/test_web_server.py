@@ -805,6 +805,74 @@ class WebServerTest(unittest.TestCase):
         self.assertIn("请先选择试卷", json.loads(body)["error"])
         self.assertEqual(self.app.jobs_state()["jobs"], [])
 
+    def test_cx_draft_preview_is_on_demand_and_never_becomes_an_answer_task(self):
+        client = _CxCatalogClient(lambda row: [
+            {"id": "101", "name": "练习", "status": "暂存", "preview": True},
+            {"id": "102", "name": "测验", "status": "已提交", "preview": True},
+        ])
+        draft = {"questions": [{"title": "题目", "options": [], "answer": "草稿内容", "note": ""}]}
+        client.homework_preview = Mock(return_value=draft)
+        platform = self._cx_platform(client)
+        _, page = self.request("GET", "/api/platforms/cx/tasks?course=101:202")
+        rows = json.loads(page)["tasks"]
+        self.assertTrue(rows[1]["preview"])
+        self.assertFalse(rows[1]["available"])
+        self.assertFalse(rows[2].get("preview"))
+        client.homework_preview.assert_not_called()
+        route = "/api/platforms/cx/homework-preview"
+        params = {"course": "101:202", "task": "homework-101"}
+        for request, expected in ((dict(params, course="101:203"), 404), (dict(params, course=[]), 400),
+                                  (dict(params, task="work-9"), 400), (dict(params, task="homework-102"), 409),
+                                  (dict(params, task=101), 400), (dict(params, url="other"), 400)):
+            self.assertEqual(self.request("POST", route, body=request)[0], expected)
+        client.homework_preview.assert_not_called()
+        status, body = self.request("POST", route, body=params)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), draft)
+        client.homework_preview.assert_called_once_with(platform.rows[0], "101")
+        self.assertNotIn("草稿内容", repr(platform.cache))
+        self.assertNotIn("homework-101", platform.entries["101:202"])
+        for error, expected in ((CxCaptchaRequired("验证"), 409), (RequestRateLimited("限流"), 503),
+                                (PlatformUnavailable("读取失败"), 502), (AuthenticationExpired("登录过期"), 503)):
+            client.signed_in = Mock(return_value=None)
+            client.homework_preview.side_effect = error
+            self.assertEqual(self.request("POST", route, body=params)[0], expected)
+
+        def switched(*args):
+            platform.client = Mock()
+            return draft
+        client.homework_preview.side_effect = switched
+        status, body = self.request("POST", route, body=params)
+        self.assertEqual(status, 409)
+        self.assertNotIn("草稿内容", str(json.loads(body)))
+
+    def test_manual_homework_routes_require_version_and_separate_confirmation(self):
+        client = _CxCatalogClient(lambda row: [{"id": "101", "name": "练习", "status": "暂存", "preview": True}])
+        platform = self._cx_platform(client)
+        self.request("GET", "/api/platforms/cx/tasks?course=101:202")
+        client.homework_submit = Mock(return_value={"submitted": True})
+        client.homework_save = Mock(return_value={"version": "v2", "questions": []})
+        version = {"course": "101:202", "task": "homework-101", "version": "v1"}
+        save = "/api/platforms/cx/homework-save"
+        submit = "/api/platforms/cx/homework-submit"
+        for data in (version, dict(version, confirmed=1), dict(version, confirmed=True, answers=["A"]),
+                     dict(version, confirmed=True, version=""), dict(version, confirmed=True, token="secret")):
+            self.assertEqual(self.request("POST", submit, body=data)[0], 400)
+        client.homework_submit.assert_not_called()
+        self.assertEqual(self.request("POST", save, body=dict(version, confirmed=True))[0], 400)
+        status, body = self.request("POST", save, body=dict(version, answers=["A"]))
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["version"], "v2")
+        client.homework_save.assert_called_once_with(platform.rows[0], "101", "v1", ["A"])
+        client.homework_submit.assert_not_called()
+        client.homework_submit.side_effect = [ValueError("过期"), {"submitted": True}]
+        self.assertEqual(self.request("POST", submit, body=dict(version, confirmed=True))[0], 409)
+        status, body = self.request("POST", submit, body=dict(version, version="v2", confirmed=True))
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["submitted"])
+        client.homework_submit.assert_called_with(platform.rows[0], "101", "v2", confirmed=True)
+        self.assertNotIn(("homeworks", "101:202"), platform.cache)
+
     def test_cx_client_without_homeworks_still_lists_chapter_quizzes(self):
         platform = self._cx_platform(_CxOldClient())
         status, body = self.request("GET", "/api/platforms/cx/tasks?course=101:202")

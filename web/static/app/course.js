@@ -3,7 +3,7 @@ import { $, ICON, esc, inkOf, store } from "./base.js";
 import { ago, api, blocker, key, runOf, selectedOf, session, state, toast } from "./api.js";
 import { hoursLeft, qaClock, qaLeft, qaSoon, rescanLink } from "./sidebar.js";
 import { LABEL, page, setPage, setQuiet } from "./motion.js";
-import { gridHtml, loadUnits, refreshingUnits, unitsOf } from "./units.js";
+import { forgetUnits, gridHtml, hasUnfinishedVideos, loadUnits, refreshingUnits, unitsOf, unitsSyncState } from "./units.js";
 import { PAPER_TONE, answerRows, cellsHtml, isAnswer, paperWord, questionStates } from "./player.js";
 import { examCode, repaint, startJob } from "./jobs.js";
 
@@ -167,9 +167,173 @@ async function loadEarned(p, c, fresh = false) {
 }
 const STAMP = { 考试: "k", 测验: "c" };
 
+// Draft preview: fetched on click and kept only in this closure and dialog, never in state, logs or storage.
+// Editable only when the server gives a version and every question is single/multiple/judge; otherwise read-only.
+function openHomeworkPreview(c, x) {
+  document.querySelectorAll("dialog.draft_preview").forEach((el) => el.close());
+  const owner = `${session.mode}:${session.user?.id || "local"}`;
+  const dialog = document.createElement("dialog");
+  dialog.className = "modal draft_preview";
+  dialog.setAttribute("aria-labelledby", "draft-preview-title");
+  dialog.innerHTML = `<h3 id="draft-preview-title">预览草稿</h3><p class="modal_paper">${esc(x.name)}</p>
+    <div class="draft_body"><p class="draft_status" role="status">正在读取草稿…</p></div>
+    <p class="form_msg" role="alert"></p>
+    <div class="modal_btns"><span class="grow"></span><button type="button" class="btn" data-cancel>关闭</button></div>`;
+  document.body.appendChild(dialog);
+  let closed = false, busy = "", failed = false, result = null, saved = [], answers = [];
+  const alive = () => !closed && dialog.open && owner === `${session.mode}:${session.user?.id || "local"}`;
+  const cleanup = () => { window.removeEventListener("hashchange", close); dialog.remove(); };
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    if (dialog.open) dialog.close();
+    cleanup();
+  };
+  dialog.addEventListener("close", () => { closed = true; cleanup(); });
+  dialog.addEventListener("cancel", (event) => { event.preventDefault(); close(); });
+  $("[data-cancel]", dialog).onclick = close;
+  window.addEventListener("hashchange", close);
+  dialog.showModal();
+
+  const KINDS = ["single", "multiple", "judge"];
+  const isEditable = (r) => typeof r?.version === "string" && r.version.trim() !== ""
+    && Array.isArray(r.questions) && r.questions.length > 0 && r.questions.every((q) => KINDS.includes(q?.kind));
+  const letterOf = (o) => (String(o).trim().match(/^([A-Z])/) || ["", ""])[1];
+  const normAnswer = (q) => {
+    const a = String(q?.answer ?? "").trim();
+    return q.kind === "multiple" ? [...new Set(a.split(""))].sort().join("") : a;
+  };
+  const dirty = () => answers.some((a, i) => a !== saved[i]);
+
+  const syncActions = () => {
+    if (!result || !isEditable(result)) return;
+    dialog.querySelectorAll("[data-draft-opt]").forEach((el) => { el.disabled = !!busy || failed; });
+    const changed = dirty(), canSubmit = !failed && !changed && answers.every(Boolean);
+    const cleared = answers.some((a, i) => !a && saved[i]);
+    const bar = $(".modal_btns", dialog);
+    bar.innerHTML = `<span class="grow"></span><button type="button" class="btn" data-cancel>关闭</button>
+      <button type="button" class="btn" data-hw-save ${!changed || cleared || busy || failed ? "disabled" : ""}>${busy === "save" ? "暂存中…" : "暂存"}</button>
+      ${canSubmit ? `<button type="button" class="btn primary" data-hw-submit data-confirm="确认交卷" ${busy ? "disabled" : ""}>${busy === "submit" ? "交卷中…" : "交卷"}</button>` : ""}`;
+    $("[data-cancel]", bar).onclick = close;
+    $("[data-hw-save]", bar).onclick = saveDraft;
+    const submitBtn = $("[data-hw-submit]", bar);
+    if (submitBtn) submitBtn.onclick = submitDraft;
+  };
+
+  const paintEditable = () => {
+    $(".draft_body", dialog).innerHTML = result.questions.map((q, i) => {
+      const opts = q.kind === "judge" ? ["对", "错"] : Array.isArray(q.options) ? q.options : [];
+      const type = q.kind === "multiple" ? "checkbox" : "radio";
+      const choices = opts.map((o) => {
+        const letter = q.kind === "judge" ? o : letterOf(o);
+        const on = q.kind === "multiple" ? answers[i].includes(letter) : answers[i] === letter;
+        return `<label class="draft_choice"><input type="${type}" name="draft-q-${i}" value="${esc(letter)}" data-draft-opt="${i}"${on ? " checked" : ""}><span>${esc(o)}</span></label>`;
+      }).join("");
+      return `<div class="draft_q"><p class="draft_qtitle">${esc(q?.title)}</p>
+        <div class="draft_choices">${choices}</div></div>`;
+    }).join("");
+    syncActions();
+  };
+
+  const paintReadonly = (questions) => {
+    $(".draft_body", dialog).innerHTML = questions.length ? questions.map((q) => {
+      const options = Array.isArray(q?.options) ? q.options : [];
+      const answer = String(q?.answer ?? "").trim(), note = String(q?.note ?? "").trim();
+      return `<div class="draft_q"><p class="draft_qtitle">${esc(q?.title)}</p>
+        ${options.length ? `<ul class="draft_opts">${options.map((o) => `<li>${esc(o)}</li>`).join("")}</ul>` : ""}
+        <p class="draft_ans${answer ? "" : " note"}">${answer ? `暂存答案：${esc(q.answer)}` : esc(note || "未暂存答案")}</p></div>`;
+    }).join("") : '<p class="draft_status">没有可预览的题目</p>';
+  };
+
+  dialog.addEventListener("change", (event) => {
+    const input = event.target.closest("[data-draft-opt]");
+    if (!input) return;
+    if (!alive()) { close(); return; }
+    if (!result || busy || failed) return;
+    const i = Number(input.dataset.draftOpt);
+    if (result.questions[i]?.kind === "multiple") {
+      answers[i] = [...dialog.querySelectorAll(`input[data-draft-opt="${i}"]:checked`)].map((el) => el.value).sort().join("");
+    } else {
+      answers[i] = input.value;
+    }
+    $(".form_msg", dialog).textContent = answers.some((a, j) => !a && saved[j]) ? "已暂存的题目请至少保留一个选项" : "";
+    syncActions();
+  });
+
+  // A failed write locks retry until the dialog is closed and reopened to read a fresh version.
+  const writeFailed = (error, fallback) => {
+    busy = "";
+    failed = true;
+    $(".form_msg", dialog).textContent = `${error?.message || fallback}，请关闭后重新预览`;
+    syncActions();
+  };
+
+  async function saveDraft() {
+    if (!alive()) { close(); return; }
+    if (busy || failed || !dirty()) return;
+    busy = "save";
+    $(".form_msg", dialog).textContent = "";
+    syncActions();
+    try {
+      const next = await api("/api/platforms/cx/homework-save", { method: "POST",
+        body: { course: c.id, task: x.id, version: result.version, answers: [...answers] } });
+      if (!alive()) return;
+      if (!isEditable(next)) throw new Error("暂存后返回的草稿无法确认");
+      result = next;
+      answers = result.questions.map(normAnswer);
+      saved = [...answers];
+      busy = "";
+      paintEditable();
+      toast("已暂存");
+    } catch (error) {
+      if (alive()) writeFailed(error, "暂存失败");
+    }
+  }
+
+  async function submitDraft() {
+    if (!alive()) { close(); return; }
+    if (busy || failed || dirty() || !answers.every(Boolean)) return;
+    busy = "submit";
+    $(".form_msg", dialog).textContent = "";
+    syncActions();
+    try {
+      const res = await api("/api/platforms/cx/homework-submit", { method: "POST",
+        body: { course: c.id, task: x.id, version: result.version, confirmed: true } });
+      if (!alive()) return;
+      if (res?.submitted !== true) throw new Error("交卷结果未确认");
+      close();
+      toast("已交卷");
+      loadPapers({ id: "cx" }, c, true, true);
+    } catch (error) {
+      if (alive()) writeFailed(error, "交卷失败");
+    }
+  }
+
+  (async () => {
+    try {
+      const loaded = await api("/api/platforms/cx/homework-preview", { method: "POST", body: { course: c.id, task: x.id } });
+      if (!alive()) { close(); return; }
+      result = loaded;
+      const questions = Array.isArray(loaded?.questions) ? loaded.questions : [];
+      if (isEditable(loaded)) {
+        answers = result.questions.map(normAnswer);
+        saved = [...answers];
+        paintEditable();
+      } else {
+        paintReadonly(questions);
+      }
+    } catch (error) {
+      if (!alive()) { close(); return; }
+      $(".draft_body", dialog).innerHTML = "";
+      $(".form_msg", dialog).textContent = error.message || "读取失败，稍后再试";
+    }
+  })();
+}
+
 function renderCourse(p, c, tab, full = false) {
   tab = courseTab(c, tab);
   const k = key(p.id, c.id);
+  syncPapersOwner();
   const papers = state.papers[k];
   const open = (papers || []).filter((x) => x.available && !x.done).length;
   const answerBlock = blocker(p.id, c.id, "answer");
@@ -200,7 +364,10 @@ function renderCourse(p, c, tab, full = false) {
     </div>`}`;
   let body;
   if (readOnly) {
-    body = `<div class="section"><h2>学习单元</h2><span class="aside">请在智慧树学习</span>${unitsRefresh}</div>${gridHtml(k, true)}`;
+    const sync = unitsSyncState(k);
+    const syncBtn = p.id === "zhs" && hasUnfinishedVideos(unitsOf(k))
+      ? `<button class="link" data-units-sync="${esc(k)}">${sync.active ? "停止同步" : "同步进度"}</button>` : "";
+    body = `<div class="section"><h2>学习单元</h2><span class="aside">请在智慧树学习</span>${syncBtn}${unitsRefresh}</div>${sync.error ? `<p class="form_msg" role="alert">${esc(sync.error)}</p>` : ""}${gridHtml(k, true)}`;
   } else if (tab === "study") {
     body = `<div class="acts">${studyActions(p, c).map(([type, icon, label, text], i) => {
       const lastOf = state.history.find((j) => j.platform === p.id && j.course === c.id && j.title === LABEL[type]);
@@ -228,7 +395,8 @@ function renderCourse(p, c, tab, full = false) {
     const row = (x) => {
       if (x.category === "独立作业") {
         const note = [x.status, x.deadline].filter(Boolean).join(" · ");
-        return `<div class="paper readonly" data-key="${esc(x.id)}"><span class="pname"><b>${esc(x.name)}</b><small>${esc(note)}</small></span></div>`;
+        const preview = p.id === "cx" && x.status === "暂存" && x.preview === true;
+        return `<div class="paper readonly${preview ? " has_preview" : ""}" data-key="${esc(x.id)}"><span class="pname"><b>${esc(x.name)}</b><small>${esc(note)}</small></span>${preview ? `<button type="button" class="link" data-hw-preview="${esc(x.id)}">预览草稿</button>` : ""}</div>`;
       }
       const r = rowOf(x), on = sheet ? Boolean(r) : selected.has(x.id);
       const pill = r ? (r.state === "running" ? `<span class="pq"><span class="cells">${cellsHtml(questionStates(r))}</span><small>${esc(r.stage)}</small></span>`
@@ -311,6 +479,10 @@ function renderCourse(p, c, tab, full = false) {
     selected.has(x.id) ? selected.delete(x.id) : selected.add(x.id);
     renderCourse(p, c, tab);
   }));
+  page.querySelectorAll("[data-hw-preview]").forEach((el) => (el.onclick = () => {
+    const x = papers.find((y) => String(y.id) === el.dataset.hwPreview);
+    if (x) openHomeworkPreview(c, x);
+  }));
   page.querySelectorAll("[data-pick-all]").forEach((el) => (el.onclick = () => {
     const open = papers.filter((x) => x.category === el.dataset.pickAll && x.available), selected = selectedOf(k);
     const all = open.every((x) => selected.has(x.id));
@@ -334,44 +506,84 @@ function renderCourse(p, c, tab, full = false) {
   if (tab === "answer" && canAnswer && !papers && !state.paperErrors[k]) loadPapers(p, c);
 }
 
-const loadingPapers = new Map(), papersAgain = new Map();  // course -> whether that read skips the server's cache
+const loadingPapers = new Map(), papersAgain = new Map();  // course -> in-flight request, and whether another read is queued
+// The last request for each course owns the result. Removing it also retires in-flight reads.
+let papersOwner;
+function syncPapersOwner() {
+  const owner = `${session.mode}:${session.user?.id || "local"}`;
+  if (papersOwner !== undefined && owner !== papersOwner) {
+    document.querySelector?.("dialog.draft_preview")?.close();
+    state.papers = {};
+    state.paperErrors = {};
+    state.paperNotices = {};
+    state.selected = {};
+    loadingPapers.clear();
+    papersAgain.clear();
+  }
+  papersOwner = owner;
+}
+
+// Papers read under an earlier platform login (or logged-out state) belong to that session: retire their reads.
+function forgetPapers(pid, cid) {
+  if (pid === "cx") document.querySelector?.("dialog.draft_preview")?.close();
+  const matches = (k) => cid ? k === key(pid, cid) : k.startsWith(`${pid}:`);
+  for (const cache of [state.papers, state.paperErrors, state.paperNotices, state.selected]) {
+    if (!cache) continue;
+    for (const k of Object.keys(cache)) if (matches(k)) delete cache[k];
+  }
+  for (const k of loadingPapers.keys()) if (matches(k)) loadingPapers.delete(k);
+  for (const k of papersAgain.keys()) if (matches(k)) papersAgain.delete(k);
+}
+
 // again: the list on the page is out of date (a paper was handed in), read it once more even if a read is under way.
 // fresh: past the server's cache too (刷新列表, or coming back after opening an exam on the platform).
 async function loadPapers(p, c, again = false, fresh = false) {
+  syncPapersOwner();
   const k = key(p.id, c.id);
   if (loadingPapers.has(k)) {
     // A fresh read under way already answers a refresh; a handed-in paper needs a read begun after it.
-    if (again || (fresh && !loadingPapers.get(k))) papersAgain.set(k, fresh || papersAgain.get(k) || false);
+    if (again || (fresh && !loadingPapers.get(k).fresh)) papersAgain.set(k, fresh || papersAgain.get(k) || false);
     return;
   }
-  loadingPapers.set(k, fresh);
+  const request = { fresh };
+  loadingPapers.set(k, request);
   if (fresh) repaint();  // 刷新列表 shows it is reading
   try {
     const before = state.papers[k];
     const result = await api(`/api/platforms/${p.id}/tasks?course=${encodeURIComponent(c.id)}${fresh ? "&fresh=1" : ""}`);
+    syncPapersOwner();
+    if (loadingPapers.get(k) !== request) return;
     const papers = result.tasks;
     state.papers[k] = papers;
     if (result.notices?.length) state.paperNotices[k] = result.notices;
     else delete state.paperNotices[k];
     delete state.paperErrors[k];
+    // 学习通 shares chapter cards between papers and units: a fresh paper read drops the old unit cache.
+    // (again=true, fresh=false is also what 刷新目录 chains after loadUnits; leave that fresh grid alone.)
+    if (p.id === "cx" && fresh) forgetUnits(p.id, c.id);
     const selected = selectedOf(k);
     // Starting an exam cannot be undone (its clock runs, an attempt is used): that one is only ever ticked by hand.
     if (!again && !selected.size) papers.filter((x) => x.available && !x.done && !x.start && x.status !== "状态未知" && x.status !== "读取失败").forEach((x) => selected.add(x.id));
     // An exam just opened on the platform is ticked, as it would have been had it been open from the start.
     else if (before) papers.filter((x) => x.available && !x.done && !x.start && before.some((y) => y.id === x.id && !y.available)).forEach((x) => selected.add(x.id));
   } catch (error) {
+    syncPapersOwner();
+    if (loadingPapers.get(k) !== request) return;
     // A failed read is not an empty course: keep it unloaded so a retry or the next login reads it again.
     // A failed reread keeps the list already shown.
     if (!again || !state.papers[k]) state.paperErrors[k] = error.message;
     else if (fresh) toast(error.message);
   } finally {
-    loadingPapers.delete(k);
-    if (papersAgain.has(k)) { const f = papersAgain.get(k); papersAgain.delete(k); loadPapers(p, c, true, f); }
+    if (loadingPapers.get(k) === request) {
+      loadingPapers.delete(k);
+      if (papersAgain.has(k)) { const f = papersAgain.get(k); papersAgain.delete(k); loadPapers(p, c, true, f); }
+      repaint();
+    }
   }
-  repaint();
 }
 // The papers changed on the platform: drop the list, and a read already under way (begun before) runs again.
 function stalePapers(pid, cid) {
+  syncPapersOwner();
   const k = key(pid, cid);
   delete state.papers[k];
   delete state.paperNotices[k];
@@ -394,6 +606,6 @@ function rereadPapers(pid, cid) {
 }
 
 export {
-  STAMP, courseTab, coverHtml, earnedErrors, earnedRetry, loadEarned, loadPapers, loadingEarned, renderCourse,
+  STAMP, courseTab, coverHtml, earnedErrors, earnedRetry, forgetPapers, loadEarned, loadPapers, loadingEarned, renderCourse,
   rereadPapers, stalePapers, studyActions,
 };

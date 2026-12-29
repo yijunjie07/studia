@@ -28,7 +28,7 @@
 - **学习记录**：`POST /spoc/studyRecord`，请求体 `{"param": …}`。`param` 是记录 JSON 经 AES-128-ECB + PKCS7 + Base64，密钥取令牌 MD5 的前 16 位；Base64 里的 `+` 要写成 `%2B`，否则答「参数解析失败」。
   - 进度按 `actualNum / totalNum` 算；学习时长每次上报最多计 5 秒。
   - 知识点讲解按附件逐个上报，多带 `resourceId` 和 `resourceTotalNum`。
-  - 同一登录下的课程共用写入间隔。收到业务码 500「操作过于频繁，请稍等1分钟后再试」时，按提示等待后回查课件，已完成就跳过，否则只补发被明确拒绝的那一步一次。再次受限时停止任务。等待时可以暂停或停止。
+  - 同一登录下的课程共用写入间隔和限流冷却。收到明确限流（HTTP 429 带有效 `Retry-After`／明确秒数，或业务码 500「操作过于频繁，请稍等1分钟后再试」）时，按提示冷却并动态放慢后续写入间隔，正常响应连续几次后逐步恢复；不增加并发。冷却结束后回查课件，已完成就跳过，否则只补发被明确拒绝的那一步一次。再次受限、限流后进度不明或短期反复限流时停止任务；响应不明确（断网、超时、非 200、格式不对）不重发。等待时可以暂停或停止。
 - **时长和页数**：优先用课件字段，再读 `https://urc.icve.com.cn/stage-api/{url}/status` 的 `args.duration`、`args.page_count`。若 PPTX 仍无页数，只从 `file.icve.com.cn` 的 `ossOriUrl` 读文件尾部（最多 1 MiB），用 ZIP 目录统计 `ppt/slides/slide数字.xml`，不解压、不带登录信息。仍读不到就报错，不猜。
 - **作业取卷**：`GET /spoc/exam/paper`（`id`、`classId`、`groupId`、`device=1`），直接返回试卷对象。随机出题（`questionSettingMethod=2`）取卷用 `/spoc/exam/info` 的 `groupId`，交卷优先用本次取卷返回的 `groupId`，不能拿 `classGroupId` 代替。
 - **作业交卷**：`POST /spoc/exam/record`，请求体是 `btoa(encodeURIComponent(JSON))`，题号从 0 起。2026-12-27 对照官网 `/study/v2/` 的 `b775` 和 `/spocjobTest`（`chunk-ed2f8f7e`）：带 `log-equipment: 3`，`device` 和选项 `SortOrder` 是字符串，`userId`、`updateBy`、`updateTime` 留空。作答记录由平台在交卷时生成，本地临时 ID 不发出去，交卷后按唯一新增的已交记录确认。

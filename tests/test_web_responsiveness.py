@@ -59,6 +59,8 @@ class Fixture(SimpleHTTPRequestHandler):
         if path == "/api/platforms/mooc/courses":
             self.server.course_requested.set()
             self.server.release_courses.wait(10)
+        if path == "/api/platforms/cx/tasks":
+            self.server.task_gets.append(self.path)
         if path.endswith("/units") and self.server.units_handler is not None:
             status, data = self.server.units_handler(self.path)
             self.send_response(status)
@@ -82,6 +84,8 @@ class Fixture(SimpleHTTPRequestHandler):
                     "/api/platforms/mooc/courses": {"courses": []},
                     "/api/platforms/zhs/courses": {"courses": self.server.zhs_courses},
                     "/api/platforms/cx/courses": {"courses": self.server.cx_courses},
+                    "/api/platforms/cx/tasks": {"tasks": self.server.cx_tasks},
+                    "/api/platforms/zhs/tasks": {"tasks": self.server.zhs_tasks},
                     "/api/platforms/zhs/qa": {"posts": [], "room": {"ask": 1, "answer": 1, "posted": {}}, "peers": False},
                     "/api/platforms/zhs/units": {"chapters": []}}.get(path, {})
         body = json.dumps(data).encode()
@@ -92,6 +96,33 @@ class Fixture(SimpleHTTPRequestHandler):
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the browser may navigate away while the delayed request is pending
+
+    def do_POST(self):
+        path = urlsplit(self.path).path
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        body = json.loads(raw.decode() or "{}")
+        if path == "/api/platforms/cx/homework-preview":
+            self.server.preview_bodies.append(body)
+            self.server.preview_types.append(self.headers.get("Content-Type"))
+            status, data = self.server.preview_handler(body) if self.server.preview_handler else (200, {"questions": []})
+        elif path == "/api/platforms/cx/homework-save":
+            self.server.save_bodies.append(body)
+            status, data = self.server.save_handler(body) if self.server.save_handler else (503, {"error": "未配置暂存"})
+        elif path == "/api/platforms/cx/homework-submit":
+            self.server.submit_bodies.append(body)
+            status, data = self.server.submit_handler(body) if self.server.submit_handler else (503, {"error": "未配置交卷"})
+        else:
+            status, data = 404, {"error": "未找到接口"}
+        payload = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 class WebResponsivenessTests(unittest.TestCase):
@@ -118,6 +149,16 @@ class WebResponsivenessTests(unittest.TestCase):
         self.server.score_requests = 0
         self.server.zhs_courses = [COURSE]
         self.server.cx_courses = []
+        self.server.cx_tasks = []
+        self.server.zhs_tasks = []
+        self.server.preview_handler = None
+        self.server.preview_bodies = []
+        self.server.preview_types = []
+        self.server.save_handler = None
+        self.server.save_bodies = []
+        self.server.submit_handler = None
+        self.server.submit_bodies = []
+        self.server.task_gets = []
         self.server.platforms = PLATFORMS
         self.server.auth_user = {"id": "a1", "username": "admin", "role": "admin"}
         self.server.units_handler = None
@@ -222,6 +263,18 @@ class WebResponsivenessTests(unittest.TestCase):
         self.server.events.put({"type": "site_jobs", "count": 0})
         self.page.wait_for_function('() => !document.querySelector(\'.nav .nav_item[data-go="#/jobs"] .live\')', timeout=3000)
         self.assertEqual(mobile_badge.count(), 0)
+
+    def test_partial_study_shows_manual_work_without_a_verification_retry(self):
+        self.server.release_courses.set()
+        self.server.events = queue.Queue()
+        self.page.goto(self.base + "#/jobs", wait_until="domcontentloaded")
+        self.server.events.put({"type": "job", "id": "j1", "kind": "study", "title": "自动学习",
+                                "course": "shared-1", "course_name": "课程", "platform": "zhs",
+                                "state": "partial", "summary": "1 项需人工处理", "started": 1, "ended": 2})
+        row = self.page.locator('[data-history="0"]')
+        row.locator(".state.partial", has_text="部分完成").wait_for(timeout=3000)
+        self.assertIn("需人工处理", row.text_content())
+        self.assertEqual(row.locator("[data-retry]").count(), 0)
 
     def test_qa_clock_renders_dial_and_ticks_live(self):
         self.page.goto("http://127.0.0.1:%d/?mock#/course/zhs/shared-1/qa" % self.server.server_port,
@@ -676,6 +729,581 @@ class WebResponsivenessTests(unittest.TestCase):
             "import('/app/api.js').then((m) => m.state.courses.cx.find((c) => c.id === 'cx-1').progress)"
         )
         self.assertEqual(progress, 66)
+
+    def test_cx_homework_draft_preview_is_readonly_escaped_and_adaptive(self):
+        self.server.release_courses.set()
+        self.server.admin = True
+        self.server.platforms = [CX_PLATFORM, {"id": "zhs", "name": "智慧树", "short": "智慧树", "login": "qr",
+                                              "logged_in": True, "features": {"answer": True}}]
+        self.server.cx_courses = [dict(CX_COURSE, features={"answer": True, "study": True})]
+        self.server.zhs_courses = [{"id": "zhs-hw", "name": "智慧树课程", "kind": "shared", "progress": 0,
+                                    "features": {"answer": True, "qa": False}}]
+        staged = {"id": "homework-123", "name": "第二次<独立>作业", "category": "独立作业", "status": "暂存",
+                  "preview": True, "available": False, "done": False}
+        self.server.cx_tasks = [
+            staged,
+            {"id": "homework-124", "name": "未开放预览", "category": "独立作业", "status": "暂存", "preview": False,
+             "available": False, "done": False},
+            {"id": "homework-125", "name": "已提交作业", "category": "独立作业", "status": "已提交", "preview": True,
+             "available": False, "done": True},
+            {"id": "work-1", "name": "章节测验草稿", "category": "章节测验", "status": "暂存", "preview": True,
+             "available": False, "done": False},
+        ]
+        self.server.zhs_tasks = [dict(staged, id="homework-zhs")]
+        reply = {"questions": [
+            {"title": "1. 下面哪个是<script>window.__xss=1</script>正确的？", "options": ["A. <b>甲</b>", "B. 乙"],
+             "answer": "B", "note": "答对可得分"},
+            {"title": "2. 简述过程", "options": ["要点一", "要点二"], "answer": "", "note": "主观题请到学习通查看"},
+        ]}
+        self.server.preview_handler = lambda body: (200, reply)
+        errors = []
+        self.page.on("pageerror", lambda err: errors.append(str(err)))
+
+        self.page.goto(self.base + "#/course/cx/cx-1/answer", wait_until="domcontentloaded")
+        self.page.locator('[data-hw-preview="homework-123"]').wait_for(timeout=3000)
+        self.assertEqual(self.page.locator("[data-hw-preview]").count(), 1)
+        self.assertEqual(self.page.locator("[data-hw-preview]").text_content().strip(), "预览草稿")
+        self.assertTrue(self.page.locator('[data-hw-preview="homework-123"]').evaluate("el => el.classList.contains('link')"))
+        self.assertEqual(self.server.preview_bodies, [])
+
+        self.page.locator('[data-hw-preview="homework-123"]').click()
+        dialog = self.page.locator("dialog.modal.draft_preview[open]")
+        dialog.wait_for(timeout=3000)
+        self.page.locator(".draft_q").nth(1).wait_for(timeout=3000)
+        self.assertEqual(self.server.preview_bodies, [{"course": "cx-1", "task": "homework-123"}])
+        self.assertEqual(self.server.preview_types, ["application/json"])
+        self.assertIn("第二次<独立>作业", dialog.text_content())
+        self.assertIn("1. 下面哪个是<script>window.__xss=1</script>正确的？", dialog.locator(".draft_qtitle").nth(0).text_content())
+        self.assertEqual(dialog.locator(".draft_opts li").all_text_contents()[:2], ["A. <b>甲</b>", "B. 乙"])
+        self.assertEqual(dialog.locator(".draft_ans").nth(0).text_content(), "暂存答案：B")
+        self.assertIn("主观题请到学习通查看", dialog.locator(".draft_ans.note").text_content())
+        self.assertEqual(dialog.locator("script").count(), 0)
+        self.assertIsNone(self.page.evaluate("() => window.__xss"))
+        self.assertEqual(self.page.locator('button.paper[data-paper="homework-123"]').count(), 0)
+
+        # Answers stay out of browser storage and global state; no answer job or selection starts.
+        stored = self.page.evaluate("() => JSON.stringify(localStorage) + JSON.stringify(sessionStorage)")
+        self.assertNotIn("主观题请到学习通查看", stored)
+        selected = self.page.evaluate("import('/app/api.js').then((m) => [...m.selectedOf('cx:cx-1')])")
+        self.assertEqual(selected, [])
+        self.assertEqual(self.page.evaluate("import('/app/api.js').then((m) => m.state.jobs.length)"), 0)
+
+        for theme in ("", "night"):
+            self.page.evaluate("(t) => { document.documentElement.dataset.theme = t; }", theme)
+            self.assertGreaterEqual(self._contrast_ratio(".draft_qtitle"), 4.5)
+            self.assertGreaterEqual(self._contrast_ratio(".draft_ans"), 4.5)
+            self.assertGreaterEqual(self._contrast_ratio(".draft_ans.note"), 4.5)
+
+        self.page.set_viewport_size({"width": 360, "height": 780})
+        self.page.wait_for_timeout(300)
+        box = dialog.bounding_box()
+        self.assertGreaterEqual(box["x"], 0)
+        self.assertLessEqual(box["x"] + box["width"], 361)
+        self.assertLessEqual(self.page.evaluate("() => document.documentElement.scrollWidth"), 360)
+
+        dialog.locator("[data-cancel]").click()
+        self.page.wait_for_function("() => !document.querySelector('dialog.draft_preview')", timeout=3000)
+        self.assertNotIn("主观题请到学习通查看", self.page.content())
+
+        # Non-cx courses never offer the preview button even for the same task shape.
+        self.page.goto(self.base + "#/course/zhs/zhs-hw/answer", wait_until="domcontentloaded")
+        self.page.get_by_text("第二次<独立>作业").wait_for(timeout=3000)
+        self.assertEqual(self.page.locator("[data-hw-preview]").count(), 0)
+        self.assertEqual(errors, [])
+
+    def test_cx_homework_draft_preview_handles_loading_errors_and_stale_contexts(self):
+        self.server.release_courses.set()
+        self.server.admin = True
+        self.server.platforms = [CX_PLATFORM]
+        self.server.cx_courses = [dict(CX_COURSE, features={"answer": True, "study": True})]
+        self.server.cx_tasks = [{"id": "homework-123", "name": "实践作业", "category": "独立作业", "status": "暂存",
+                                 "preview": True, "available": False, "done": False}]
+        self.page.goto(self.base + "#/course/cx/cx-1/answer", wait_until="domcontentloaded")
+        button = self.page.locator('[data-hw-preview="homework-123"]')
+        button.wait_for(timeout=3000)
+        errors = []
+        self.page.on("pageerror", lambda err: errors.append(str(err)))
+
+        # Close during loading: a late response must not write into the page or storage.
+        gate1, started1 = self._gate(), threading.Event()
+
+        def slow_one(body):
+            started1.set()
+            gate1.wait(10)
+            return 200, {"questions": [{"title": "1. 旧草稿", "options": [], "answer": "LATE_ANSWER_ONE", "note": ""}]}
+
+        self.server.preview_handler = slow_one
+        button.click()
+        dialog = self.page.locator("dialog.modal.draft_preview[open]")
+        dialog.wait_for(timeout=3000)
+        self.assertTrue(started1.wait(3))
+        self.assertIn("正在读取", dialog.text_content())
+        dialog.locator("[data-cancel]").click()
+        self.page.wait_for_function("() => !document.querySelector('dialog.draft_preview')", timeout=3000)
+        gate1.set()
+        self.page.wait_for_timeout(400)
+        self.assertNotIn("LATE_ANSWER_ONE", self.page.content())
+
+        # Server error shows inside the dialog; a fresh click can succeed and Escape closes it.
+        fail_once = [True]
+
+        def flaky(body):
+            if fail_once[0]:
+                fail_once[0] = False
+                return 503, {"error": "草稿读取失败，稍后再试"}
+            return 200, {"questions": [{"title": "1. 重试成功", "options": ["A. 对"], "answer": "A", "note": ""}]}
+
+        self.server.preview_handler = flaky
+        button.click()
+        self.page.locator("dialog.draft_preview .form_msg", has_text="草稿读取失败").wait_for(timeout=3000)
+        self.page.locator("dialog.draft_preview [data-cancel]").click()
+        self.page.wait_for_function("() => !document.querySelector('dialog.draft_preview')", timeout=3000)
+        button.click()
+        self.page.locator("dialog.draft_preview .draft_q", has_text="重试成功").wait_for(timeout=3000)
+        self.page.keyboard.press("Escape")
+        self.page.wait_for_function("() => !document.querySelector('dialog.draft_preview')", timeout=3000)
+
+        # Route switch closes the modal and drops the pending response.
+        gate2, started2 = self._gate(), threading.Event()
+
+        def slow_route(body):
+            started2.set()
+            gate2.wait(10)
+            return 200, {"questions": [{"title": "1. 路由外", "options": [], "answer": "LATE_ROUTE_ANSWER", "note": ""}]}
+
+        self.server.preview_handler = slow_route
+        button.click()
+        self.assertTrue(started2.wait(3))
+        dialog.wait_for(timeout=3000)
+        self.page.evaluate("location.hash = '#/settings/account'")
+        self.page.get_by_role("heading", name="设置").wait_for(timeout=3000)
+        self.page.wait_for_function("() => !document.querySelector('dialog.draft_preview')", timeout=3000)
+        gate2.set()
+        self.page.wait_for_timeout(400)
+        self.assertNotIn("LATE_ROUTE_ANSWER", self.page.content())
+
+        # Switching accounts while a read is pending must never show the previous user's draft.
+        self.page.goto(self.base + "#/course/cx/cx-1/answer", wait_until="domcontentloaded")
+        button = self.page.locator('[data-hw-preview="homework-123"]')
+        button.wait_for(timeout=3000)
+        gate3, started3 = self._gate(), threading.Event()
+
+        def slow_user(body):
+            started3.set()
+            gate3.wait(10)
+            return 200, {"questions": [{"title": "1. 账号A", "options": [], "answer": "ACCOUNT_A_SECRET", "note": ""}]}
+
+        self.server.preview_handler = slow_user
+        button.click()
+        self.assertTrue(started3.wait(3))
+        dialog.wait_for(timeout=3000)
+        self.server.auth_user = {"id": "b2", "username": "second", "role": "member"}
+        self.page.evaluate("import('/app/router.js').then((m) => m.loadMe())")
+        self.assertEqual(self.page.evaluate("import('/app/api.js').then((m) => m.session.user.id)"), "b2")
+        gate3.set()
+        self.page.wait_for_function("() => !document.querySelector('dialog.draft_preview[open]')", timeout=3000)
+        self.page.wait_for_timeout(300)
+        self.assertNotIn("ACCOUNT_A_SECRET", self.page.content())
+        self.assertNotIn("ACCOUNT_A_SECRET", self.page.evaluate("() => JSON.stringify(localStorage)"))
+        self.assertEqual(errors, [])
+
+    def test_cx_homework_draft_manual_edit_save_and_confirm_submit(self):
+        self.server.release_courses.set()
+        self.server.admin = True
+        self.server.platforms = [CX_PLATFORM]
+        self.server.cx_courses = [dict(CX_COURSE, features={"answer": True, "study": True})]
+        self.server.cx_tasks = [{"id": "homework-123", "name": "章节作业", "category": "独立作业", "status": "暂存",
+                                 "preview": True, "available": False, "done": False}]
+
+        def preview(version, multi="AC", single="B", judge="对"):
+            return {"version": version, "questions": [
+                {"kind": "multiple", "title": "多选题", "options": ["C. 四", "A. 二", "B. 一"], "answer": multi, "note": ""},
+                {"kind": "single", "title": "单选题", "options": ["B. 乙", "A. 甲"], "answer": single, "note": ""},
+                {"kind": "judge", "title": "判断题", "options": [], "answer": judge, "note": ""},
+            ]}
+
+        self.server.preview_handler = lambda body: (200, preview("draft-ver-1"))
+        errors = []
+        self.page.on("pageerror", lambda err: errors.append(str(err)))
+        self.page.goto(self.base + "#/course/cx/cx-1/answer", wait_until="domcontentloaded")
+        button = self.page.locator('[data-hw-preview="homework-123"]')
+        button.wait_for(timeout=3000)
+        button.click()
+        dialog = self.page.locator("dialog.modal.draft_preview[open]")
+        dialog.locator("input[type='checkbox']").nth(0).wait_for(timeout=3000)
+
+        boxes = dialog.locator("input[type='checkbox']")
+        self.assertEqual([boxes.nth(i).get_attribute("value") for i in range(3)], ["C", "A", "B"])
+        self.assertTrue(boxes.nth(0).is_checked() and boxes.nth(1).is_checked() and not boxes.nth(2).is_checked())
+        save = dialog.locator("[data-hw-save]")
+        submit = dialog.locator("[data-hw-submit]")
+        self.assertTrue(save.is_disabled())
+        self.assertTrue(submit.is_visible())
+
+        # Uncheck A, then tick B: checked DOM order is C,B so answers must be sorted by letter.
+        boxes.nth(1).click()
+        boxes.nth(2).click()
+        self.assertTrue(save.is_enabled())
+        self.assertEqual(submit.count(), 0)
+
+        # In-flight save shows its action, disables controls and cannot be re-entered.
+        save_gate, save_started = self._gate(), threading.Event()
+
+        def slow_save(body):
+            save_started.set()
+            save_gate.wait(10)
+            return 200, preview("draft-ver-2", multi=body["answers"][0])
+
+        self.server.save_handler = slow_save
+        save.click()
+        self.assertTrue(save_started.wait(3))
+        self.assertTrue(save.is_disabled())
+        self.assertIn("暂存中", save.text_content())
+        self.assertTrue(boxes.nth(0).is_disabled())
+        save.dispatch_event("click")
+        self.assertEqual(self.server.save_bodies, [{"course": "cx-1", "task": "homework-123",
+                                                  "version": "draft-ver-1", "answers": ["BC", "B", "对"]}])
+        save_gate.set()
+        dialog.locator("[data-hw-submit]:not([disabled])").wait_for(timeout=3000)
+        self.assertTrue(save.is_disabled())
+        for theme in ("", "night"):
+            self.page.evaluate("(t) => { document.documentElement.dataset.theme = t; }", theme)
+            self.assertGreaterEqual(self._contrast_ratio(".draft_choice"), 4.5)
+        stored = self.page.evaluate("() => JSON.stringify(localStorage) + JSON.stringify(sessionStorage)")
+        self.assertNotIn("draft-ver-2", stored)
+
+        self.page.set_viewport_size({"width": 360, "height": 780})
+        self.page.wait_for_timeout(200)
+        box = dialog.bounding_box()
+        self.assertGreaterEqual(box["x"], 0)
+        self.assertLessEqual(box["x"] + box["width"], 361)
+        self.assertLessEqual(self.page.evaluate("() => document.documentElement.scrollWidth"), 360)
+
+        # data-confirm arms on the first press and only submits on the second.
+        submit.click()
+        self.assertEqual(self.server.submit_bodies, [])
+        self.assertTrue(submit.evaluate("el => el.classList.contains('armed')"))
+        self.assertIn("确认交卷", submit.text_content())
+        self.server.submit_handler = lambda body: (200, {"submitted": True})
+        submit.click()
+        self.page.wait_for_function("() => !document.querySelector('dialog.draft_preview')", timeout=3000)
+        self.assertEqual(self.server.submit_bodies, [{"course": "cx-1", "task": "homework-123",
+                                                    "version": "draft-ver-2", "confirmed": True}])
+        self.page.locator(".toast.show", has_text="已交卷").wait_for(timeout=3000)
+        self.page.wait_for_timeout(300)
+        self.assertTrue(any("course=cx-1" in p and "fresh=1" in p for p in self.server.task_gets), self.server.task_gets)
+        self.assertEqual(errors, [])
+
+    def test_cx_homework_draft_save_failure_locks_retry_and_non_editable_stays_readonly(self):
+        self.server.release_courses.set()
+        self.server.admin = True
+        self.server.platforms = [CX_PLATFORM]
+        self.server.cx_courses = [dict(CX_COURSE, features={"answer": True, "study": True})]
+        self.server.cx_tasks = [{"id": "homework-123", "name": "实践作业", "category": "独立作业", "status": "暂存",
+                                 "preview": True, "available": False, "done": False}]
+        reply = {"version": "ver-fail", "questions": [
+            {"kind": "judge", "title": "判断", "options": [], "answer": "对", "note": ""},
+            {"kind": "single", "title": "单选", "options": ["A. 是", "B. 否"], "answer": "", "note": ""},
+        ]}
+        self.server.preview_handler = lambda body: (200, reply)
+        self.server.save_handler = lambda body: (503, {"error": "草稿版本已变化"})
+        errors = []
+        self.page.on("pageerror", lambda err: errors.append(str(err)))
+        self.page.goto(self.base + "#/course/cx/cx-1/answer", wait_until="domcontentloaded")
+        button = self.page.locator('[data-hw-preview="homework-123"]')
+        button.wait_for(timeout=3000)
+        button.click()
+        dialog = self.page.locator("dialog.modal.draft_preview[open]")
+        dialog.locator("input").first.wait_for(timeout=3000)
+
+        # An incomplete saved draft has no submit entry; once complete and dirty it still waits for staging.
+        self.assertEqual(dialog.locator("[data-hw-submit]").count(), 0)
+        save = dialog.locator("[data-hw-save]")
+        self.assertTrue(save.is_disabled())
+        dialog.locator("input[value='B']").check()
+        self.assertTrue(save.is_enabled())
+        self.assertEqual(dialog.locator("[data-hw-submit]").count(), 0)
+
+        # A failed write disables both actions until the dialog is closed and reloaded.
+        save.click()
+        dialog.locator('.form_msg[role="alert"]', has_text="草稿版本已变化").wait_for(timeout=3000)
+        self.assertTrue(save.is_disabled())
+        save.dispatch_event("click")
+        self.assertEqual(len(self.server.save_bodies), 1)
+        dialog.locator("[data-cancel]").click()
+        self.page.wait_for_function("() => !document.querySelector('dialog.draft_preview')", timeout=3000)
+
+        # Empty version or any non-choice question kind stays read-only.
+        for variant in (
+            {"version": "", "questions": [{"kind": "single", "title": "只读一", "options": ["A. 甲"], "answer": "A", "note": ""}]},
+            {"version": "ver-blank", "questions": [
+                {"kind": "judge", "title": "判断", "options": [], "answer": "对", "note": ""},
+                {"kind": "blank", "title": "填空", "options": [], "answer": "答案", "note": ""},
+            ]},
+        ):
+            self.server.preview_handler = lambda body, v=variant: (200, v)
+            button.click()
+            dialog.locator(".draft_q").first.wait_for(timeout=3000)
+            self.assertEqual(dialog.locator("input").count(), 0)
+            self.assertEqual(dialog.locator("[data-hw-save], [data-hw-submit]").count(), 0)
+            dialog.locator("[data-cancel]").click()
+            self.page.wait_for_function("() => !document.querySelector('dialog.draft_preview')", timeout=3000)
+
+        # Closing during a pending save drops its late response and never reports success.
+        gate, started = self._gate(), threading.Event()
+
+        def late_save(body):
+            started.set()
+            gate.wait(10)
+            return 200, reply
+
+        self.server.preview_handler = lambda body: (200, {
+            "version": "ver-late", "questions": [{"kind": "judge", "title": "判断", "options": [], "answer": "对", "note": ""}]})
+        self.server.save_handler = late_save
+        button.click()
+        dialog.locator("input[value='错']").wait_for(timeout=3000)
+        dialog.locator("input[value='错']").check()
+        dialog.locator("[data-hw-save]").click()
+        self.assertTrue(started.wait(3))
+        dialog.locator("[data-cancel]").click()
+        self.page.wait_for_function("() => !document.querySelector('dialog.draft_preview')", timeout=3000)
+        gate.set()
+        self.page.wait_for_timeout(400)
+        self.assertNotIn("已暂存", self.page.locator(".toast").text_content())
+        self.assertEqual(errors, [])
+
+    def _hike_payload(self, done=(), doc_done=True):
+        # Unfinished hike videos come back as kind=video, state=skipped (zhs/main.py).
+        vids = [("v1", "第一节视频"), ("v2", "第二节视频")]
+        units = [{"id": uid, "name": name, "kind": "video", "state": "done" if uid in done else "skipped"}
+                 for uid, name in vids]
+        units.append({"id": "d1", "name": "课程资料", "kind": "doc", "state": "done" if doc_done else "skipped"})
+        return {"chapters": [{"name": "翻转第一章", "units": units}]}
+
+    def _shorten_sync_interval(self):
+        self.page.add_init_script("""
+            const __origTimeout = window.setTimeout.bind(window);
+            window.__syncIntervals = [];
+            window.setTimeout = function (fn, ms) {
+                if (ms === 60000) { window.__syncIntervals.push(ms); ms = 200; }
+                return __origTimeout.apply(window, [fn, ms].concat([].slice.call(arguments, 2)));
+            };
+        """)
+
+    def test_hike_progress_sync_lifecycle_scope_and_mobile(self):
+        self.server.release_courses.set()
+        self.server.platforms = [PLATFORMS[1]]
+        self.server.zhs_courses = [HIKE_COURSE, COURSE]
+        import time
+        state = {"payload": self._hike_payload(), "fresh": 0, "active": 0, "peak": 0, "lock": threading.Lock()}
+
+        def units(raw_path):
+            with state["lock"]:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+                if "fresh=1" in raw_path:
+                    state["fresh"] += 1
+            time.sleep(0.06)
+            with state["lock"]:
+                state["active"] -= 1
+            return 200, state["payload"]
+
+        self.server.units_handler = units
+        self._shorten_sync_interval()
+        errors = []
+        self.page.on("pageerror", lambda err: errors.append(str(err)))
+        self.page.goto(self.base + "#/course/zhs/hike-1", wait_until="domcontentloaded")
+        self.page.get_by_role("heading", name="翻转课堂").wait_for(timeout=3000)
+
+        # Only an unfinished doc and finished videos: no sync entry; manual refresh kept.
+        state["payload"] = self._hike_payload(done=("v1", "v2"), doc_done=False)
+        self.page.evaluate("import('/app/units.js').then((m) => m.loadUnits('zhs', 'hike-1', true))")
+        self.page.locator(".chapter .name", has_text="翻转第一章").wait_for(timeout=3000)
+        self.page.wait_for_timeout(400)
+        self.assertEqual(self.page.locator("[data-units-sync]").count(), 0)
+        self.assertEqual(self.page.locator("[data-units-fresh]").count(), 1)
+
+        # Unfinished video appears -> sync entry shows up.
+        state["payload"] = self._hike_payload()
+        self.page.evaluate("import('/app/units.js').then((m) => m.loadUnits('zhs', 'hike-1', true))")
+        sync_btn = self.page.locator("[data-units-sync]")
+        sync_btn.wait_for(timeout=3000)
+        self.assertEqual(sync_btn.text_content().strip(), "同步进度")
+        base_fresh = state["fresh"]
+        self.assertEqual(state["active"], 0)
+        state["peak"] = 0
+
+        # Click -> immediate fresh read, button becomes 停止同步, next read after ~60s interval (shortened here).
+        sync_btn.click()
+        self.page.wait_for_function("() => document.querySelector('[data-units-sync]')?.textContent.trim() === '停止同步'")
+        self.page.wait_for_function("() => window.__syncIntervals.length >= 1", timeout=3000)
+        self.assertEqual(self.page.evaluate("() => window.__syncIntervals[0]"), 60000)
+        self.assertGreaterEqual(state["fresh"], base_fresh + 1)
+        self.page.wait_for_function("() => window.__syncIntervals.length >= 3", timeout=3000)
+        self.assertEqual(state["peak"], 1)  # serial: never two catalog reads at once
+
+        # Manual refresh still works while sync is running.
+        self.page.locator("[data-units-fresh]").click()
+        self.page.wait_for_timeout(400)
+
+        # All videos done -> stops on its own, removes the sync entry, stops further reads.
+        state["payload"] = self._hike_payload(done=("v1", "v2"))
+        self.page.wait_for_function("() => !document.querySelector('[data-units-sync]')", timeout=3000)
+        settled = state["fresh"]
+        self.page.wait_for_timeout(700)
+        self.assertEqual(state["fresh"], settled)
+
+        # Non-hike zhs course with unfinished videos never gets the sync entry.
+        state["payload"] = self._hike_payload()
+        self.page.evaluate("location.hash = '#/course/zhs/shared-1'")
+        self.page.get_by_role("heading", name="课程", exact=True).wait_for(timeout=3000)
+        self.page.wait_for_timeout(400)
+        self.assertEqual(self.page.locator("[data-units-sync]").count(), 0)
+
+        # 360px phone: sync entry and manual refresh fit without horizontal overflow.
+        self.page.evaluate("location.hash = '#/course/zhs/hike-1'")
+        self.page.evaluate("import('/app/units.js').then((m) => m.loadUnits('zhs', 'hike-1', true))")
+        sync_btn.wait_for(timeout=3000)
+        self.page.set_viewport_size({"width": 360, "height": 780})
+        self.page.wait_for_timeout(300)
+        layout = self.page.evaluate("""() => {
+            const b = document.querySelector('[data-units-sync]'), r = b.getBoundingClientRect();
+            return { right: r.right, width: window.innerWidth, scrollW: document.documentElement.scrollWidth };
+        }""")
+        self.assertLessEqual(layout["right"], layout["width"])
+        self.assertLessEqual(layout["scrollW"], layout["width"])
+        self.assertEqual(errors, [])
+
+    def test_hike_progress_sync_stops_on_manual_stop_failure_and_navigation(self):
+        self.server.release_courses.set()
+        self.server.platforms = [PLATFORMS[1]]
+        self.server.zhs_courses = [HIKE_COURSE]
+        self.server.units_handler = lambda path: (200, self._hike_payload(done=("v2",)))
+        self._shorten_sync_interval()
+        errors = []
+        self.page.on("pageerror", lambda err: errors.append(str(err)))
+        self.page.goto(self.base + "#/course/zhs/hike-1", wait_until="domcontentloaded")
+        self.page.evaluate("import('/app/units.js').then((m) => m.loadUnits('zhs', 'hike-1', true))")
+        sync_btn = self.page.locator("[data-units-sync]")
+        sync_btn.wait_for(timeout=3000)
+        self.page.locator(".chapter .name", has_text="翻转第一章").wait_for(timeout=3000)
+
+        # 1. Stop while a poll is in flight: late response must not overwrite the grid.
+        pending = []
+        self.page.route("**/api/platforms/zhs/units?*", lambda route: pending.append(route))
+        sync_btn.click()
+        for _ in range(60):
+            if pending:
+                break
+            self.page.wait_for_timeout(50)
+        self.assertEqual(len(pending), 1)
+        self.page.locator("[data-units-sync]", has_text="停止同步").click()
+        self.page.wait_for_function("() => document.querySelector('[data-units-sync]')?.textContent.trim() === '同步进度'")
+        late = self._hike_payload(done=("v1", "v2"))
+        late["chapters"][0]["name"] = "晚到的目录"
+        try:
+            pending[0].fulfill(status=200, content_type="application/json", json=late)
+        except Exception:
+            pass  # fetch may already be aborted by the browser
+        self.page.unroute("**/api/platforms/zhs/units?*")
+        self.page.wait_for_timeout(600)
+        self.assertNotIn("晚到的目录", self.page.content())
+        self.assertNotIn("晚到的目录", self.page.evaluate(
+            "import('/app/api.js').then((m) => JSON.stringify(m.state.units))"))
+        self.assertEqual(self.page.locator("[data-units-sync]").text_content().strip(), "同步进度")
+
+        # 2. Captcha / rate-limit style failure on a later poll: stops and keeps the error visible, no more polls.
+        calls = {"n": 0, "fresh": 0}
+
+        def failing(raw_path):
+            if "fresh=1" in raw_path:
+                calls["fresh"] += 1
+                if calls["fresh"] == 1:
+                    return 200, self._hike_payload()
+                return 409, {"error": "请到智慧树网页完成验证，再刷新翻转课目录"}
+            return 200, self._hike_payload()
+
+        self.server.units_handler = failing
+        sync_btn.click()
+        self.page.locator(".form_msg[role='alert']", has_text="完成验证").wait_for(timeout=3000)
+        self.page.wait_for_function("() => document.querySelector('[data-units-sync]')?.textContent.trim() === '同步进度'")
+        failed_at = calls["fresh"]
+        self.page.wait_for_timeout(900)
+        self.assertEqual(calls["fresh"], failed_at)
+        self.assertIn("完成验证", self.page.locator(".form_msg[role='alert']").text_content())
+
+        # Rate-limit failure on the very first click read also stops immediately with its message.
+        limited = {"calls": 0}
+
+        def rate_limited(raw_path):
+            if "fresh=1" in raw_path:
+                limited["calls"] += 1
+            return (429, {"error": "操作太频繁，请稍后再试"}) if "fresh=1" in raw_path else (200, self._hike_payload())
+
+        self.server.units_handler = rate_limited
+        sync_btn.click()
+        self.page.locator(".form_msg[role='alert']", has_text="操作太频繁").wait_for(timeout=3000)
+        self.page.wait_for_timeout(500)
+        self.assertEqual(limited["calls"], 1)
+
+        # 3. Navigating away stops sync and a late response cannot write back.
+        self.server.units_handler = lambda path: (200, self._hike_payload())
+        self.page.locator("[data-units-fresh]").click()
+        self.page.locator(".chapter .name", has_text="翻转第一章").wait_for(timeout=3000)
+        pending2 = []
+        self.page.route("**/api/platforms/zhs/units?*", lambda route: pending2.append(route))
+        sync_btn.click()
+        for _ in range(60):
+            if pending2:
+                break
+            self.page.wait_for_timeout(50)
+        self.assertEqual(len(pending2), 1)
+        self.page.evaluate("location.hash = '#/settings/account'")
+        self.page.get_by_role("heading", name="设置").wait_for(timeout=3000)
+        try:
+            pending2[0].fulfill(status=200, content_type="application/json", json=late)
+        except Exception:
+            pass
+        self.page.unroute("**/api/platforms/zhs/units?*")
+        self.page.evaluate("location.hash = '#/course/zhs/hike-1'")
+        self.page.get_by_role("heading", name="翻转课堂").wait_for(timeout=3000)
+        back = self.page.locator("[data-units-sync]")
+        back.wait_for(timeout=3000)
+        self.assertEqual(back.text_content().strip(), "同步进度")
+        self.assertEqual(errors, [])
+
+    def test_hike_progress_sync_stops_on_account_switch_and_signout(self):
+        self.server.release_courses.set()
+        self.server.admin = True
+        self.server.platforms = [PLATFORMS[1]]
+        self.server.zhs_courses = [HIKE_COURSE]
+        self.server.units_handler = lambda path: (200, self._hike_payload())
+        self._shorten_sync_interval()
+        self.page.goto(self.base + "#/course/zhs/hike-1", wait_until="domcontentloaded")
+        self.page.evaluate("import('/app/units.js').then((m) => m.loadUnits('zhs', 'hike-1', true))")
+        sync_btn = self.page.locator("[data-units-sync]")
+        sync_btn.wait_for(timeout=3000)
+        sync_btn.click()
+        self.page.locator("[data-units-sync]", has_text="停止同步").wait_for(timeout=2000)
+
+        # Switching account stops sync without starting a fresh loop for the new account.
+        self.server.auth_user = {"id": "b2", "username": "second", "role": "member"}
+        self.page.evaluate("import('/app/router.js').then((m) => m.loadMe())")
+        self.page.wait_for_function("() => import('/app/api.js').then((m) => m.session.user.id === 'b2')", timeout=3000)
+        self.page.evaluate("import('/app/jobs.js').then((m) => m.repaint())")
+        self.page.wait_for_function("() => document.querySelector('[data-units-sync]')?.textContent.trim() === '同步进度'", timeout=3000)
+
+        # Starting again and signing out stops sync and never auto-resumes after reload.
+        self.page.locator("[data-units-sync]", has_text="同步进度").click()
+        self.page.locator("[data-units-sync]", has_text="停止同步").wait_for(timeout=2000)
+        self.page.locator("[data-me]").first.click()
+        self.page.locator("[data-signout]").first.click()
+        self.page.wait_for_load_state("domcontentloaded")
+        self.page.evaluate("import('/app/units.js').then((m) => m.loadUnits('zhs', 'hike-1', true))")
+        self.page.locator("[data-units-sync]", has_text="同步进度").wait_for(timeout=3000)
+        settled = self.page.evaluate("() => window.__syncIntervals.length")
+        self.page.wait_for_timeout(700)
+        self.assertEqual(self.page.evaluate("() => window.__syncIntervals.length"), settled)
 
     def _contrast_ratio(self, selector):
         return self.page.evaluate("""(sel) => {
