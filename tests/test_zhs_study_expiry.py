@@ -11,7 +11,7 @@ import requests
 from core.auth import AuthenticationExpired
 from core.settings import SettingsStore
 from web.hosting import Hub
-from web.server import Studia, drain
+from web.server import JOBS, Studia, drain
 from zhs.api import STUDY_GATEWAY, ZHSApi
 
 AI_ROW = {"courseName": "智慧课", "courseInfoName": "智慧课程",
@@ -40,7 +40,8 @@ def finish(app, body):
     started = app.start_job(body)
     waiter = threading.Event()
     for _ in range(500):
-        if app.history and started["id"] not in app.jobs:
+        # The per-user queue clears before on_run records the outcome. JOBS clears after it.
+        if app.history and started["id"] not in JOBS:
             return app.history[0]
         waiter.wait(0.02)
     raise AssertionError("学习任务未结束")

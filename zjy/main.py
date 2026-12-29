@@ -15,7 +15,7 @@ from core.reporting import Reporter
 from core.study import check_study_response, run_resources
 from core.util import parse_duration
 from zjy.api import StudyPace, UnlearnableResource, raise_if_unlearnable, study_retry_after
-from zjy.rules import CONTAINERS, file_of, file_total, is_done, opens_at, resolve_zjy_rule
+from zjy.rules import file_of, file_total, is_container, is_done, opens_at, resolve_zjy_rule
 
 _logger = Logger(__name__).get_log()
 MAX_LEVEL = 5  # 父节点 1、子节点 2、课件 3; deeper than any course seen, and an end to a directory that loops
@@ -50,30 +50,38 @@ def _leaves(nodes, opens=""):
         later = max(opens, opens_at(node))
         if node.get("children"):
             yield from _leaves(node["children"], later)
-        elif node.get("fileType") not in CONTAINERS:
+        elif not is_container(node):
             yield dict(node, _opens=later) if later else node
 
 
-def _unread(nodes):
-    """Containers whose content the platform hands out on a request of its own. A 文件夹 brings its own along."""
+def _unread(nodes, level=1):
+    """Track actual tree depth, including levels already present in the response."""
+    if level >= MAX_LEVEL:
+        return
     for node in nodes or ():
-        if node.get("children"):
-            yield from _unread(node["children"])
-        elif node.get("fileType") in ("父节点", "子节点"):
-            yield node
+        children = node.get("children")
+        if children:
+            yield from _unread(children, level + 1)
+        elif is_container(node) and node.get("isLeaf") not in (1, "1"):
+            # An inline 文件夹 may be genuinely empty. A lazy parent often starts with [].
+            if children == [] and node.get("fileType") == "文件夹" and node.get("isLeaf") not in (0, "0"):
+                continue
+            yield node, level
 
 
 def load_directory(client, course) -> List[Dict[str, Any]]:
     """The whole directory, read level by level. A level that cannot be read raises (ZjyApi.read)."""
     chapters = client.study_nodes(course)
-    pending, level = list(_unread(chapters)), 2
     with ThreadPoolExecutor(INTERACTIVE_WORKERS) as pool:
-        while pending and level <= MAX_LEVEL:
-            found = list(pool.map(lambda node: client.study_nodes(course, node["id"], level), pending))
-            for node, children in zip(pending, found):
+        pending = list(_unread(chapters))
+        while pending:
+            found = list(pool.map(
+                lambda item: client.study_nodes(course, item[0]["id"], item[1] + 1), pending))
+            following = []
+            for (node, level), children in zip(pending, found):
                 node["children"] = children
-            pending = [node for children in found for node in _unread(children)]
-            level += 1
+                following.extend(_unread(children, level + 1))
+            pending = following
     return chapters
 
 
@@ -101,6 +109,28 @@ def course_units(client, course):
         if units:
             chapters.append({"name": chapter.get("name") or "未命名章节", "units": units})
     return chapters
+
+
+def _resource_changed(before, after):
+    """A progress-only response can omit file metadata. Compare the fields that identify the pending work."""
+    def file_key(item):
+        file = file_of(item.get("fileUrl"))
+        return (file.get("url"), file.get("duration"), file.get("page_count") or file.get("pageCount"))
+
+    def attachments(cell):
+        return [(item.get("resourceId"), item.get("fileType"), file_key(item))
+                for item in cell.get("knowledgeExplainStudyDetails") or ()]
+
+    if before.get("fileType") and after.get("fileType"):
+        if str(before["fileType"]).strip().lower() != str(after["fileType"]).strip().lower():
+            return True
+    if "resourceId" in after and before.get("resourceId") != after.get("resourceId"):
+        return True
+    if "fileUrl" in after and file_key(before) != file_key(after):
+        return True
+    if "linkUrl" in after and before.get("linkUrl") != after.get("linkUrl"):
+        return True
+    return attachments(before) != attachments(after)
 
 
 class ZjyHandler:
@@ -210,12 +240,18 @@ class ZjyHandler:
     def _study_cell(self, node, course, rule):
         """Check the latest type before writing, including after a cooldown."""
         cell = self.client.cell_info(node["id"], course["classId"])
+        current = resolve_zjy_rule(cell.get("fileType") or node.get("fileType"),
+                                   cell.get("fileUrl") or node.get("fileUrl"))
+        if current.action != "study":
+            raise UnlearnableResource(current.label)
+        if current.strategy != rule.strategy or is_container(cell):
+            raise UnlearnableResource("课件类型与目录不一致，请刷新后核对")
         # All attachments share one total. Omitting any of them would change the denominator.
-        files = cell.get("knowledgeExplainStudyDetails") if rule.strategy == "attachments" else None
-        for item in (cell, *(files or ())):
-            current = resolve_zjy_rule(item.get("fileType"))
-            if current.action == "unsupported":
-                raise UnlearnableResource(current.label)
+        if rule.strategy == "attachments":
+            for item in cell.get("knowledgeExplainStudyDetails") or ():
+                attachment = resolve_zjy_rule(item.get("fileType"))
+                if attachment.action != "study":
+                    raise UnlearnableResource(attachment.label)
         return cell
 
     def report(self, cell, rule, node, course) -> Dict[str, Any]:
@@ -227,6 +263,8 @@ class ZjyHandler:
                 self.logging.warning("职教云 · 操作过于频繁，等待 %s 秒后核对「%s」进度", delay, node.get("name"))
                 with self._pace.turn(self.cancel_event):
                     check = self._study_cell(node, course, rule)
+                    if _resource_changed(cell, check):
+                        raise UnlearnableResource("限流等待期间课件或附件已变化，请刷新后核对")
                     current = check.get("studentStudyRecord")
                     # An explicit null means unopened. A missing or malformed record proves nothing.
                     if "studentStudyRecord" not in check:

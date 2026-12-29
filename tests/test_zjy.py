@@ -117,6 +117,72 @@ class StudyTest(unittest.TestCase):
                          [("第一章", [("n1", "done"), ("n2", "queued")])])
         self.assertEqual(course_units(site, dict(COURSE, isCriteria=0)), [])
 
+    def test_lazy_and_named_directories_load_at_their_parents_level(self, _):
+        tree = {0: [
+            {"id": "c1", "name": "章一", "fileType": "章", "isLeaf": 0},
+            {"id": "m1", "name": "模块", "fileType": "模块"},
+            {"id": "d1", "name": "目录", "fileType": "dir"},
+            {"id": "o1", "name": "其他目录", "fileType": "其他", "isLeaf": "0"},
+            {"id": "wrap", "name": "内嵌节", "fileType": "节", "children": [
+                {"id": "sub", "name": "内嵌懒章", "fileType": "章", "isLeaf": "0"}]}],
+            "c1": [{"id": "u1", "name": "单元", "fileType": "单元"},
+                   {"id": "sec", "name": "节", "fileType": "节", "isLeaf": "0"}],
+            "u1": [leaf(15)], "sec": [leaf(10)], "m1": [leaf(11)],
+            "d1": [leaf(12)], "o1": [leaf(13)], "sub": [leaf(14)]}
+        site = FakeSite(tree)
+        chapters = course_units(site, COURSE)
+        self.assertEqual([u["id"] for c in chapters for u in c["units"]],
+                         ["n15", "n10", "n11", "n12", "n13", "n14"])
+        self.assertCountEqual(site.asked, [(0, 1), ("c1", 2), ("m1", 2), ("d1", 2), ("o1", 2),
+                                           ("u1", 3), ("sec", 3), ("sub", 3)])
+
+    def test_explicit_leaves_answers_knowledge_and_empty_dirs_are_not_probed_or_listed(self, _):
+        tree = {0: [
+            {"id": "hw", "name": "作业", "fileType": "作业", "isLeaf": 0, "examId": "e"},
+            {"id": "exam", "name": "考试", "fileType": "考试", "isLeaf": "0"},
+            {"id": "kp", "name": "讲解", "fileType": "知识点讲解", "isLeaf": 0},
+            {"id": "vid", "name": "视频", "fileType": "video", "isLeaf": 1,
+             "fileUrl": '{"url":"a.mp4"}'},
+            {"id": "vid0", "name": "带文件视频", "fileType": "video", "isLeaf": 0,
+             "fileUrl": '{"url":"b.mp4"}'},
+            {"id": "oth", "name": "其他叶子", "fileType": "other", "fileUrl": '{"url":"a.mp4"}'},
+            {"id": "empty", "name": "空章", "fileType": "章", "isLeaf": 0},
+            {"id": "emptyf", "name": "空文件夹", "fileType": "文件夹", "children": []}],
+            "empty": []}
+        site = FakeSite(tree)
+        chapters = course_units(site, COURSE)
+        self.assertEqual([u["id"] for c in chapters for u in c["units"]],
+                         ["kp", "vid", "vid0", "oth"])
+        self.assertEqual(site.asked, [(0, 1), ("empty", 2)])
+
+    def test_directory_depth_is_capped_and_unfetched_containers_are_not_courseware(self, _):
+        chain = {0: [{"id": "d1", "name": "目录1", "fileType": "章", "isLeaf": 0}]}
+        for i in range(1, 8):
+            chain["d%d" % i] = [{"id": "d%d" % (i + 1), "name": "目录", "fileType": "章", "isLeaf": 0}]
+        site = FakeSite(chain)
+        chapters = course_units(site, COURSE)
+        self.assertEqual(chapters, [])
+        self.assertLessEqual(max(lv for _, lv in site.asked), 5)
+
+    def test_empty_child_arrays_can_mark_a_lazy_parent_but_inline_files_keep_their_order(self, _):
+        inline = leaf(2, "pdf")
+        for i in range(6):
+            inline = {"id": str(i), "fileType": "文件夹", "children": [inline]}
+        site = FakeSite({0: [{"id": "p", "fileType": "父节点", "children": []}, inline,
+                             {"id": "o", "fileType": "其他", "isLeaf": "0", "children": []}],
+                         "p": [leaf(1)], "o": [leaf(3)]})
+        self.assertEqual([u["id"] for c in course_units(site, COURSE) for u in c["units"]], ["n1", "n2", "n3"])
+        self.assertCountEqual(site.asked, [(0, 1), ("p", 2), ("o", 2)])
+
+    def test_explicit_leaves_with_files_and_assessments_are_never_expanded(self, _):
+        site = FakeSite({0: [leaf(1, "任务", isLeaf="1", fileUrl={"url": "a.pdf"}),
+                             {"id": "2", "fileType": "EXAM", "isLeaf": 0},
+                             {"id": "3", "fileType": "homework", "isLeaf": "0"},
+                             {"id": "4", "fileType": "图文", "isLeaf": 0},
+                             {"id": "5", "fileType": "链接", "isLeaf": 0, "linkUrl": "abc"}]})
+        self.assertEqual([u["id"] for c in course_units(site, COURSE) for u in c["units"]], ["n1", "4", "5"])
+        self.assertEqual(site.asked, [(0, 1)])
+
     def test_a_timed_chapter_waits_for_its_time(self, _):
         tree = self.tree(leaf(1), leaf(2, controlType=2, fixedPublishTime="2020-01-01 08:00:00"))
         site = FakeSite(tree)
@@ -487,6 +553,62 @@ class StudyTest(unittest.TestCase):
         self.assertEqual(handler.findings, [])
         self.assertFalse(handler._course_processed)
 
+    def test_assessments_are_excluded_from_the_courseware_list_and_detail(self, _):
+        site = FakeSite(self.tree(leaf(1, " Exam "), leaf(2, "HOMEWORK"), leaf(3, "img")))
+        site.cell_info = Mock(return_value=leaf(3, "作业"))
+        self.assertEqual([u["id"] for u in course_units(site, COURSE)[0]["units"]], ["n3"])
+        handler = self.study(site)
+        site.cell_info.assert_called_once_with("n3", "k")
+        self.assertEqual(site.sent, [])
+        self.assertEqual(handler.findings, [])
+        self.assertFalse(handler._course_processed)
+
+    def test_conflicting_details_never_use_the_catalog_quantity(self, _):
+        site = FakeSite(self.tree(leaf(1, "img")))
+        site.cell_info = Mock(return_value=leaf(1, "video"))
+        handler = self.study(site)
+        self.assertEqual(site.sent, [])
+        self.assertFalse(handler._course_processed)
+        self.assertEqual(handler.findings, [])
+
+    def test_cooldown_recheck_stops_stale_writes_if_the_resource_changed(self, _):
+        picture = leaf(1, "img")
+        file = {"resourceId": "a", "fileType": "img"}
+        group = leaf(2, "知识点讲解", knowledgeExplainStudyDetails=[file])
+        for original, changed in (
+                (picture, {"fileType": "homework"}),
+                (picture, {"fileType": "文档"}),
+                (picture, {"fileType": "链接"}),
+                (picture, {"fileUrl": {"url": "replacement.jpg"}}),
+                (dict(picture, resourceId="old"), {"resourceId": "new"}),
+                (group, {"knowledgeExplainStudyDetails": [dict(file, resourceId="b")]}),
+                (group, {"knowledgeExplainStudyDetails": [file, dict(file, resourceId="b")]}),
+                (group, {"knowledgeExplainStudyDetails": []})):
+            with self.subTest(changed=changed):
+                clock = StudyClock()
+                site = FakeSite(self.tree(original))
+                updated = dict(original, studentStudyRecord=None, **changed)
+                site.cell_info = Mock(side_effect=[original, updated])
+                site.study_record = Mock(return_value=THROTTLED)
+                with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now):
+                    handler = ZjyHandler(client=site, course_rows=[COURSE], cancel_event=clock)
+                site.study_record.assert_called_once()
+                self.assertEqual(handler.findings, [])
+                self.assertFalse(handler._course_processed)
+
+    def test_file_progress_changes_alone_do_not_invalidate_a_cooldown_check(self, _):
+        file = {"resourceId": "a", "fileType": "img", "speed": 0}
+        original = leaf(2, "知识点讲解", knowledgeExplainStudyDetails=[file])
+        updated = dict(original, studentStudyRecord=None, knowledgeExplainStudyDetails=[dict(file, speed=30)])
+        site, clock = FakeSite(self.tree(original)), StudyClock()
+        site.cell_info = Mock(side_effect=[original, updated, {"studentStudyRecord": {"speed": 100}}])
+        site.study_record = Mock(side_effect=[THROTTLED, {"code": 200}])
+        with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now):
+            handler = ZjyHandler(client=site, course_rows=[COURSE], cancel_event=clock)
+        self.assertEqual(site.study_record.call_count, 2)
+        self.assertTrue(handler._course_processed)
+        self.assertEqual(handler.findings, [])
+
     def test_an_other_type_in_the_detail_blocks_the_first_write_or_retry(self, _):
         for limited in (False, True):
             with self.subTest(limited=limited):
@@ -589,8 +711,9 @@ class ApiTest(unittest.TestCase):
 
     def test_another_course_on_the_same_login_observes_the_cooldown_after_pause(self):
         api, clock = self.api(), StudyClock()
-        api.study_nodes = Mock(return_value=[leaf(1, "img")])
-        api.cell_info = Mock(side_effect=[leaf(1), leaf(1), {"studentStudyRecord": {"speed": 100}}])
+        node = leaf(1, "img")
+        api.study_nodes = Mock(return_value=[node])
+        api.cell_info = Mock(side_effect=[node, node, {"studentStudyRecord": {"speed": 100}}])
         api.session.post.side_effect = [reply(THROTTLED), reply({"code": 200})]
         pause = threading.Event()
         pause.wait = Mock(side_effect=lambda timeout: pause.set() or True)

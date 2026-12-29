@@ -384,9 +384,14 @@ def _outer_blocks(root, classes):
 
 
 def _option_label(block):
-    node = block.find(class_name="num_option") or block.find(class_name="num_option_dx") or block.find("span")
-    if not node:
-        return "", ""
+    node = block.find(class_name="num_option") or block.find(class_name="num_option_dx")
+    if node is None:
+        # Shared and matching rows use a plain label beside the option body.
+        labels = [child for child in block.children
+                  if isinstance(child, _Node) and child.tag == "span" and child.text()]
+        if len(labels) != 1:
+            return "", ""
+        node = labels[0]
     return node.text().rstrip(".．、:：").upper(), (node.attrs.get("data") or "").strip()
 
 
@@ -404,9 +409,23 @@ def _option_lines(blocks, text_class):
     return ["%s. %s" % pair for pair in options.items()]
 
 
+def _shared_options(content):
+    # The caption can precede the option container. Only its direct rows are choices.
+    groups = []
+    for stem in content.find_all():
+        if not stem.classes & {"stem_answer", "B-info"}:
+            continue
+        rows = [child for child in stem.children if isinstance(child, _Node) and "padbtom10" in child.classes]
+        if rows:
+            groups.append(rows)
+    if len(groups) != 1:
+        return None
+    return _option_lines(groups[0], "p_wid805")
+
+
 def _matching_groups(node):
-    stem = node.find(class_name="stem_answer")
-    halves = list(stem.find_all(class_name="line_wid_half")) if stem else []
+    halves = [half for stem in _outer_blocks(node, {"stem_answer"})
+              for half in stem.find_all(class_name="line_wid_half")]
     if len(halves) != 2:
         return None
     groups = []
@@ -517,8 +536,7 @@ def _compound_question(node, question, qid):
         if not parts:
             return question
         if shared:
-            # B-info may be just the caption, with the options and parts beside it.
-            options = _option_lines(content.find_all(class_name="padbtom10"), "p_wid805")
+            options = _shared_options(content)
             if not options or len(options) < 2:
                 return question
             question["options"] = options
@@ -539,7 +557,7 @@ def _draft_question(node, qid, index):
             or any(child.classes & _COMPOUND_MARKERS for child in node.find_all())):
         return _compound_question(node, question, qid)
     has_formula = node.find("img", _FORMULA_CLASS) is not None
-    content = _preview_content(node) if has_formula else node
+    content = _preview_content(node)
     heading = content.find(class_name="mark_name")
     if not heading:
         return question
@@ -548,11 +566,10 @@ def _draft_question(node, qid, index):
         question["note"] = "此题含图片或其他内容，请在学习通查看"
         return question
     title = heading.text()
-    if has_formula:
-        title = "\n".join([title or question["title"], *_following_texts(content, heading)])
-    if not title:
+    continuation = list(_following_texts(content, heading))
+    if not title and not continuation and not has_formula:
         return question
-    question["title"] = title
+    question["title"] = "\n".join([title or question["title"], *continuation])
     fields = {field.attrs.get("name"): field.attrs.get("value") or "" for field in node.find_all("input")
               if field.attrs.get("type") == "hidden"}
     kind = fields.get("answertype" + qid)
@@ -565,7 +582,7 @@ def _draft_question(node, qid, index):
             text = block.find(class_name="answer_p")
             if not re.fullmatch("[A-Z]", label or "") or label in options or not text or not text.text():
                 return question
-            if has_formula and choice.text() and _option_label(block)[0] != label:
+            if choice.text() and _option_label(block)[0] != label:
                 return question
             options[label] = text.text()
         if (len(options) < 2 or answer is None or set(answer) - options.keys()

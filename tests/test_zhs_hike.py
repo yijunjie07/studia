@@ -237,6 +237,38 @@ class HikeUnitsTest(unittest.TestCase):
         self.assertIn("1/2 秒", video["note"])
         self.assertNotEqual(other["kind"], "doc")
 
+    def test_empty_child_list_allows_only_proven_video_or_file_leaves(self):
+        client = Mock()
+        client.hike_resources.return_value = [
+            {"id": 1, "name": "纯空根章节", "childList": []},
+            {"id": 2, "name": "根级视频", "dataType": 3, "childList": [],
+             "totalTime": 120, "studyTime": 120},
+            {"id": 3, "name": "混排章节", "childList": [
+                {"id": 4, "name": "空文件夹", "childList": []},
+                {"id": 5, "name": "叶子视频", "dataType": "3", "childList": [],
+                 "totalTime": 60, "studyTime": 10},
+                {"id": 6, "name": "无类型文件", "dataType": None, "fileId": "66",
+                 "childList": []},
+                {"id": 7, "name": "命名文档", "dataType": 1, "fileId": 77,
+                 "fileName": "讲义.pdf", "childList": []},
+                {"id": 8, "name": "模糊测验", "dataType": 1, "childList": []},
+                {"id": 9, "name": "只有文件名", "fileName": "说明.pdf", "childList": []},
+                {"id": 10, "name": "非空子章", "childList": [
+                    {"id": 11, "name": "深层空叶子", "childList": []},
+                    {"id": 12, "name": "深层视频", "dataType": 3, "childList": [],
+                     "totalTime": 30, "studyTime": 0},
+                ]},
+            ]},
+        ]
+        chapters = course_units(client, {"zhs": {"kind": "hike", "courseId": 42}})
+        self.assertEqual([c["name"] for c in chapters], ["根级视频", "混排章节"])
+        root_units = chapters[0]["units"]
+        self.assertEqual([(u["id"], u["kind"], u["state"]) for u in root_units],
+                         [("2", "video", "done")])
+        units = chapters[1]["units"]
+        self.assertEqual([u["id"] for u in units], ["5", "6", "7", "12"])
+        self.assertEqual([u["kind"] for u in units], ["video", "doc", "doc", "video"])
+
     def test_nested_tree_marks_only_proven_progress_done_and_distinguishes_video_doc(self):
         class FakeClient:
             def __init__(self):
