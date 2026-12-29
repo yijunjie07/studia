@@ -1,6 +1,6 @@
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from core.settings import SettingsStore
 from web.platforms import course_features
@@ -131,6 +131,70 @@ class CourseFeaturesTest(unittest.TestCase):
         self.assertEqual(app.courses.list("zhs")["courses"][0]["id"], second["id"])
         with self.assertRaises(HttpError):
             app.courses.find_row(platform, first["id"])
+
+    def test_out_of_order_list_keeps_latest_classes_and_notices(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        app = Studia(SettingsStore(directory.name), oauth=Mock(return_value=None))
+        platform = app.platforms["zhs"]
+        client = platform.client = Mock()
+        new = dict(AI, zhs=dict(AI["zhs"], classId=10))
+
+        def late_read():
+            client.my_course_list.side_effect = None
+            client.my_course_list.return_value = {"rows": [new]}
+            app.courses.list("zhs")
+            return {"rows": [AI], "unread": ["旧提示"]}
+
+        client.my_course_list.side_effect = late_read
+        result = app.courses.list("zhs")
+        self.assertEqual(result["unread"], [])
+        self.assertEqual(platform.unread, [])
+        self.assertEqual(platform.rows, [new])
+        self.assertEqual(app.courses.list("zhs")["courses"][0]["id"], "ai-3")
+
+    def test_account_switch_during_row_lookup_cannot_mix_course_and_client(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        app = Studia(SettingsStore(directory.name), oauth=Mock(return_value=None))
+        platform = app.platforms["zhs"]
+        replacement = Mock()
+
+        def switch(*args):
+            app.drop(platform)
+            platform.client = replacement
+            return SHARED
+
+        with patch.object(app.courses, "find_row", side_effect=switch):
+            for entry in (app.courses.units, app.courses.score, app.courses.tasks):
+                with self.subTest(entry=entry), patch.dict(platform.spec, units=Mock(return_value=[])):
+                    platform.client = Mock()
+                    with self.assertRaises(HttpError) as caught:
+                        entry("zhs", "shared-1000091138")
+                    self.assertEqual(caught.exception.status, 409)
+                    platform.spec["units"].assert_not_called()
+                    self.assertEqual(replacement.method_calls, [])
+
+    def test_slow_units_and_score_are_discarded_on_account_change(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        app = Studia(SettingsStore(directory.name), oauth=Mock(return_value=None))
+        platform = app.platforms["zhs"]
+
+        def late_read(*args):
+            app.drop(platform)
+            platform.client = Mock()
+            return []
+
+        for entry in (app.courses.units, app.courses.score):
+            with self.subTest(entry=entry), patch.dict(platform.spec, units=late_read):
+                platform.rows = [SHARED]
+                platform.client = Mock()
+                platform.client.score_earned.side_effect = late_read
+                with self.assertRaises(HttpError) as caught:
+                    entry("zhs", "shared-1000091138")
+                self.assertEqual(caught.exception.status, 409)
+                self.assertEqual(platform.cache, {})
 
     def test_slow_list_cannot_restore_courses_after_logout(self):
         directory = tempfile.TemporaryDirectory()

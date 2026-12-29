@@ -5,9 +5,10 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Any
 
 from core.api_client import RequestRateLimited
-from core.auth import AuthenticationExpired
+from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.concurrency import INTERACTIVE_WORKERS, validate_workers
-from core.study import run_resources, check_study_response
+from core.icve_catalog import paged_course_rows
+from core.study import check_study_response, first_resource, run_resources
 from core.reporting import Reporter
 from core.issue_check import make_finding
 from core.log import Logger, summarize_fields
@@ -23,6 +24,21 @@ from core.util import parse_duration, get_mp3_duration
 _mooc_logger = Logger(__name__).get_log()
 
 
+def _completed_ids(records):
+    """The completion endpoint returns either IDs or rows containing a resource reference."""
+    if not isinstance(records, (list, tuple)):
+        raise PlatformUnavailable("无法读取课程已完成记录")
+    done = set()
+    for record in records:
+        if isinstance(record, dict):
+            record = next((record[k] for k in ("sourceId", "coursewareId", "id")
+                           if record.get(k) not in (None, "")), None)
+        if type(record) not in (int, str) or not str(record).strip():
+            raise PlatformUnavailable("课程已完成记录缺少有效资源编号")
+        done.add(str(record).strip())
+    return done
+
+
 def course_units(client, course):
     """Chapters with their leaf resources and how far each one is, without studying.
 
@@ -35,7 +51,7 @@ def course_units(client, course):
         records = pool.submit(client.study_record_list, info_id, course_id)
         design = client.study_design_list(info_id, course_id)
         cells = list(pool.map(lambda chapter: client.get_cell_list(info_id, course_id, chapter.get("id")), design))
-        done = set(records.result())
+        done = _completed_ids(records.result())
 
     def leaves(nodes):
         for node in nodes:
@@ -44,9 +60,12 @@ def course_units(client, course):
     # 测验、考试在「答题」里，不是学习单元：不画进格子，只剩它们的章节（期末考试）整章不要。
     unknown_seen = set()
     chapters = []
+    seen = set()
     for chapter, chapter_cells in zip(design, cells):
         units = []
         for node in leaves(chapter_cells):
+            if not first_resource(node, seen):
+                continue
             file_type = node.get("fileType") or ""
             rule = resolve_mooc_rule(file_type)
             if rule.action == "answered":
@@ -60,7 +79,7 @@ def course_units(client, course):
                 )
             units.append({
                 "id": str(node.get("id")), "name": node.get("name") or "资源", "kind": file_type,
-                "state": "done" if node.get("id") in done else
+                "state": "done" if str(node["id"]).strip() in done else
                          "skipped" if rule.action != "study" else "queued",
             })
         if units:
@@ -107,8 +126,7 @@ class AIMoocHandler:
         """获取并处理课程列表"""
         try:
             if self.course_rows is None:
-                courses = self.client.my_course_list(page_size=9999)
-                course_rows = courses.get("rows", [])
+                course_rows = paged_course_rows(self.client, "mooc")
             else:
                 course_rows = self.course_rows
             total_courses = len(course_rows)
@@ -183,12 +201,7 @@ class AIMoocHandler:
             with self._findings_lock:
                 self._attempted_nodes = []
             study_design_list = self.client.study_design_list(course_info_id, course_id)
-            self.study_record_list = self.client.study_record_list(
-                course_info_id, course_id
-            )
-            if not isinstance(self.study_record_list, (list, tuple)):
-                raise RuntimeError("无法读取课程已完成记录，停止学习")
-            self.study_record_list = tuple(self.study_record_list)
+            self.study_record_list = _completed_ids(self.client.study_record_list(course_info_id, course_id))
 
             if not study_design_list:
                 try:
@@ -232,17 +245,14 @@ class AIMoocHandler:
         if not attempted:
             return
         try:
-            latest = self.client.study_record_list(course_info_id, course_id)
+            done_ids = _completed_ids(self.client.study_record_list(course_info_id, course_id))
         except Exception as exc:
             self.logging.debug("MOOC 课后回查已完成列表失败：%s", exc)
             return
-        if not isinstance(latest, (list, tuple)):
-            return
-        done_ids = set(latest)
         for entry in attempted:
             source_id, resource_name, file_type, fields = entry[:4]
             node_snap = entry[4] if len(entry) > 4 else None
-            if source_id not in done_ids:
+            if str(source_id).strip() not in done_ids:
                 self.logging.warning(
                     "MOOC · 课程「%s」· 资源「%s」（类型：%s）提交后回查仍未完成 · 字段：%s",
                     self._current_course_name, resource_name, file_type, fields,
@@ -368,7 +378,7 @@ class AIMoocHandler:
             return "skipped"
         if rule.action == "unsupported":
             self.logging.info(f"{prefix}  跳过{file_type}")
-            if source_id not in self.study_record_list:
+            if str(source_id).strip() not in self.study_record_list:
                 self._record_finding(
                     "skipped_unit",
                     name=resource_name,
@@ -381,7 +391,7 @@ class AIMoocHandler:
             return "skipped"
 
         # 已完成的课程不再处理
-        if source_id in self.study_record_list:
+        if str(source_id).strip() in self.study_record_list:
             self.logging.info(f"{prefix}  跳过已完成的课程: {resource_name}")
             return "skipped"
 

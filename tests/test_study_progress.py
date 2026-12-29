@@ -3,7 +3,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from mooc.main import AIMoocHandler
+from mooc.main import AIMoocHandler, course_units
 from core.auth import AuthenticationExpired
 from tests import test_study_concurrency as fixtures
 from tests.test_study_concurrency import StudyAPI, StudyTransport
@@ -216,9 +216,36 @@ class StudyProgressTests(unittest.TestCase):
 
 
 class CourseUnitsTests(unittest.TestCase):
+    def test_mixed_completion_records_are_consistent_in_grid_and_handler(self):
+        client = Mock()
+        client.study_design_list.return_value = [{"id": "ch"}]
+        cells = [{"id": i, "fileType": "ppt", "courseId": "c", "courseInfoId": "i",
+                  "name": "课件%d" % i} for i in range(1, 6)]
+        client.get_cell_list.return_value = cells + [dict(cells[-1], id="5")]
+        done = ["1", {"sourceId": 2, "id": 5}, {"coursewareId": "3"}, {"id": 4}]
+        client.study_record_list.side_effect = [done, done, done + [{"sourceId": "5"}]]
+        client.study_record.return_value = {"code": 200}
+        course = {"id": "i", "courseId": "c"}
+        units = course_units(client, course)[0]["units"]
+        self.assertEqual([unit["state"] for unit in units], ["done"] * 4 + ["queued"])
+        with patch("mooc.main.time.sleep"):
+            handler = AIMoocHandler(client=client, course_rows=[course])
+        client.study_record.assert_called_once()
+        self.assertEqual(client.study_record.call_args.args[4], 5)
+        self.assertEqual(handler.findings, [])
+
+    def test_unrecognized_completion_record_stops_before_dispatch(self):
+        client = Mock()
+        client.study_design_list.return_value = [{"id": "ch"}]
+        client.get_cell_list.return_value = [{"id": "a", "fileType": "ppt"}]
+        client.study_record_list.return_value = [{"status": "done"}]
+        course = {"id": "i", "courseId": "c"}
+        with patch("mooc.main.time.sleep"):
+            AIMoocHandler(client=client, course_rows=[course])
+        client.study_record.assert_not_called()
+
     def test_units_follow_chapters_with_done_and_skipped_states(self):
         from types import SimpleNamespace
-        from mooc.main import course_units
         client = SimpleNamespace(
             study_record_list=lambda info, course: ['v1'],
             study_design_list=lambda info, course: [{'id': 'c1', 'name': '第一章'}, {'id': 'c2', 'name': '期末考试'}],

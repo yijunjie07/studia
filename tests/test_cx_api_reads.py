@@ -132,12 +132,56 @@ class CxReadProtocolTest(unittest.TestCase):
                 client.unit_passed({"courseId": "101", "clazzId": "202"},
                                    {"knowledgeid": "8001", "jobid": "v1", "type": "video"})
 
+    def test_wrong_or_contradictory_class_and_course_block_cards_and_unit_passed(self, _sleep):
+        video = {"type": "video", "jobid": "v1", "isPassed": True}
+        for defaults in (
+            {"clazzid": "999", "courseid": "101"},
+            {"clazzId": 999},
+            {"courseId": 999},
+            {"clazzId": "202", "clazzid": "203"},
+            {"courseid": "101", "courseId": "102"},
+        ):
+            with self.subTest(defaults=defaults):
+                page = cards_with_defaults([video], defaults, cardcount=1)
+                client = CxApi(session=Session(*(Response(page) for _ in range(3))))
+                with self.assertRaises(PlatformUnavailable):
+                    client.cards_for({"courseId": "101", "clazzId": "202"}, {"id": "8001"})
+
+                client = CxApi(session=Session(*(Response(page) for _ in range(3))))
+                with self.assertRaises(PlatformUnavailable):
+                    client.unit_passed({"courseId": "101", "clazzId": "202"},
+                                       {"knowledgeid": "8001", "jobid": "v1", "type": "video"})
+
+    def test_numeric_class_and_course_match_requested_ids(self, _sleep):
+        video = {"type": "video", "jobid": "v1", "isPassed": True}
+        page = cards_with_defaults([video], {"clazzid": 202, "courseId": 101}, cardcount=1)
+        client = CxApi(session=Session(Response(page)))
+        self.assertTrue(client.unit_passed({"courseId": "101", "clazzId": "202"},
+                                           {"knowledgeid": "8001", "jobid": "v1", "type": "video"}))
+        self.assertEqual(len(client.session.calls), 1)
+
+    def test_larger_cardcount_in_second_marg_keeps_later_pages(self, _sleep):
+        page0 = (
+            cards(cardcount=1)
+            + cards(cardCount=3)
+        )
+        session = Session(
+            Response(page0),
+            Response(cards({"type": "video", "jobid": "v2"}, cardCount=1)),
+            Response(cards({"type": "video", "jobid": "v3"}, cardCount=1)),
+        )
+        client = CxApi(session=session)
+        _, found = client.cards_for({"courseId": "101", "clazzId": "202"}, {"id": "8001"})
+        self.assertEqual([card["jobid"] for card in found], ["v2", "v3"])
+        self.assertEqual([c[2]["params"]["num"] for c in session.calls], [0, 1, 2])
+
     def test_explicit_multipage_continues_empty_first_and_middle_pages(self, _sleep):
         video = {"type": "video", "jobid": "v2"}
         quiz = {"type": "workid", "jobid": "w3", "property": {"title": "章节测验"}}
         for label, page0, chapter in (
             ("hidden input", '<input type="hidden" id="cardcount" value="3">' + cards(), {"id": "8001"}),
             ("chapter cardCount", cards(), {"id": "8001", "cardCount": "3"}),
+            ("both chapter hints", cards(), {"id": "8001", "cardcount": 1, "cardCount": "3"}),
             ("mArg top cardcount", cards(cardcount="3"), {"id": "8001"}),
             ("defaults cardCount", cards_with_defaults([], {"cardCount": 3}), {"id": "8001"}),
         ):

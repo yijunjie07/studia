@@ -24,15 +24,23 @@ def check_study_response(response, *, parsed=False):
         raise RuntimeError('平台未确认学习记录保存成功（无 code/msg）')
 
 
+def first_resource(node, seen):
+    """Use the same resource identity in course grids and the work queue."""
+    raw_id = node.get('id')
+    if type(raw_id) not in (int, str):
+        return False
+    key = str(raw_id).strip()
+    if not key or key in seen:
+        return False
+    seen.add(key)
+    return True
+
+
 def unique_resources(resources):
     seen = set()
     for args in resources:
-        node = args[0]
-        key = node.get('id')
-        if key is None or key in seen:
-            continue
-        seen.add(key)
-        yield args
+        if first_resource(args[0], seen):
+            yield args
 
 
 def _close_worker_client(handler, client):
@@ -89,7 +97,7 @@ def run_resources(handler, resources, course_name='课程'):
         handler._course_failed |= status == 'error'
         handler._course_processed |= status == 'success'
         name = node.get('name', '资源')
-        done = status == 'success' or node.get('id') in getattr(handler, 'study_record_list', ())
+        done = status == 'success' or str(node.get('id')).strip() in getattr(handler, 'study_record_list', ())
         handler.progress.unit(node.get('id'), name, 'done' if done else 'failed' if status == 'error' else status)
         summary = f"成功 {counts['success']} · 跳过 {counts['skipped']} · 失败 {counts['error']}"
         handler.progress.resources(f'{course_name} · {name} · {summary}', completed, total)

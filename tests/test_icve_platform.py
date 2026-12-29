@@ -231,6 +231,45 @@ class IcveCoursePagesTest(unittest.TestCase):
         api._clients = clients
         return api, clients
 
+    def test_standalone_handlers_read_all_pages_before_processing_courses(self):
+        for site in ("mooc", "zyk"):
+            handler = SITES[site]["handler"]
+            first = ROWS[site]
+            second = dict(first, courseId="other", id="other", courseInfoId="other")
+            with self.subTest(site=site), patch.object(handler, "process_course") as process:
+                client = site_client(site)
+                client.my_course_list.side_effect = [{"rows": [first], "total": 2},
+                                                     {"rows": [first, second], "total": 2}]
+                handler(client=client)
+                self.assertEqual([call.args[0] for call in process.call_args_list], [first, second])
+                self.assertEqual(client.my_course_list.call_args.kwargs, {"page_num": 2, "page_size": 9999})
+                process.reset_mock()
+                client.my_course_list.side_effect = [{"rows": [first], "total": 2}, {"rows": [], "total": 2}]
+                handler(client=client)
+                process.assert_not_called()
+                client.my_course_list.reset_mock()
+                handler(client=client, course_rows=[second])
+                client.my_course_list.assert_not_called()
+                process.assert_called_once_with(second)
+
+    def test_late_refresh_cannot_replace_a_newer_site_snapshot(self):
+        api, clients = self.make_api({})
+        read = clients["mooc"].my_course_list
+        new = dict(ROWS["mooc"], courseName="最新课程")
+
+        def slow_read(**kwargs):
+            read.side_effect = None
+            read.return_value = {"rows": [new]}
+            api.my_course_list()
+            return {"rows": [ROWS["mooc"]]}
+
+        read.side_effect = slow_read
+        api.my_course_list()
+        read.side_effect = PlatformUnavailable("暂时不可用")
+        snapshot = api.my_course_list()
+        self.assertEqual(snapshot["unread"], ["MOOC"])
+        self.assertEqual(snapshot["rows"][0]["courseName"], "最新课程")
+
     def test_pages_until_total_with_overlap_deduped_and_old_first_kwargs(self):
         r1, r2, r3, r4 = (dict(ROWS["mooc"], id=k, courseId=k) for k in ("a", "b", "c", "d"))
         mooc_pages = [
