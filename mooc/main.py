@@ -8,7 +8,7 @@ from core.api_client import RequestRateLimited
 from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.concurrency import INTERACTIVE_WORKERS, validate_workers
 from core.icve_catalog import paged_course_rows
-from core.study import check_study_response, first_resource, run_resources
+from core.study import check_study_response, course_status, first_resource, run_resources
 from core.reporting import Reporter
 from core.issue_check import make_finding
 from core.log import Logger, summarize_fields
@@ -145,10 +145,10 @@ class AIMoocHandler:
                     continue
                 self._course_failed = False
                 self._course_processed = False
+                self._course_pending = False
                 self.progress.detail(course_name)
                 self.process_course(course)
-                status = "error" if self._course_failed else "success" if self._course_processed else "skipped"
-                self.progress.result(course_name, status)
+                self.progress.result(course_name, course_status(self))
 
         except (AuthenticationExpired, RequestRateLimited):
             # The server must expire the login or report the rate limit.
@@ -414,6 +414,9 @@ class AIMoocHandler:
                 duration_parser=parse_duration,
             )
 
+            if total_num is None:
+                self.logging.warning("「%s」未能确认音视频时长，已跳过，请在平台核对", resource_name)
+                return "pending"
             course_info_id = node.get("courseInfoId")
             study_time = total_num
 

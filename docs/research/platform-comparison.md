@@ -46,3 +46,28 @@ Studia 在 2026-12-10 合入学习通。现有音视频、文档、阅读、图�
 - **OCS** 适合对照浏览器里的页面覆盖。2026-12-28 发布的 5.11.2 包含学习通独立作业、考试整卷预览，以及智慧树校内翻转课、新智慧学习和 AI 课程页面。结合上面的职教云限制，评估兼容性需要细化到具体站点和页面版本。[发行版](https://github.com/ocsjs/ocsjs/releases/tag/5.11.2) · [学习通](https://github.com/ocsjs/ocsjs/blob/5.11.2/packages/scripts/src/projects/cx.ts#L486-L501) · [智慧树校内课与新智慧学习](https://github.com/ocsjs/ocsjs/blob/5.11.2/packages/scripts/src/projects/zhs.ts#L1607-L1724) · [AI 课程](https://github.com/ocsjs/ocsjs/blob/5.11.2/packages/scripts/src/projects/zhs.ts#L2012-L2019)
 - **Online Course Assistant** 的 Windows 版覆盖三个平台，允许按课程地址绑定不同账号，安排智慧树每日计划，也能对低置信度的 AI 答案再次复核。需要逐门提供课程地址，职教云 `study/v2` 等页面需要用户手动处理。[桌面功能](https://github.com/LLL-svg-jpg/Online-Course-Assistant/blob/v1.1.7/README.md#L17-L34) · [适用范围](https://github.com/LLL-svg-jpg/Online-Course-Assistant/blob/v1.1.7/README.md#L40-L54)
 - **University Helper** 的服务端与 Studia 的多人托管模式接近，支持学习通和智慧树。它为每个用户建立独立的 PostgreSQL 数据库，并提供单用户 Windows、macOS 和 Linux 桌面版。对照这类产品时，用户数据隔离和部署体验比单个课程功能更能反映差别。[托管与隔离](https://github.com/sweetcornna/university-helper/blob/v1.7.0/README.zh-CN.md#L193-L201) · [桌面与服务端部署](https://github.com/sweetcornna/university-helper/blob/v1.7.0/README.zh-CN.md#L18-L46)
+
+## 逐项目核查
+
+本轮固定了 12 个仓库的提交，登记 2,493 个跟踪文件。按扩展名统计的 1,725 个源码文件共 382,220 行，包含测试、脚本、39 个空文件和 1 个压缩依赖。模型为其中 1,685 个非空源码文件及 384 个配置、说明或测试数据文件生成了摘要。分包时屏蔽了超长行及可能包含敏感值的行。下表的判断来自对相关函数、调用入口和离线用例的复核。
+
+| 项目与固定源码 | 参考项目的行为 | Studia 的处理与验证 |
+| --- | --- | --- |
+| [chaoxing · f4c9b3979](https://github.com/Samueli924/chaoxing/blob/f4c9b3979ba9ae6577a6ea302317817136254e75/main.py#L453-L472) | 区分访问过章节、任务已完成和章节尚未开放。 | 已有任务点核验与解锁等待。仍锁定时，任务页提示用户核对开放状态。 [`_run_course`](../../cx/main.py) · [回归用例](../../tests/test_cx_study_web.py) |
+| [SuperStar · 753c9531c](https://github.com/lispringing/SuperStar/blob/753c9531c341cb14b246fc2bf3d1f70347a51857/api/decode.py#L447-L455) | 乱序选项单独记录显示字母。 | 草稿保留显示顺序，选项标识冲突时隐藏暂存答案，整份转只读。 [`_draft_question`](../../cx/homework.py) · [回归用例](../../tests/test_cx_homework.py) |
+| [chaoxing-gui · 2edf5632c](https://github.com/RRRRUDDDD/chaoxing-gui/blob/2edf5632c205962b0e3465fba59443203f7d2931/api/decode.py#L1514-L1518) | 普通选择题优先筛选 `answerBg`，找不到时改读 `hoverDiv`。 | 混排页面按文档顺序收集两类外层选项，嵌套的同一项只展示一次。 [`_outer_blocks`](../../cx/homework.py) · [回归用例](../../tests/test_cx_homework.py) |
+| [uxuescript · 928f7802b](https://github.com/unraous/uxuescript/blob/928f7802bb125af832e2facd60f26f7ad0f817cf/injected/chaoxing/selectors.js#L29-L54) | 区分普通题与阅读子题的选项容器。 | 复核子题编号唯一性，重复编号隐藏该子题的暂存答案，其余子题保留。新布局只读。 [`_reading_saved_answers`](../../cx/homework.py) · [回归用例](../../tests/test_cx_homework.py) |
+| [fuckZHS · 04cbbb8be](https://github.com/VermiIIi0n/fuckZHS/blob/04cbbb8bebcf80f13e7589286bb95be2b6ed3a9d/fucker.py#L958-L969) | 依据子列表是否非空区分目录和资源。 | 翻转课空子列表还需查验资源字段。新增循环、层级和损坏节点检查，避免缓存残缺目录。 [`_hike_units`](../../zhs/main.py) · [回归用例](../../tests/test_zhs_hike.py) |
+| [zhs · 3d1c8e469](https://github.com/pjm314159/zhs/blob/3d1c8e469bc4361174be866f7c180a418a08c2f8/src/zhs/hike/video.py#L62-L85) | 子列表存在就按目录处理，进度需要正总时长。 | 保留有明确文件或视频信息的空子列表叶子。重复节点按节点号核对，时长冲突时报错。 [`hike_chapters`](../../zhs/main.py) · [回归用例](../../tests/test_zhs_hike.py) |
+| [Autovisor · 5c7156230](https://github.com/CXRunfree/Autovisor/blob/5c715623030877d1daac0eaa14ac91f0abb2d003/modules/course_runner.py#L60-L65) | 在浏览器里展开融合共享课的折叠目录。 | Studia 依据接口返回的课型和目录展示。融合课需脱敏目录样本确认入口，现有翻转课仅提供只读目录。 [`course_units`](../../zhs/main.py) · [回归用例](../../tests/test_zhs_hike.py) |
+| [icve-toolkit-android · 108f43fa4](https://github.com/Ne0x-ai/icve-toolkit-android/blob/108f43fa4f7290a4ae57b7bdf3b4cc65acd5301b/app/src/main/python/speed_course.py#L266-L280) | 预先过滤不可学习的目录项。 | 已有类型拒绝与限流后复查。补充核对等待期间变化的 videoTime，课件变化时停止本项。 [`_resource_changed`](../../zjy/main.py) · [回归用例](../../tests/test_zjy.py) |
+| [mooc-work-answer · 449ab6644](https://github.com/11273/mooc-work-answer/blob/449ab6644276eb88d047258307af5dd2c256073f/base/resources.py#L30-L52) | 音视频依次读取 duration 和 videoTime，文档识别两种页数字段。 | 统一解析时间和页数。无法确认时长时跳过该项，后续课件可继续，任务列为部分完成。 [`courseware_total`](../../core/icve_courseware.py) · [回归用例](../../tests/test_icve_metadata.py) |
+| [ocsjs · 588df384d](https://github.com/ocsjs/ocsjs/blob/588df384db3281c9196a0cdcc61890334ab8aaa1/packages/scripts/src/projects/zjy.ts#L67-L94) | 按站点和网页版本分派，新职教云页面切换到旧版。 | 保留三站各自的数据规则。校内课在文件元数据缺失时可再读一次，回放只用已保存的数据。 [`file_total`](../../zjy/rules.py) · [回归用例](../../tests/test_icve_metadata.py) |
+| [university-helper · 78be73bd9](https://github.com/sweetcornna/university-helper/blob/78be73bd93f606b089447463868b320c9d9dde8b/backend/app/services/course/chaoxing/signin.py#L434-L454) | 区分明确的空课表与页面异常。 | 学习通已有明确空标志校验。另修复智慧树并发刷新时旧考核占比覆盖新课表的问题。 [`_score_shares`](../../web/courses.py) · [回归用例](../../tests/test_course_features.py) |
+| [Online-Course-Assistant · ce3c6e51b](https://github.com/LLL-svg-jpg/Online-Course-Assistant/blob/ce3c6e51b6e912546dfb72138e3bfb7983517838/coursemate/gui.py#L2824-L2843) | 用户主动停止时，区分停止与正常收尾。 | 保留停止和恢复语义。网页接收学习结果中的失败或部分完成状态，单个状态本身不触发问题上报。 [`_run_job`](../../web/server.py) · [回归用例](../../tests/test_issue_runs.py) |
+
+### 智慧职教零分复核
+
+资源库的判分证据按当前作答记录核对。题号或题目标识重复、父子判分混杂、子题结构不完整时，日志给出异常类别，任务暂停供核对。只有题目和作答数量匹配、明细可信、存在有分值且判对的题目或正实得分，且同一条已批记录再次确认总分为零时，才按判分冲突处理。全部题目分值明确为零时，原有交卷前拦截继续生效。[判分统计](../../zyk/diagnostics.py) · [记录核对](../../zyk/exam_api.py) · [离线测试](../../tests/test_zyk_attempts.py)
+
+复现使用合成数据和本地模拟服务。具体历史试卷的零分原因仍需同一作答记录的逐题判分才能确定。

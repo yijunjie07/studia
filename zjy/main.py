@@ -12,10 +12,10 @@ from core.issue_check import make_finding
 from core.log import Logger, summarize_fields
 from core.observability.redact import snapshot
 from core.reporting import Reporter
-from core.study import check_study_response, run_resources
+from core.study import check_study_response, course_status, run_resources
 from core.util import parse_duration
 from zjy.api import StudyPace, UnlearnableResource, raise_if_unlearnable, study_retry_after
-from zjy.rules import file_of, file_total, is_container, is_done, opens_at, resolve_zjy_rule
+from zjy.rules import MissingDuration, file_of, file_total, is_container, is_done, opens_at, resolve_zjy_rule
 
 _logger = Logger(__name__).get_log()
 MAX_LEVEL = 5  # 父节点 1、子节点 2、课件 3; deeper than any course seen, and an end to a directory that loops
@@ -115,7 +115,8 @@ def _resource_changed(before, after):
     """A progress-only response can omit file metadata. Compare the fields that identify the pending work."""
     def file_key(item):
         file = file_of(item.get("fileUrl"))
-        return (file.get("url"), file.get("duration"), file.get("page_count") or file.get("pageCount"))
+        return (file.get("url"), file.get("duration"), file.get("videoTime"),
+                file.get("page_count") or file.get("pageCount"))
 
     def attachments(cell):
         return [(item.get("resourceId"), item.get("fileType"), file_key(item))
@@ -165,7 +166,7 @@ class ZjyHandler:
                 break
             name = self._current_course_name = course.get("courseName") or "未知课程"
             self.progress.resources("%s · 正在读取资源目录" % name, 0)
-            self._course_failed = self._course_processed = False
+            self._course_failed = self._course_processed = self._course_pending = False
             self.progress.detail(name)
             try:
                 self.process_course(course)
@@ -180,8 +181,7 @@ class ZjyHandler:
                 break
             if self._course_failed and self.blocked is None:
                 self.blocked = RuntimeError("部分课件处理失败或进度未确认，请查看任务记录")
-            self.progress.result(name, "error" if self._course_failed else
-                                 "success" if self._course_processed else "skipped")
+            self.progress.result(name, course_status(self))
 
     def process_course(self, course: Dict[str, Any]) -> None:
         if is_fast(course):
@@ -217,10 +217,10 @@ class ZjyHandler:
             self.logging.info("职教云 · 课程「%s」· 已完成「%s」（%s）", self._current_course_name, name, kind or "资源")
             self.cancel_event.wait(random.uniform(1.0, 2.0))
             return "success"
-        except UnlearnableResource as exc:
+        except (MissingDuration, UnlearnableResource) as exc:
             report_unknown = False
             self.logging.warning("职教云 · 课程「%s」· 跳过「%s」· %s", self._current_course_name, name, exc)
-            return "skipped"
+            return "pending" if isinstance(exc, MissingDuration) else "skipped"
         except CancelledError:
             return "cancelled"
         except (AuthenticationExpired, RequestRateLimited):
@@ -306,9 +306,14 @@ class ZjyHandler:
             total = 1
         else:
             raw = cell.get("fileUrl") or node.get("fileUrl")
-            if not file_of(raw) and not cell.get("linkUrl"):
+            if file_of(raw):
+                total = total_for(rule, raw)
+            elif not cell.get("linkUrl"):
                 raise RuntimeError("课件文件已失效")
-            total = 1 if not file_of(raw) else total_for(rule, raw)
+            elif rule.strategy == "seconds":
+                raise MissingDuration("平台没有给出时长")
+            else:
+                total = 1
         if not cell.get("studentStudyRecord"):
             yield dict(base, totalNum=total, **opened)
         if total > 1 or cell.get("studentStudyRecord"):

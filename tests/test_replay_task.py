@@ -100,6 +100,16 @@ class ReplayTaskTest(unittest.TestCase):
     def lines(self, report_id):
         return [e for e in self.hub.accounts.issue_report(report_id)["timeline"] if e.get("event", "").startswith("replay_")]
 
+    def test_replay_cannot_confirm_media_by_inventing_a_duration(self):
+        for kind in ("视频", "音频"):
+            with self.subTest(kind=kind), patch("core.util.requests.get") as download:
+                node = dict(VR_NODE, fileType=kind, fileUrl={"ossOriUrl": "https://example.invalid/sample.mp3"})
+                report_id = self.file_unit(node)
+                job = self.replay(report_id, "study")
+                self.assertEqual(job["state"], "error")
+                self.assertEqual(self.lines(report_id)[-1]["event"], "replay_failed")
+                download.assert_not_called()
+
     def test_the_real_runner_answers_a_kept_mooc_paper_and_hands_it_in(self):
         report_id = self.file_paper([GOOD, GOOD_TOO])
         report = self.access.private(self.req, "GET", "/api/admin/reports", {}, {}, self.ctx_admin)["reports"][0]

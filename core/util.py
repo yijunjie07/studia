@@ -1,3 +1,5 @@
+import re
+
 import requests
 
 from core.log import Logger
@@ -69,19 +71,15 @@ def course_page(payload):
     return payload
 
 
-def parse_duration(duration: str) -> int:
-    """
-    将 'HH:MM:SS.sss' 或 'HH:MM:SS' 格式的 duration 转换为整数秒数。
-
-    :param duration: 时间字符串，例如 '00:00:20.1670000' 或 '00:00:31'
-    :return: 对应的总秒数（int）
-    """
-    if ':' in str(duration):
-        h, m, s = duration.split(":")  # 拆分时、分、秒
-        s = float(s)  # 处理可能的毫秒部分
-        return int(float(h) * 3600 + float(m) * 60 + s)  # 转换为整数秒
-    else:
-        return int(duration)
+def parse_duration(duration) -> int:
+    """Whole seconds from seconds, MM:SS or HH:MM:SS. Zero means unknown."""
+    text = str(duration).strip()
+    if not re.fullmatch(r"[0-9]{1,10}(?::[0-5]?[0-9]){0,2}(?:\.[0-9]+)?", text):
+        return 0
+    seconds = 0
+    for part in text.partition(".")[0].split(":"):
+        seconds = seconds * 60 + int(part)
+    return seconds
 
 
 def get_mp3_duration(mp3_url: str) -> float:

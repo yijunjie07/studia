@@ -813,13 +813,28 @@ class Studia:
                         state, summary = "partial", summary + "，成绩待核对"
                     # Each failure was classified per paper. A blocked batch adds no protocol error.
                     non_adaptation_error = True
-            elif job.get("kind") == "study" and not job.get("replay_of"):
+            elif job.get("kind") in ("study", "review"):
+                overall = (job.get("progress") or {}).get("overall") or {}
+                status = overall.get("study_status")
                 latest = (job.get("findings") or ())[attempt_start:]
                 pending = _manual_study_units(latest, job.get("unit_marks") or {})
-                if pending:
+                if status == "error":
+                    state, summary = "error", "课程读取或处理失败，请查看任务记录"
+                    # A result by itself carries no evidence of a platform incompatibility.
+                    non_adaptation_error = True
+                elif job["kind"] == "review" and status == "skipped":
+                    state, summary = "partial", "本次复习已跳过，请查看任务记录"
+                elif pending and not job.get("replay_of"):
                     state = "partial"
                     summary = "%d 项需人工处理，请在%s查看「%s」%s" % (
                         len(pending), pname, pending[0], "等内容" if len(pending) > 1 else "")
+                elif status == "partial":
+                    state = "error" if job.get("replay_of") else "partial"
+                    non_adaptation_error = True
+                    summary = "部分课件未完成，请查看任务记录"
+                elif status == "skipped" and not job.get("replay_of"):
+                    marks = set((job.get("unit_marks") or {}).values())
+                    summary = "课件已全部完成" if marks == {"done"} else "本次课件全部跳过"
         except KeyboardInterrupt:
             state, summary = "stopped", "已停止"
         except (CaptchaRequired, CxCaptchaRequired, StudyTimeLimit, NeedsRetry) as exc:
@@ -1100,8 +1115,6 @@ class Studia:
                 ai.session.close()
             if captcha_ai is not None:
                 captcha_ai.session.close()
-        if site == "zjy" and set(job.get("unit_marks", {}).values()) == {"skipped"}:
-            return "本次课件全部跳过"
         return "今日复习完成" if minutes else "学习完成"
 
     @staticmethod
@@ -1363,7 +1376,7 @@ class _EventLogHandler(logging.Handler):
             pass
 
 
-STATUS_TEXT = {"success": "完成", "skipped": "跳过", "error": "出错", "submitted": "已交卷", "saved": "已保存答案", "preview": "已生成答案", "paused": "已暂停",
+STATUS_TEXT = {"success": "完成", "partial": "部分完成", "skipped": "跳过", "error": "出错", "submitted": "已交卷", "saved": "已保存答案", "preview": "已生成答案", "paused": "已暂停",
                "ai_error": "AI 出错", "submission_unknown": "交卷结果未知", "waiting": "等你操作"}
 
 
@@ -1394,6 +1407,10 @@ def _track(progress, event):
         if "results" in overall:  # how each paper ended, with the questions it got through
             overall["results"].append({"name": name, "status": event.get("status"),
                                        "done": sub.get("done") or 0, "total": sub.get("total") or 0})
+        elif event.get("status") in ("partial", "error") and overall.get("study_status") != "error":
+            overall["study_status"] = event["status"]
+        elif event.get("status") == "skipped" and overall["total"] == 1:
+            overall.setdefault("study_status", "skipped")
     elif kind in ("resources", "questions"):
         unit = event.get("unit")
         progress["sub"] = {"name": name, "done": event.get("completed") or 0, "total": event.get("total") or 0,

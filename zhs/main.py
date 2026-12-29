@@ -164,23 +164,32 @@ def _hike_resource_kind(node):
     return "其他"
 
 
-def _hike_units(node):
+_HIKE_MAX_DEPTH = 100
+
+
+def _hike_units(node, seen, active=frozenset()):
+    if not isinstance(node, dict):
+        raise ZHSError("智慧树翻转课章节返回格式异常")
     children = node.get("childList")
     if children is not None and not isinstance(children, list):
         raise ZHSError("智慧树翻转课章节返回格式异常")
     if children:
+        if len(active) >= _HIKE_MAX_DEPTH:
+            raise ZHSError("智慧树翻转课章节目录层级过深")
+        if id(node) in active:
+            raise ZHSError("智慧树翻转课章节目录存在循环引用")
+        path = active | {id(node)}
         for child in children:
-            if isinstance(child, dict):
-                yield from _hike_units(child)
+            yield from _hike_units(child, seen, path)
         return
 
-    node_id = _hike_number(node.get("id"))
-    if node_id <= 0:
-        return
     kind = _hike_resource_kind(node)
     # Empty childList is a leaf only when video/file metadata proves it is a resource.
     if children is not None and kind == "其他":
         return
+    node_id = _hike_number(node.get("id"))
+    if node_id <= 0:
+        raise ZHSError("智慧树翻转课资源缺少标识")
     total = _hike_number(node.get("totalTime")) if kind != "其他" else 0
     studied = _hike_number(node.get("studyTime"))
     done = total > 0 and studied >= total
@@ -195,6 +204,14 @@ def _hike_units(node):
             unit["note"] = "已学 %d/%d 分钟" % (studied // 60, total // 60)
         else:
             unit["note"] = "已学 %d/%d 秒" % (studied, total)
+    # Dedupe repeated leaves by normalized node id only; never merge by fileId.
+    identity = (unit["name"], kind, total, studied, _hike_number(node.get("dataType")),
+                _hike_number(node.get("fileId")), node.get("fileName"))
+    if node_id in seen:
+        if seen[node_id] != identity:
+            raise ZHSError("智慧树翻转课资源信息冲突")
+        return
+    seen[node_id] = identity
     yield unit
 
 
@@ -204,10 +221,9 @@ def hike_chapters(client, row):
     if not isinstance(nodes, list):
         raise ZHSError("智慧树翻转课资源目录返回格式异常")
     chapters = []
+    seen = {}
     for node in nodes:
-        if not isinstance(node, dict):
-            continue
-        units = list(_hike_units(node))
+        units = list(_hike_units(node, seen))
         if units:
             chapters.append({"name": node.get("name") or node.get("fileName") or "未命名章节", "units": units})
     return chapters

@@ -570,21 +570,37 @@ def _draft_question(node, qid, index):
     if not title and not continuation and not has_formula:
         return question
     question["title"] = "\n".join([title or question["title"], *continuation])
-    fields = {field.attrs.get("name"): field.attrs.get("value") or "" for field in node.find_all("input")
-              if field.attrs.get("type") == "hidden"}
+    fields = {}
+    for field in node.find_all("input"):
+        name = field.attrs.get("name")
+        if field.attrs.get("type") == "hidden" and name:
+            if name in fields:
+                return question
+            fields[name] = field.attrs.get("value") or ""
     kind = fields.get("answertype" + qid)
     answer = fields.get("answer" + qid)
+    standard = True
     if kind in ("0", "1"):
         options = {}
-        for block in content.find_all(class_name="answerBg"):
-            choice = block.find(class_name="num_option") or block.find(class_name="num_option_dx")
-            label = choice.attrs.get("data") if choice else ""
-            text = block.find(class_name="answer_p")
-            if not re.fullmatch("[A-Z]", label or "") or label in options or not text or not text.text():
+        blocks = list(_outer_blocks(content, {"hoverDiv", "answerBg"}))
+        # Only plain answerBg markup has a verified editing contract.
+        standard = content.find(class_name="hoverDiv") is None
+        for block in blocks:
+            choices = [child for child in block.find_all() if child.classes & {"num_option", "num_option_dx"}]
+            texts = list(block.find_all(class_name="answer_p"))
+            if len(choices) != 1 or len(texts) != 1 or not texts[0].text():
                 return question
-            if choice.text() and _option_label(block)[0] != label:
+            label, data = _option_label(block)
+            if standard:
+                data = choices[0].attrs.get("data") or ""
+                if not re.fullmatch("[A-Z]", data) or (choices[0].text() and label != data):
+                    return question
+                label = data
+            elif re.fullmatch("[A-Za-z]{1,2}", data) and data.upper() != label:
                 return question
-            options[label] = text.text()
+            if not re.fullmatch("[A-Z]", label) or label in options:
+                return question
+            options[label] = texts[0].text()
         if (len(options) < 2 or answer is None or set(answer) - options.keys()
                 or len(set(answer)) != len(answer) or (kind == "0" and len(answer) > 1)):
             return question
@@ -606,10 +622,11 @@ def _draft_question(node, qid, index):
         # Compound questions need their shared material and subquestions together.
         return question
     if answer is not None:
-        question.update(answer=answer, note="" if answer else "未作答")
+        note = "" if standard else "暂存答案请在学习通核对"
+        question.update(answer=answer, note=note if answer else "未作答")
         if has_formula:
             question["hasFormula"] = True
-        elif kind in ("0", "1", "3"):
+        elif standard and kind in ("0", "1", "3"):
             question["kind"] = {"0": "single", "1": "multiple", "3": "judge"}[kind]
     return question
 

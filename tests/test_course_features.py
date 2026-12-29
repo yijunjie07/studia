@@ -1,5 +1,7 @@
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 from core.settings import SettingsStore
@@ -131,6 +133,66 @@ class CourseFeaturesTest(unittest.TestCase):
         self.assertEqual(app.courses.list("zhs")["courses"][0]["id"], second["id"])
         with self.assertRaises(HttpError):
             app.courses.find_row(platform, first["id"])
+
+    def test_late_rule_cannot_restore_features_removed_by_a_newer_list(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = Studia(SettingsStore(directory))
+            platform = app.platforms["zhs"]
+            client = platform.client = Mock()
+            client.my_course_list.return_value = {"rows": [SHARED]}
+
+            def late_rule(*args):
+                client.score_shares.side_effect = None
+                client.score_shares.return_value = NEITHER
+                app.courses.list("zhs")
+                return EARNS
+
+            client.score_shares.side_effect = late_rule
+            for _ in range(2):
+                course, = app.courses.list("zhs")["courses"]
+                self.assertEqual(course["shares"], NEITHER)
+                self.assertFalse(app.courses.features(platform, platform.rows[0])["qa"])
+
+    def test_expired_shares_cannot_block_features_after_a_failed_refresh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = Studia(SettingsStore(directory))
+            platform = app.platforms["zhs"]
+            client = platform.client = Mock()
+            client.my_course_list.return_value = {"rows": [SHARED]}
+            client.score_shares.side_effect = RuntimeError("timeout")
+            platform.cache[("shares", "shared-1000091138")] = (0, NEITHER)
+            course, = app.courses.list("zhs")["courses"]
+            self.assertEqual(course["features"], app.courses.features(platform, platform.rows[0]))
+            self.assertTrue(course["features"]["qa"])
+
+    def test_failed_rule_read_keeps_a_fresh_concurrent_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = Studia(SettingsStore(directory))
+            platform = app.platforms["zhs"]
+            client = platform.client = Mock()
+            client.my_course_list.return_value = {"rows": [SHARED]}
+
+            reading, release = threading.Event(), threading.Event()
+
+            def delayed_rule(*args):
+                reading.set()
+                release.wait(5)
+                return NEITHER
+
+            def failed_rule(*args):
+                release.set()
+                first.result(timeout=5)
+                raise RuntimeError("timeout")
+
+            with ThreadPoolExecutor(1) as pool:
+                client.score_shares.side_effect = delayed_rule
+                first = pool.submit(app.courses.list, "zhs")
+                self.assertTrue(reading.wait(5))
+                client.score_shares.side_effect = failed_rule
+                course, = app.courses.list("zhs")["courses"]
+            self.assertEqual(client.score_shares.call_count, 2)
+            self.assertEqual(course["shares"], NEITHER)
+            self.assertFalse(app.courses.features(platform, platform.rows[0])["qa"])
 
     def test_out_of_order_list_keeps_latest_classes_and_notices(self):
         directory = tempfile.TemporaryDirectory()

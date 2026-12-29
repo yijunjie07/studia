@@ -156,10 +156,18 @@ class Courses:
             self._check_client(platform, client)
             # A late list must not register old classes and change current course links.
             rows = identify_courses(platform, rows) if sequence > platform.list_applied else []
-        shares = self._score_shares(platform, client, rows)
+        rules = self._score_shares(platform, client, rows)
         with self.app.lock, platform.cache_lock:
             self._check_client(platform, client)
             if sequence > platform.list_applied:
+                # Publish assessment rules with their list. An older request may
+                # still be waiting on one of the same courses.
+                for cid, entry in rules.items():
+                    key = ("shares", cid)
+                    if entry is not None:
+                        platform.cache[key] = entry
+                    elif key in platform.cache and time.time() - platform.cache[key][0] >= CACHE_TTL:
+                        platform.cache.pop(key)
                 if pid == "cx":
                     for row in rows:
                         known = platform.cache.get(("progress", _course_id(pid, row)))
@@ -170,7 +178,7 @@ class Courses:
                 platform.unread = (result.get("unread") or []) if isinstance(result, dict) else []
             else:
                 rows = platform.rows
-                shares = {cid: value for (kind, cid), (_, value) in platform.cache.items() if kind == "shares"}
+            shares = {cid: value for (kind, cid), (_, value) in platform.cache.items() if kind == "shares"}
             unread = platform.unread
         courses = [_course(pid, row, shares.get(_course_id(pid, row))) for row in rows]
         alike = Counter((course["name"], course["type"]) for course in courses)
@@ -180,15 +188,21 @@ class Courses:
         return {"courses": courses, "unread": unread}
 
     def _score_shares(self, platform, client, rows):
-        """Each shared course's assessment rule (course id -> shares), read side by side and kept a while.
-        A course whose rule cannot be read is left out, so it keeps the platform's features."""
+        """Each shared course's assessment rule (course id -> timestamp, shares), read side by side.
+        A failed refresh clears the expired rule when this list is applied."""
         shared = [row for row in rows if (row.get("zhs") or {}).get("kind") == "shared"]
 
         def read(row):
             z = row["zhs"]
             try:
-                return self.cached(platform, ("shares", _course_id(platform.id, row)), False,
-                                    lambda: client.score_shares(z["courseId"], z["recruitId"]), client=client)
+                with platform.cache_lock:
+                    self._check_client(platform, client)
+                    cached = platform.cache.get(("shares", _course_id(platform.id, row)))
+                    if cached and time.time() - cached[0] < CACHE_TTL:
+                        return cached
+                value = client.score_shares(z["courseId"], z["recruitId"])
+                if value is not None:
+                    return time.time(), value
             except AuthenticationExpired:
                 raise
             except Exception as exc:
@@ -199,7 +213,7 @@ class Courses:
             return {}
         with ThreadPoolExecutor(min(len(shared), INTERACTIVE_WORKERS)) as pool:
             found = list(pool.map(read, shared))
-        return {_course_id(platform.id, row): value for row, value in zip(shared, found) if value is not None}
+        return {_course_id(platform.id, row): value for row, value in zip(shared, found)}
 
     def score(self, pid, course_id, fresh=False):
         """One shared course's earned points per share (the 成绩分析 page), read when its page opens."""

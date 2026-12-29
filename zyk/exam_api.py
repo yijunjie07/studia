@@ -460,7 +460,8 @@ class ZykExamAPI:
         if not message:
             return None
         pending = {"message": message, "conflict": False}
-        if not stats or stats["total"] != expected or stats["filled"] != expected:
+        if (not stats or not stats.get("reliable", True)
+                or stats["total"] != expected or stats["filled"] != expected):
             return pending
         if not stats["right_positive"] and stats["fraction_sum"] in (None, "0"):
             return pending
