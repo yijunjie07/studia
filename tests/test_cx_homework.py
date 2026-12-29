@@ -5,6 +5,7 @@ import requests
 
 from core.auth import AuthenticationExpired, PlatformUnavailable
 from cx.api import CxApi, CxCaptchaRequired
+from cx.homework import decode_homework_draft
 
 
 HOME_URL = "https://mooc1.chaoxing.com/visit/stucoursemiddle"
@@ -126,8 +127,147 @@ def draft_read(form):
     return [Response(home()), Response(page(draft_item())), Response(form)]
 
 
+def matching_draft():
+    form = choice_draft().replace("2. (判断题) 2 是奇数", "2. (连线题) 连接城市和省份")
+    start = form.index('<input type="hidden" name="answertype11"')
+    end = form.index('</div>', start)
+    return form[:start] + """
+        <input type="hidden" name="answertype11" value="11">
+        <div class="stem_answer">
+          <div class="line_wid_half fr">
+            <div class="lineCt"><span data="internal-2">B．</span><div class="wid350">浙江</div></div>
+            <div class="lineCt"><span data="internal-1">A.</span><div class="wid350"><p>广东</p></div></div>
+          </div>
+          <div class="line_wid_half fl">
+            <div class="lineCt"><span data="internal-3">1、</span><div class="wid350">杭州</div></div>
+            <div class="lineCt"><span data="internal-4">2.</span><div class="wid350">广州</div></div>
+          </div>
+          <input type="hidden" name="answer11" value="private-pairs">
+        </div>""" + form[end:]
+
+
+def compound_draft():
+    head = choice_draft().split('<div class="questionLi singleQuesId" data="11">')[0]
+    head = head.replace("totalQuestionNum=2", "totalQuestionNum=4")
+    head = head.replace('name="answertype10" value="1"', 'name="answertype10" value="0"')
+    head = head.replace('value="AC"', 'value="A"')
+    return head + """
+      <div class="questionLi" data="20" typename="阅读理解">
+        <h3 class="mark_name">2. <span class="colorShallow">(阅读理解)</span>阅读下文</h3>
+        <p>材料第一段</p>
+        <h3>材料小标题</h3>
+        <p>材料第二段 <input type="hidden" value="hidden-token"></p>
+        <div class="clear"></div>
+        <p>不在材料里</p>
+        <input type="hidden" name="answertype20" value="0">
+        <input type="hidden" name="answer20" value="secret-answer-json">
+        <div class="readComprehensionQues">
+          <div class="reading_answer" data="201" itemid="item-secret" qtype="0">
+            <div class="reader_answer_tit">(1) <span class="read_type">(单选题)</span>第一问</div>
+            <p>题干补充段落</p>
+            <div class="stem_answer">
+              <div class="hoverDiv"><span class="num_option" data="A">A</span><div class="answer_p">甲</div></div>
+              <div class="answerBg"><span class="num_option" data="B">B</span><div class="answer_p">乙</div></div>
+              <script>var secret = 1;</script>
+            </div>
+          </div>
+          <div class="reading_answer" data="202" itemid="item-secret2" qtype="1">
+            <div class="reader_answer_tit">(2) 第二问</div>
+            <div class="stem_answer">
+              <div class="answerBg"><span class="num_option_dx" data="C">C</span><div class="answer_p">丙</div></div>
+              <div class="answerBg"><span class="num_option_dx" data="D">D</span><div class="answer_p">丁</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="questionLi" data="21" typename="共用选项">
+        <h3 class="mark_name">3. (共用选项) 选择对应项</h3>
+        <p>共用材料</p>
+        <div class="B-info">
+          <div class="stem_answer padleft20">
+            <div class="padbtom10"><span>A.</span><div class="p_wid805">选项甲</div></div>
+            <div class="padbtom10"><span>B.</span><div class="p_wid805">选项乙</div></div>
+          </div>
+          <div class="B-answer-ct">
+            <div class="B-tit">(1) 子题甲</div>
+            <div class="B-answerCon"><span choice_name="A" class="check_answer">A</span></div>
+            <input type="hidden" name="answer211" value="A">
+          </div>
+          <div class="B-answer-ct">
+            <div class="B-tit">(2) 子题乙</div>
+            <div class="B-answerCon"><span choice_name="B">B</span></div>
+            <input type="hidden" name="answer212" value="B">
+          </div>
+        </div>
+        <input type="hidden" name="answertype21" value="1">
+        <input type="hidden" name="answer21" value="A">
+      </div>
+      <div class="questionLi singleQuesId" data="30" typename="连线题">
+        <h3 class="mark_name">4. (连线题) 配对</h3>
+        <input type="hidden" name="answertype30" value="11">
+        <input type="hidden" name="answer30" value="">
+      </div>
+        <input type="hidden" name="standardEnc" value="original">
+        <input type="hidden" name="pyFlag" value="">
+        <input type="hidden" name="answerwqbid" value="">
+        <input type="hidden" name="knowledgeid" value="0">
+        <input type="hidden" name="mooc2" value="1">
+      </form>"""
+
+
 @patch("cx.api.time.sleep")
 class CxHomeworkTest(unittest.TestCase):
+    def test_matching_preview_shows_separate_groups_in_display_order_only(self, _sleep):
+        session = Session(*draft_read(matching_draft()))
+        result = CxApi(session=session).homework_preview(COURSE, "9001")
+        first, second = result["questions"]
+        self.assertEqual(first["answer"], "AC")
+        self.assertEqual(second.get("groups"), [["1. 杭州", "2. 广州"], ["B. 浙江", "A. 广东"]])
+        self.assertEqual(second["answer"], "")
+        self.assertIn("学习通", second["note"])
+        self.assertNotIn("kind", second)
+        self.assertNotIn("version", result)
+        self.assertNotIn("internal-", str(result))
+        self.assertNotIn("private-pairs", str(result))
+        self.assertEqual([method for method, _, _ in session.calls], ["GET"] * 3)
+
+    def test_ambiguous_or_media_matching_groups_fall_back_as_a_whole(self, _sleep):
+        form = matching_draft()
+        for changed in (form.replace("half fr", "half fl"), form.replace("A.", "B."),
+                        form.replace("杭州", ""), form.replace("广州", '<img src="private">'),
+                        form.replace("杭州", "<textarea>private</textarea>")):
+            with self.subTest():
+                session = Session(*draft_read(changed))
+                result = CxApi(session=session).homework_preview(COURSE, "9001")
+                item = result["questions"][1]
+                self.assertNotIn("groups", item)
+                self.assertNotIn("private", str(item))
+                self.assertTrue(item["note"])
+                self.assertNotIn("version", result)
+
+    def test_matching_markup_prevents_reusing_an_editable_version(self, _sleep):
+        original = choice_draft()
+        changed = original.replace("2 是奇数</h3>", '2 是奇数</h3><div class="line_wid_half fl"></div>')
+        session = Session(*draft_read(original), *draft_read(changed), *draft_read(changed))
+        api = CxApi(session=session)
+        version = api.homework_preview(COURSE, "9001")["version"]
+        with self.assertRaises(ValueError):
+            api.homework_submit(COURSE, "9001", version, confirmed=True)
+        self.assertNotIn("version", api.homework_preview(COURSE, "9001"))
+        self.assertTrue(all(method == "GET" for method, _, _ in session.calls))
+
+    def test_partial_compound_markup_overrides_stale_judge_type(self, _sleep):
+        base = choice_draft()
+        cases = [base.replace("2 是奇数</h3>", '配对</h3><div class="%s"></div>' % marker)
+                 for marker in ("reading_answer", "B-answer-ct", "lineCt")]
+        cases.append(base.replace('data="11"', 'data="11" typename="阅读理解"'))
+        for index, form in enumerate(cases):
+            with self.subTest(case=index):
+                result = CxApi(session=Session(*draft_read(form))).homework_preview(COURSE, "9001")
+                self.assertNotIn("version", result)
+                self.assertNotIn("kind", result["questions"][1])
+                self.assertEqual(result["questions"][1]["answer"], "")
+
     def test_manual_save_then_confirm_the_reread_version(self, _sleep):
         form = choice_draft()
         saved = choice_draft("A").replace('value="false"', 'value="true"')
@@ -302,6 +442,117 @@ class CxHomeworkTest(unittest.TestCase):
         self.assertNotIn("secret", str(first))
         self.assertEqual(second["answer"], "甲；乙")
         self.assertEqual(last["answer"], "翻译结果")
+
+    def test_compound_preview_splits_reading_and_shared_options_read_only(self, _sleep):
+        form = compound_draft()
+        session = Session(*draft_read(form))
+        preview = CxApi(session=session).homework_preview(COURSE, "9001")
+        self.assertNotIn("version", preview)
+        self.assertEqual(len(preview["questions"]), 4)
+        normal, reading, shared, matching = preview["questions"]
+        self.assertEqual(normal["kind"], "single")
+        self.assertNotIn("parts", matching)
+        self.assertEqual(matching["options"], [])
+
+        self.assertEqual(reading["title"], "2. (阅读理解) 阅读下文")
+        self.assertEqual(reading["material"], "材料第一段\n材料小标题\n材料第二段")
+        self.assertEqual(reading["options"], [])
+        self.assertEqual(reading["answer"], "")
+        self.assertEqual(reading["note"], "暂存答案请在学习通核对")
+        self.assertNotIn("kind", reading)
+        self.assertEqual(reading["parts"], [
+            {"title": "(1) (单选题) 第一问\n题干补充段落", "options": ["A. 甲", "B. 乙"]},
+            {"title": "(2) 第二问", "options": ["C. 丙", "D. 丁"]},
+        ])
+
+        self.assertEqual(shared["material"], "共用材料")
+        self.assertEqual(shared["options"], ["A. 选项甲", "B. 选项乙"])
+        self.assertEqual(shared["answer"], "")
+        self.assertEqual(shared["note"], "暂存答案请在学习通核对")
+        self.assertNotIn("kind", shared)
+        self.assertEqual(shared["parts"], [
+            {"title": "(1) 子题甲", "options": []},
+            {"title": "(2) 子题乙", "options": []},
+        ])
+        for leaked in ("hidden-token", "answer20", "answer21", "check_answer", "choice_name",
+                       "item-secret", "var secret", "不在材料里"):
+            self.assertNotIn(leaked, str(preview))
+
+        draft = decode_homework_draft(form, {
+            "courseId": "101", "classId": "202", "cpi": "303", "workId": "9001", "answerId": "404",
+        })
+        self.assertIsNone(draft.form)
+        with self.assertRaisesRegex(ValueError, "只能在学习通处理"):
+            draft.payload(["B", "", "", ""], submit=False)
+        self.assertTrue(all(m == "GET" for m, _, _ in session.calls))
+
+    def test_aria_hidden_reading_number_still_delimits_visible_material(self, _sleep):
+        form = compound_draft().replace(
+            '<h3 class="mark_name">2. <span class="colorShallow">(阅读理解)</span>阅读下文</h3>',
+            '<h3 class="mark_name" aria-hidden="true">private</h3>')
+        result = CxApi(session=Session(*draft_read(form))).homework_preview(COURSE, "9001")
+        reading = result["questions"][1]
+        self.assertEqual(reading["title"], "第 2 题")
+        self.assertEqual(reading.get("material"), "材料第一段\n材料小标题\n材料第二段")
+        self.assertEqual([len(part["options"]) for part in reading["parts"]], [2, 2])
+        self.assertNotIn("private", str(result))
+        self.assertNotIn("version", result)
+
+    def test_shared_option_marker_can_precede_the_options_and_split_question_titles(self, _sleep):
+        form = compound_draft().replace('<div class="B-info">',
+                                        '<div class="stem_answer"><p class="B-info">共用选项</p>')
+        form = form.replace('<div class="B-tit">(1) 子题甲</div>', '<p class="B-tit">(1)</p><p>子题甲</p>')
+        form = form.replace('name="answer21" value="A">',
+                            'name="answer21" value="A"><span class="asFlagBtn"><svg></svg>标记</span>')
+        result = CxApi(session=Session(*draft_read(form))).homework_preview(COURSE, "9001")
+        row = result["questions"][2]
+        self.assertEqual(row["options"], ["A. 选项甲", "B. 选项乙"])
+        self.assertEqual(row["parts"][0], {"title": "(1)\n子题甲", "options": []})
+        self.assertEqual(row["material"], "共用材料")
+        self.assertNotIn("version", result)
+
+    def test_draft_omits_hidden_text_controls_and_scripts_from_all_compound_fields(self, _sleep):
+        hidden = ('<script>private()</script><p hidden>private</p><textarea>private</textarea>'
+                  '<span style="display: none">private</span><span aria-hidden="true">private</span>')
+        reading = compound_draft().replace("<p>材料第一段", hidden + "<p>材料第一段")
+        reading = reading.replace("第一问", "第一问" + hidden).replace("选项乙", "选项乙" + hidden)
+        matching = matching_draft().replace("杭州", '杭州<span hidden>private</span>')
+        for form, expected in ((reading, "材料第一段"), (matching, "1. 杭州")):
+            with self.subTest(expected=expected):
+                result = CxApi(session=Session(*draft_read(form))).homework_preview(COURSE, "9001")
+                self.assertIn(expected, str(result))
+                self.assertNotIn("private", str(result))
+                self.assertNotIn("version", result)
+
+    def test_incomplete_compound_and_media_stay_read_only(self, _sleep):
+        base = compound_draft()
+        # Missing answer_p in one subquestion: never show partial options or answers.
+        broken_reading = base.replace('<div class="answer_p">乙</div>', "")
+        # Media inside material must fall back to platform note.
+        media_reading = base.replace("材料第一段", '<img src="https://example.com/x.png">材料第一段')
+        # The second subquestion is intact but the first lost its wrapper.
+        broken_shared = base.replace('<div class="B-answer-ct">', '<div>', 1)
+        second = '<div class="reading_answer" data="202"'
+        duplicate_reading = base.replace(second, '</div><div class="readComprehensionQues">' + second)
+        # Missing shared option text.
+        broken_opt = base.replace('<div class="p_wid805">选项乙</div>', "")
+        missing_choice = base.replace('<div class="answerBg"><span class="num_option" data="B">B</span>'
+                                      '<div class="answer_p">乙</div></div>', "")
+        cases = ((broken_reading, 1), (media_reading, 1), (broken_shared, 2), (broken_opt, 2),
+                 (missing_choice, 1), (duplicate_reading, 1))
+        for html, target in cases:
+            with self.subTest(target=target, html=html[:40]):
+                session = Session(*draft_read(html))
+                preview = CxApi(session=session).homework_preview(COURSE, "9001")
+                self.assertNotIn("version", preview)
+                self.assertEqual(len(preview["questions"]), 4)
+                q = preview["questions"][target]
+                self.assertEqual(q["answer"], "")
+                self.assertEqual(q["options"], [])
+                self.assertNotIn("kind", q)
+                self.assertNotIn("parts", q)
+                self.assertNotIn("material", q)
+                self.assertIn("请在学习通查看", q["note"])
 
     def test_preview_checks_identity_and_never_retries_the_draft_request(self, _sleep):
         form = draft_form()

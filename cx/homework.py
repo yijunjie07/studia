@@ -3,11 +3,12 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from itertools import chain
 from typing import Optional, Tuple
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from core.text import clean_html_text
-from cx.decode import _tree
+from cx.decode import _Node, _tree
 
 
 LIST_URL = "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/list"
@@ -300,11 +301,163 @@ def decode_homework_page(text, *, enrollment=None):
     raise ValueError("页面不是可识别的作业列表")
 
 
+_PREVIEW_SKIP = {"script", "style", "textarea", "select", "button", "noscript", "template"}
+_PREVIEW_MEDIA = {"iframe", "video", "audio", "img", "svg", "object", "embed"}
+_STEM_END = {"clear", "stem_answer", "readComprehensionQues", "B-info", "B-answer-ct", "B-answerCon"}
+_COMPOUND_MARKERS = {"readComprehensionQues", "reading_answer", "reader_answer_tit",
+                     "B-info", "B-answer-ct", "B-tit", "B-answerCon", "line_wid_half", "lineCt"}
+_COMPOUND_TYPES = {"阅读理解", "连线题", "共用选项", "共用备选答案", "共用备选答案题"}
+
+
+def _preview_content(node):
+    """Remove controls and hidden subtrees before finding titles, choices or material."""
+    visible = _Node(node.tag, node.attrs)
+    for child in node.children:
+        if isinstance(child, str):
+            visible.children.append(child)
+            continue
+        if child.tag == "input":
+            # Inputs delimit the stem. Discard all attributes, including saved answer data.
+            visible.children.append(_Node("input", {}))
+            continue
+        style = re.sub(r"\s+", "", child.attrs.get("style") or "").lower()
+        if (child.tag in _PREVIEW_SKIP or "asFlagBtn" in child.classes or "hidden" in child.attrs
+                or "display:none" in style or "visibility:hidden" in style):
+            continue
+        if (child.attrs.get("aria-hidden") or "").lower() == "true":
+            # Some pages hide only the number. Keep its position, never its contents.
+            if child.tag == "h3" and "mark_name" in child.classes:
+                visible.children.append(_Node("h3", {"class": "mark_name"}))
+            continue
+        visible.children.append(_preview_content(child))
+    return visible
+
+
+def _following_texts(root, heading):
+    """Rich text may continue in sibling paragraphs after the numbered heading."""
+    for parent in chain((root,), root.find_all()):
+        if heading not in parent.children:
+            continue
+        for child in parent.children[parent.children.index(heading) + 1:]:
+            if isinstance(child, str):
+                yield child
+            elif child.tag in ("input", "form") or child.classes & _STEM_END:
+                break
+            elif text := child.text():
+                yield text
+        break
+
+
+def _outer_blocks(root, classes):
+    # An option can have both a hoverDiv wrapper and an inner answerBg.
+    for child in root.children:
+        if isinstance(child, str):
+            continue
+        if child.classes & classes:
+            yield child
+        else:
+            yield from _outer_blocks(child, classes)
+
+
+def _option_lines(blocks, text_class):
+    """Use printed labels in DOM order. The platform's data values may be unrelated IDs."""
+    options = {}
+    for block in blocks:
+        label_node = block.find(class_name="num_option") or block.find(class_name="num_option_dx") or block.find("span")
+        texts = list(block.find_all(class_name=text_class))
+        label = label_node.text().rstrip(".．、:：").upper() if label_node else ""
+        if not re.fullmatch(r"[A-Z]{1,2}|[0-9]+", label) or label in options:
+            return None
+        if len(texts) != 1 or not texts[0].text():
+            return None
+        options[label] = texts[0].text()
+    return ["%s. %s" % pair for pair in options.items()]
+
+
+def _matching_groups(node):
+    stem = node.find(class_name="stem_answer")
+    halves = list(stem.find_all(class_name="line_wid_half")) if stem else []
+    if len(halves) != 2:
+        return None
+    groups = []
+    for side in ("fl", "fr"):
+        matches = [half for half in halves if half.classes & {"fl", "fr"} == {side}]
+        if len(matches) != 1:
+            return None
+        lines = _option_lines(matches[0].find_all(class_name="lineCt"), "wid350")
+        if not lines:
+            return None
+        groups.append(lines)
+    return groups
+
+
+def _draft_parts(node, shared):
+    part_class, title_class = ("B-answer-ct", "B-tit") if shared else ("reading_answer", "reader_answer_tit")
+    parts = []
+    for sub in _outer_blocks(node, {part_class}):
+        heading = sub.find(class_name=title_class)
+        if not heading or not heading.text() or sub.find(class_name=part_class):
+            return None
+        title = "\n".join([heading.text(), *_following_texts(sub, heading)])
+        options = []
+        if not shared:
+            blocks = _outer_blocks(sub, {"hoverDiv", "answerBg"})
+            options = _option_lines(blocks, "answer_p")
+            if options is None or len(options) == 1 or (not options and sub.attrs.get("qtype") in ("0", "1")):
+                return None
+        parts.append({"title": title, "options": options})
+    # A stray title means one of the subquestions lost its wrapper.
+    if len(parts) != len(list(node.find_all(class_name=title_class))):
+        return None
+    return parts
+
+
+def _compound_question(node, question):
+    content = _preview_content(node)
+    heading = content.find(class_name="mark_name")
+    if not heading:
+        return question
+    if any(child.tag in _PREVIEW_MEDIA for child in content.find_all()):
+        question["note"] = "此题含图片或其他内容，请在学习通查看"
+        return question
+    question["title"] = heading.text() or question["title"]
+    readings = list(content.find_all(class_name="readComprehensionQues"))
+    shared = content.find(class_name="B-info") is not None
+    matching = content.find(class_name="line_wid_half") is not None
+    if len(readings) + shared + matching != 1:
+        return question
+    if matching:
+        groups = _matching_groups(content)
+        if not groups:
+            return question
+        question["groups"] = groups
+    else:
+        parts = _draft_parts(content if shared else readings[0], shared)
+        if not parts:
+            return question
+        if shared:
+            # B-info may be just the caption, with the options and parts beside it.
+            options = _option_lines(content.find_all(class_name="padbtom10"), "p_wid805")
+            if not options or len(options) < 2:
+                return question
+            question["options"] = options
+        question["parts"] = parts
+    material = "\n".join(_following_texts(content, heading))
+    if material:
+        question["material"] = material
+    question["note"] = "暂存答案请在学习通核对"
+    return question
+
+
 def _draft_question(node, qid, index):
     heading = node.find(class_name="mark_name")
     question = {"title": "第 %d 题" % index, "options": [], "answer": "", "note": "请在学习通查看此题"}
     if heading is None or not heading.text():
         return question
+    # Structural markers take precedence over a stale hidden single-choice or judge type.
+    if ((node.attrs.get("typename") or "").strip() in _COMPOUND_TYPES
+            or any(child.classes & _COMPOUND_MARKERS for child in node.find_all())):
+        return _compound_question(node, question)
     if any(child.tag in ("script", "style", "iframe", "video", "audio", "img", "svg")
            for child in node.find_all()):
         question["note"] = "此题含图片或其他内容，请在学习通查看"

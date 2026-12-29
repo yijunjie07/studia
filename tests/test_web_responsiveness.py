@@ -811,6 +811,94 @@ class WebResponsivenessTests(unittest.TestCase):
         self.assertEqual(self.page.locator("[data-hw-preview]").count(), 0)
         self.assertEqual(errors, [])
 
+    def test_cx_homework_compound_preview_is_readonly(self):
+        self.server.release_courses.set()
+        self.server.admin = True
+        self.server.platforms = [CX_PLATFORM]
+        self.server.cx_courses = [dict(CX_COURSE, features={"answer": True, "study": True})]
+        self.server.cx_tasks = [{"id": "homework-123", "name": "综合作业", "category": "独立作业", "status": "暂存",
+                                 "preview": True, "available": False, "done": False}]
+        material = "第一段材料<script>window.__xss=1</script>\n第二段换行"
+        long_item = "A. " + "很长未断行选项" * 30
+        reply = {"version": "ver-compound", "questions": [
+            {"kind": "single", "title": "1. 阅读材料", "material": material,
+             "options": ["A. 共用甲", "B. 共用乙"],
+             "parts": [{"title": "（1）子题一", "options": ["A. 子甲", "B. 子乙"]},
+                       {"title": "（2）子题二", "options": ["A. 子丙", "B. 子丁"]}],
+             "answer": "private-raw-answer", "note": "暂存答案请在学习通核对"},
+            {"kind": "single", "title": "2. 连线题", "groups": [["1. 春", "2. 秋"], [long_item, "B. 暖"]],
+             "answer": "", "note": "暂存答案请在学习通核对"},
+            {"kind": "single", "title": "3. 普通单选", "options": ["A. 对", "B. 错"], "answer": "B", "note": ""},
+        ]}
+        self.server.preview_handler = lambda body: (200, reply)
+        errors = []
+        self.page.on("pageerror", lambda err: errors.append(str(err)))
+        self.page.goto(self.base + "#/course/cx/cx-1/answer", wait_until="domcontentloaded")
+        self.page.locator('[data-hw-preview="homework-123"]').wait_for(timeout=3000)
+        self.page.locator('[data-hw-preview="homework-123"]').click()
+        dialog = self.page.locator("dialog.modal.draft_preview[open]")
+        dialog.locator(".draft_q").nth(2).wait_for(timeout=3000)
+
+        # Any compound question forces the whole draft read-only despite kind/version.
+        self.assertEqual(dialog.locator("input, [data-draft-opt], [data-hw-save], [data-hw-submit]").count(), 0)
+        self.assertIn("暂存答案：B", dialog.locator(".draft_q").nth(2).text_content())
+        self.assertEqual(self.server.save_bodies, [])
+        self.assertEqual(self.server.submit_bodies, [])
+
+        q0 = dialog.locator(".draft_q").nth(0)
+        mat = q0.locator(".draft_material")
+        self.assertEqual(mat.count(), 1)
+        self.assertEqual(mat.text_content(), material)
+        self.assertEqual(mat.evaluate("el => getComputedStyle(el).whiteSpace"), "pre-wrap")
+        self.assertNotIn("private-raw-answer", q0.text_content())
+        self.assertEqual(dialog.text_content().count("请在学习通核对"), 1)
+        self.assertIn("只读", dialog.locator(".draft_ans.note").text_content())
+        # Shared options appear once before parts; each part shows its own stem and options in order.
+        self.assertEqual(q0.locator(":scope > .draft_opts > li").all_text_contents(), ["A. 共用甲", "B. 共用乙"])
+        parts = q0.locator(".draft_part")
+        self.assertEqual(parts.count(), 2)
+        self.assertIn("（1）子题一", parts.nth(0).locator(".draft_qtitle").text_content())
+        self.assertEqual(parts.nth(0).locator(".draft_opts li").all_text_contents(), ["A. 子甲", "B. 子乙"])
+        self.assertIn("（2）子题二", parts.nth(1).locator(".draft_qtitle").text_content())
+        self.assertEqual(parts.nth(1).locator(".draft_opts li").all_text_contents(), ["A. 子丙", "B. 子丁"])
+        pos = q0.evaluate("""el => {
+            const shared = el.querySelector(":scope > .draft_opts");
+            const first = el.querySelector(".draft_part");
+            return shared.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING;
+        }""")
+        self.assertTrue(pos)
+
+        # Matching groups are labeled and stacked, never paired side by side.
+        q1 = dialog.locator(".draft_q").nth(1)
+        labels = q1.locator(".draft_grouptitle").all_text_contents()
+        self.assertEqual(labels, ["第 1 组", "第 2 组"])
+        groups = q1.locator(".draft_group")
+        self.assertEqual(groups.nth(0).locator("li").all_text_contents(), ["1. 春", "2. 秋"])
+        self.assertEqual(groups.nth(1).locator("li").all_text_contents(), [long_item, "B. 暖"])
+        g1 = groups.nth(0).bounding_box()
+        g2 = groups.nth(1).bounding_box()
+        self.assertGreaterEqual(g2["y"], g1["y"] + g1["height"] - 1)
+
+        self.assertEqual(dialog.locator("script").count(), 0)
+        self.assertIsNone(self.page.evaluate("() => window.__xss"))
+        self.assertNotIn("第一段材料", self.page.evaluate("() => JSON.stringify(localStorage) + JSON.stringify(sessionStorage)"))
+        for theme in ("", "night"):
+            self.page.evaluate("(t) => { document.documentElement.dataset.theme = t; }", theme)
+            self.assertGreaterEqual(self._contrast_ratio(".draft_material"), 4.5)
+            self.assertGreaterEqual(self._contrast_ratio(".draft_grouptitle"), 4.5)
+
+        self.page.set_viewport_size({"width": 360, "height": 780})
+        self.page.wait_for_timeout(300)
+        box = dialog.bounding_box()
+        self.assertGreaterEqual(box["x"], 0)
+        self.assertLessEqual(box["x"] + box["width"], 361)
+        self.assertLessEqual(self.page.evaluate("() => document.documentElement.scrollWidth"), 360)
+        overflow = self.page.evaluate("() => [...document.querySelectorAll('.draft_body, .draft_material, .draft_opts')]"
+                                     ".some((el) => el.scrollWidth > el.clientWidth + 1)")
+        self.assertFalse(overflow)
+        self.assertEqual(len(self.server.preview_bodies), 1)
+        self.assertEqual(errors, [])
+
     def test_cx_homework_draft_preview_handles_loading_errors_and_stale_contexts(self):
         self.server.release_courses.set()
         self.server.admin = True

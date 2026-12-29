@@ -168,7 +168,7 @@ async function loadEarned(p, c, fresh = false) {
 const STAMP = { 考试: "k", 测验: "c" };
 
 // Draft preview: fetched on click and kept only in this closure and dialog, never in state, logs or storage.
-// Editable only when the server gives a version and every question is single/multiple/judge; otherwise read-only.
+// Editable only when the server gives a version and every question is a plain single/multiple/judge; otherwise read-only.
 function openHomeworkPreview(c, x) {
   document.querySelectorAll("dialog.draft_preview").forEach((el) => el.close());
   const owner = `${session.mode}:${session.user?.id || "local"}`;
@@ -196,8 +196,10 @@ function openHomeworkPreview(c, x) {
   dialog.showModal();
 
   const KINDS = ["single", "multiple", "judge"];
+  const hasCompound = (q) => q?.material != null || q?.parts != null || q?.groups != null;
   const isEditable = (r) => typeof r?.version === "string" && r.version.trim() !== ""
-    && Array.isArray(r.questions) && r.questions.length > 0 && r.questions.every((q) => KINDS.includes(q?.kind));
+    && Array.isArray(r.questions) && r.questions.length > 0
+    && r.questions.every((q) => KINDS.includes(q?.kind) && !hasCompound(q));
   const letterOf = (o) => (String(o).trim().match(/^([A-Z])/) || ["", ""])[1];
   const normAnswer = (q) => {
     const a = String(q?.answer ?? "").trim();
@@ -236,12 +238,29 @@ function openHomeworkPreview(c, x) {
   };
 
   const paintReadonly = (questions) => {
+    const optionsHtml = (items) => Array.isArray(items) && items.length
+      ? `<ul class="draft_opts">${items.map((o) => `<li>${esc(o)}</li>`).join("")}</ul>` : "";
+    const answerHtml = (q) => {
+      if (hasCompound(q)) return "";
+      if (String(q?.answer ?? "").trim()) return `<p class="draft_ans">暂存答案：${esc(q.answer)}</p>`;
+      return `<p class="draft_ans note">${esc(String(q?.note ?? "").trim() || "未暂存答案")}</p>`;
+    };
+    if (questions.some(hasCompound)) {
+      $(".draft_body", dialog).insertAdjacentHTML("beforebegin",
+        '<p class="draft_ans note">整份只读，复杂题答案请在学习通核对</p>');
+    }
     $(".draft_body", dialog).innerHTML = questions.length ? questions.map((q) => {
-      const options = Array.isArray(q?.options) ? q.options : [];
-      const answer = String(q?.answer ?? "").trim(), note = String(q?.note ?? "").trim();
+      const parts = Array.isArray(q?.parts) ? q.parts.filter(Boolean) : [];
+      const groups = Array.isArray(q?.groups) ? q.groups.filter(Array.isArray) : [];
+      const material = typeof q?.material === "string" ? q.material : "";
       return `<div class="draft_q"><p class="draft_qtitle">${esc(q?.title)}</p>
-        ${options.length ? `<ul class="draft_opts">${options.map((o) => `<li>${esc(o)}</li>`).join("")}</ul>` : ""}
-        <p class="draft_ans${answer ? "" : " note"}">${answer ? `暂存答案：${esc(q.answer)}` : esc(note || "未暂存答案")}</p></div>`;
+        ${material.trim() ? `<p class="draft_material">${esc(material)}</p>` : ""}
+        ${optionsHtml(q?.options)}
+        ${parts.map((p) => `<div class="draft_part"><p class="draft_qtitle">${esc(p.title)}</p>
+          ${optionsHtml(p.options)}</div>`).join("")}
+        ${groups.map((g, i) => `<div class="draft_group"><p class="draft_grouptitle">第 ${i + 1} 组</p>
+          ${optionsHtml(g)}</div>`).join("")}
+        ${answerHtml(q)}</div>`;
     }).join("") : '<p class="draft_status">没有可预览的题目</p>';
   };
 
