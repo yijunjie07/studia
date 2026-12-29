@@ -75,8 +75,15 @@ def card_dtype(card):
 
 def _verified(result, client, course, job):
     """A write the answer cannot confirm is only worth an unverified note, never a second write."""
-    if isinstance(result, dict) and result.get("isPassed") is True:
-        return True
+    if result is not None:
+        if not isinstance(result, dict):
+            return False
+        status = result.get("status")
+        acknowledged = result.get("isPassed") is True or status is True or str(status).lower() in {
+            "true", "success", "ok", "200"
+        }
+        if not acknowledged:
+            return False
     try:
         return client.unit_passed(course, job) is True
     except (AuthenticationExpired, RequestRateLimited, CxCaptchaRequired, PlatformRefusal):

@@ -108,6 +108,13 @@ class UnclearWriteTest(unittest.TestCase):
         self.assertFalse(handle_document(client, COURSE, JOB, "8001", "jtoken"))
         client.complete_document.assert_called_once()
 
+    def test_missing_business_status_is_not_accepted_even_if_recheck_says_passed(self):
+        client = Mock()
+        client.complete_document.return_value = {}
+        client.unit_passed.return_value = True
+        self.assertFalse(handle_document(client, COURSE, JOB, "8001", "jtoken"))
+        client.unit_passed.assert_not_called()
+
 
 class ParameterTest(unittest.TestCase):
     """The write parameters come from the real course/user values (§1.3, §4.2, §4.5)."""
