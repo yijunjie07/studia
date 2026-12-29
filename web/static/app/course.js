@@ -392,10 +392,11 @@ function renderCourse(p, c, tab, full = false) {
     const job = state.jobs.find((j) => j.platform === p.id && j.course === c.id && isAnswer(j) && j.state === "running");
     const sheet = job ? answerRows(runOf(job.id)) : null;
     const rowOf = (x) => sheet?.find((r) => (r.id != null ? String(r.id) === String(x.id) : r.name === x.name));
+    const readonlyCategory = (label) => p.id === "cx" && (label === "独立作业" || label === "随堂测验");
     const row = (x) => {
-      if (x.category === "独立作业") {
+      if (readonlyCategory(x.category)) {
         const note = [x.status, x.deadline].filter(Boolean).join(" · ");
-        const preview = p.id === "cx" && x.status === "暂存" && x.preview === true;
+        const preview = x.category === "独立作业" && x.status === "暂存" && x.preview === true;
         return `<div class="paper readonly${preview ? " has_preview" : ""}" data-key="${esc(x.id)}"><span class="pname"><b>${esc(x.name)}</b><small>${esc(note)}</small></span>${preview ? `<button type="button" class="link" data-hw-preview="${esc(x.id)}">预览草稿</button>` : ""}</div>`;
       }
       const r = rowOf(x), on = sheet ? Boolean(r) : selected.has(x.id);
@@ -413,27 +414,29 @@ function renderCourse(p, c, tab, full = false) {
         <span>${pill}</span>
         <span class="score ${x.score == null ? "none" : /满分/.test(x.status) ? "full" : ""}">${x.score == null ? "—" : esc(x.score)}</span></button>`;
     };
-    const order = ["作业", "附件作业", "测验", "章节测验", "独立作业", "考试"];
+    const order = ["作业", "附件作业", "测验", "章节测验", "独立作业", "随堂测验", "考试"];
     const rank = (label) => (order.includes(label) ? order.indexOf(label) : order.length);
     const categories = [...new Set(papers.map((x) => x.category))].sort((a, b) => rank(a) - rank(b));
     const n = selected.size;
     const notices = state.paperNotices?.[k] || [];
     const noticeHtml = notices.map((message) => `<div class="notice">${esc(message)}</div>`).join("");
-    const onlyHomework = categories.length === 1 && categories[0] === "独立作业";
+    const onlyReadonly = categories.length > 0 && categories.every(readonlyCategory);
     // The list is kept for a while; an exam opened on the platform or a paper the teacher just added shows after this.
     const refresh = `<button class="link" data-papers-fresh="${esc(k)}" ${loadingPapers.has(k) ? "disabled" : ""}>${loadingPapers.has(k) ? "正在刷新…" : "刷新列表"}</button>`;
     const listHtml = categories.map((label) => {
-      const list = papers.filter((x) => x.category === label), open = list.filter((x) => x.available);
+      const list = papers.filter((x) => x.category === label);
+      const open = readonlyCategory(label) ? [] : list.filter((x) => x.available);
       const all = open.length && open.every((x) => selected.has(x.id));
-      const aside = label === "独立作业" ? "请在学习通处理" : `${open.length} / ${list.length} 份可选`;
-      return `<div class="section"><h2>${esc(label)}</h2><span class="aside">${aside}</span>${onlyHomework ? refresh : ""}
+      const aside = readonlyCategory(label) ? (label === "随堂测验" ? "仅查看" : "请在学习通处理")
+        : `${open.length} / ${list.length} 份可选`;
+      return `<div class="section"><h2>${esc(label)}</h2><span class="aside">${aside}</span>${onlyReadonly && label === categories[0] ? refresh : ""}
           ${open.length > 1 && !sheet ? `<button class="link" data-pick-all="${esc(label)}">${all ? "取消全选" : "全选"}</button>` : ""}</div>
         <div class="papers">${list.map(row).join("")}</div>`;
     }).join("");
     body = noticeHtml + (listHtml || `<div class="empty">${notices.length ? refresh : `这门课没有作业、测验或考试 · ${refresh}`}</div>`);
     // While it runs, the player bar below carries the progress and the stop button.
-    // A page with only read-only homework has nothing to submit: keep the refresh, skip the action bar.
-    if (categories.length && !sheet && !onlyHomework) body += `<div class="dock"><span class="info"><span>${answerBlock ? esc(answerBlock) : n ? `已选 <b>${n}</b> 份` : "勾选要作答的试卷"}</span>${refresh}</span>
+    // A page with only read-only items has nothing to submit: keep one refresh, skip the action bar.
+    if (categories.length && !sheet && !onlyReadonly) body += `<div class="dock"><span class="info"><span>${answerBlock ? esc(answerBlock) : n ? `已选 <b>${n}</b> 份` : "勾选要作答的试卷"}</span>${refresh}</span>
       <button class="btn" data-save ${n && !answerBlock ? "" : "disabled"}>仅生成答案</button>
       <button class="btn primary" data-submit data-confirm="再按一次，交 ${n} 份卷" ${n && !answerBlock ? "" : "disabled"}>AI 作答并交卷</button></div>`;
   }

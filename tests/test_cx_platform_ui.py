@@ -342,7 +342,8 @@ class CxSourceTest(unittest.TestCase):
 
 COURSE_STUBS = {
     "base.js": 'export const $ = () => null; export const ICON = {play:"play",repeat:"repeat"}; '
-               'export const esc = (x) => String(x ?? ""); export const inkOf = () => "#000"; '
+               'export const esc = (x) => String(x ?? "").replace(/[&<>"\']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","\'":"&#39;"}[c] || "&quot;")); '
+               'export const inkOf = () => "#000"; '
                'export const store = {get:(k,v)=>v,set:()=>{}};',
     "api.js": 'export const ago=()=>""; export const api=async()=>({}); export const blocker=()=>""; '
               'export const key=(...x)=>x.join(":"); export const runOf=()=>[]; export const selectedOf=()=>new Set(); '
@@ -655,6 +656,21 @@ state.papers[k] = [quiz, homework];
 renderCourse(platform, course, "answer", true);
 const mixed = globalThis.rendered;
 
+const classQuiz1 = {id:"class-quiz-123", name:"随堂测<一>", category:"随堂测验", status:"已保存",
+  deadline:"2026-03-01 10:00", available:false, done:false, score:null};
+const classQuiz2 = {id:"class-quiz-124", name:"<b>随堂测二</b>", category:"随堂测验", status:"进行中<script>",
+  deadline:"截止 <12:00>", available:false, done:false, score:null};
+state.papers[k] = [classQuiz1, classQuiz2];
+renderCourse(platform, course, "answer", true);
+const classQuizOnly = globalThis.rendered;
+state.papers[k] = [homework, {...homework, id:"homework-draft", name:"草稿作业", status:"暂存", preview:true}, classQuiz1];
+renderCourse(platform, course, "answer", true);
+const bothReadonly = globalThis.rendered;
+const quiz2 = {...quiz, id:"work-10", name:"第二章测验"};
+state.papers[k] = [quiz, quiz2, classQuiz1];
+renderCourse(platform, course, "answer", true);
+const classQuizMixed = globalThis.rendered;
+
 state.papers[k] = [];
 state.paperNotices = {[k]: ["独立作业暂时没读到：接口超时"]};
 renderCourse(platform, course, "answer", true);
@@ -663,13 +679,17 @@ const failed = globalThis.rendered;
 state.papers[k] = [];
 state.paperNotices = {};
 const zhs = {id:"zhs", name:"智慧树", short:"智慧树", features:{study:true, answer:true, review:true, qa:true}};
+state.papers["mooc:c1"] = [{...quiz, category:"随堂测验", id:"3-1"}];
+renderCourse({...platform, id:"mooc", name:"智慧职教", short:"智慧职教"}, {...course, id:"c1", kind:"mooc"}, "answer", true);
+const otherQuiz = globalThis.rendered;
 const hike = {id:"hike-1", name:"翻转课堂", kind:"hike", type:"翻转课",
   features:{study:false, answer:false, review:false, qa:false}};
 renderCourse(zhs, hike, "study", true);
 const hikeStudy = globalThis.rendered;
 renderCourse(zhs, hike, "answer", true);
 const hikeAnswer = globalThis.rendered;
-process.stdout.write(JSON.stringify({homeworkOnly, mixed, failed, hikeStudy, hikeAnswer}));
+process.stdout.write(JSON.stringify({homeworkOnly, mixed, classQuizOnly, bothReadonly, classQuizMixed,
+  otherQuiz, failed, hikeStudy, hikeAnswer}));
 """
 
 
@@ -711,6 +731,56 @@ class ReadonlyCourseUiTest(unittest.TestCase):
         self.assertIn("独立作业", mixed)
         self.assertIn("data-papers-fresh", mixed)
         self.assertIn("data-save", mixed)
+
+    def test_class_quiz_is_readonly_group_with_one_refresh_and_no_dock(self):
+        html = self.res["classQuizOnly"]
+        self.assertIn("随堂测验", html)
+        self.assertIn("class-quiz-123", html)
+        self.assertIn("已保存", html)
+        self.assertIn("2026-03-01 10:00", html)
+        self.assertIn("进行中&lt;script&gt;", html)
+        self.assertIn("随堂测&lt;一&gt;", html)
+        self.assertIn("&lt;b&gt;随堂测二&lt;/b&gt;", html)
+        self.assertNotIn("<b>随堂测二</b>", html)
+        self.assertNotIn("<script>", html)
+        self.assertNotIn('data-paper="class-quiz-', html)
+        self.assertNotIn("data-pick-all", html)
+        self.assertNotIn("data-hw-preview", html)
+        self.assertNotIn("份可选", html)
+        self.assertNotIn("data-save", html)
+        self.assertNotIn("data-submit", html)
+        self.assertEqual(html.count("data-papers-fresh"), 1)
+        self.assertEqual(html.count("刷新列表"), 1)
+
+    def test_homework_and_class_quiz_keep_preview_and_have_no_dock(self):
+        html = self.res["bothReadonly"]
+        self.assertIn("独立作业", html)
+        self.assertIn("随堂测验", html)
+        self.assertEqual(html.count("请在学习通处理"), 1)
+        self.assertIn("仅查看", html)
+        self.assertIn('data-hw-preview="homework-draft"', html)
+        self.assertEqual(html.count("data-hw-preview="), 1)
+        self.assertNotIn("data-pick-all", html)
+        self.assertNotIn("data-save", html)
+        self.assertNotIn("data-submit", html)
+        self.assertEqual(html.count("data-papers-fresh"), 1)
+
+    def test_class_quiz_with_chapter_quizzes_keeps_selection(self):
+        html = self.res["classQuizMixed"]
+        self.assertIn('data-paper="work-9"', html)
+        self.assertIn('data-paper="work-10"', html)
+        self.assertNotIn('data-paper="class-quiz-123"', html)
+        self.assertIn('data-pick-all="章节测验"', html)
+        self.assertNotIn('data-pick-all="随堂测验"', html)
+        self.assertIn("2 / 2 份可选", html)
+        self.assertIn("data-save", html)
+        self.assertIn("data-submit", html)
+        self.assertEqual(html.count("data-papers-fresh"), 1)
+
+    def test_other_platforms_do_not_inherit_the_cx_quiz_restriction(self):
+        html = self.res["otherQuiz"]
+        self.assertIn('data-paper="3-1"', html)
+        self.assertNotIn("请在学习通处理", html)
 
     def test_partial_failure_is_visible_with_refresh_not_empty_list(self):
         html = self.res["failed"]

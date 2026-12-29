@@ -731,7 +731,7 @@ class Studia:
     def _selected(self, platform, course_id, task_ids):
         entries = platform.entries.get(course_id) or {}
         selected = [entries[str(task_id)] for task_id in task_ids if str(task_id) in entries]
-        if not selected:
+        if not selected or (platform.id == "cx" and len(selected) != len(task_ids)):
             raise HttpError(400, "请先选择试卷（试卷列表可能已过期，请刷新）")
         if icve.site_of(selected[0][0]) == "zyk":
             if len(selected) != len(task_ids) or any(not task_availability(item, category).available

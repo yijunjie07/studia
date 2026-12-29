@@ -86,15 +86,15 @@ def _cx_catalog(client, row):
             for item in items]
 
 
-def _cx_homeworks(read, row):
-    # Only chapter tasks belong in platform.entries, even if the two lists share a work id.
+def _cx_summaries(items, prefix, category):
+    # Only chapter tasks belong in platform.entries. All three sources can share a numeric id.
     return [{
-        "id": "homework-%s" % item["id"], "name": item["name"], "category": "独立作业",
+        "id": "%s-%s" % (prefix, item["id"]), "name": item["name"], "category": category,
         "status": item["status"], "deadline": item.get("deadline", ""), "score": None,
         "available": False, "done": item["status"] in ("已提交", "已批阅", "待批阅"),
         "reason": "请在学习通处理",
-        "preview": item["status"] == "暂存" and item.get("preview") is True,
-    } for item in read(row)]
+        "preview": category == "独立作业" and item["status"] == "暂存" and item.get("preview") is True,
+    } for item in items]
 
 
 def _task_point_progress(chapters):
@@ -233,7 +233,8 @@ class Courses:
             if catalog_read and (fresh or (hit and platform.id == "cx")):
                 self._drop_catalog(platform, cid)
                 platform.catalog_versions[cid] = platform.catalog_versions.get(cid, 0) + 1
-            version = platform.catalog_versions.get(cid) if catalog_read else None
+            track_version = catalog_read or kind in ("homeworks", "class_quizzes")
+            version = platform.catalog_versions.get(cid) if track_version else None
             epoch = platform.epoch
             pending = platform.score_reads.get(key) if key[0] == "earned" and not fresh else None
             leader = pending is None
@@ -250,8 +251,10 @@ class Courses:
                         del platform.score_reads[key]
                     pending.set_exception(exc)
             raise
+        if kind == "class_quizzes" and any(item["status"] == "读取失败" for item in value):
+            return value  # Let the next list read retry an unavailable detail.
         with platform.cache_lock:
-            current = platform.epoch == epoch and (not catalog_read or platform.catalog_versions.get(cid) == version)
+            current = platform.epoch == epoch and (not track_version or platform.catalog_versions.get(cid) == version)
             if current and (pending is None or platform.score_reads.get(key) is pending):
                 platform.cache[key] = (time.time(), value)
             if pending:
@@ -267,35 +270,52 @@ class Courses:
         row = self.find_row(platform, course_id)
         if read_only_course(pid, row):
             raise HttpError(400, "翻转课请在智慧树学习")
+        if pid == "cx":
+            client = self.app.client(platform)
         with platform.cache_lock:
             hit = platform.cache.get(("tasks", course_id))
         if hit and time.time() - hit[0] >= WAITING_TTL and any(t.get("waiting") for t in hit[1][1]):
             fresh = True
         listed, result = self.cached(platform, ("tasks", course_id), fresh,
                                      lambda: self._read_tasks(platform, row, review_grades=fresh))
-        out = {"tasks": result}
+        out = {"tasks": list(result)}
         if pid == "cx":
-            read = getattr(self.app.client(platform), "homeworks", None)
-            if callable(read):
-                # A failed homework read must not hide the quizzes or be cached as an empty list.
-                key = ("homeworks", course_id)
-                if fresh:
-                    with platform.cache_lock:
-                        platform.cache.pop(key, None)
-                try:
-                    extra = self.cached(platform, key, fresh, lambda: _cx_homeworks(read, row))
-                    out["tasks"] = result + extra
-                except AuthenticationExpired:
-                    raise self.app.expire(platform)
-                except CxCaptchaRequired as exc:
-                    raise HttpError(409, str(exc))
-                except PlatformUnavailable as exc:
-                    out["notices"] = ["独立作业暂时没读到：%s" % exc]
+            self._cx_extras(platform, client, row, course_id, fresh, out)
         with self.app.lock, platform.cache_lock:
+            if pid == "cx" and platform.client is not client:
+                raise HttpError(409, "登录已更新，请刷新列表")
             cached = platform.cache.get(("tasks", course_id))
             if (pid != "cx" and site_of(row) != "zyk") or (cached and cached[1][0] is listed):
                 platform.entries[course_id] = listed
         return out
+
+    def _cx_extras(self, platform, client, row, course_id, fresh, out):
+        # Cache each source separately so either one can be retried without losing the other.
+        for method, prefix, category in (("homeworks", "homework", "独立作业"),
+                                         ("class_quizzes", "class-quiz", "随堂测验")):
+            read = getattr(client, method, None)
+            if not callable(read):
+                continue
+            key = (method, course_id)
+            if fresh:
+                with platform.cache_lock:
+                    platform.cache.pop(key, None)
+
+            def load():
+                if platform.client is not client:
+                    raise HttpError(409, "登录已更新，请刷新列表")
+                return _cx_summaries(read(row), prefix, category)
+
+            try:
+                out["tasks"].extend(self.cached(platform, key, fresh, load))
+            except AuthenticationExpired:
+                if platform.client is not client:
+                    raise HttpError(409, "登录已更新，请刷新列表")
+                raise self.app.expire(platform)
+            except CxCaptchaRequired as exc:
+                raise HttpError(409, str(exc))
+            except PlatformUnavailable as exc:
+                out.setdefault("notices", []).append("%s暂时没读到：%s" % (category, exc))
 
     def homework(self, action, body):
         course, task = body.get("course"), body.get("task")
@@ -471,6 +491,7 @@ class Courses:
             self._drop_catalog(platform, course_id)
             platform.cache.pop(("tasks", course_id), None)
             platform.cache.pop(("homeworks", course_id), None)
+            platform.cache.pop(("class_quizzes", course_id), None)
             for stale in [k for k in platform.cache if k[0] == "earned"]:  # points may have moved
                 platform.cache.pop(stale, None)
             platform.score_reads.clear()

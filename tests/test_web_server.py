@@ -1038,6 +1038,111 @@ class WebServerTest(unittest.TestCase):
         self.assertIn("请先选择试卷", json.loads(body)["error"])
         self.assertEqual(self.app.jobs_state()["jobs"], [])
 
+    def test_cx_class_quizzes_are_summaries_not_homework_drafts_or_answer_tasks(self):
+        client = _CxCatalogClient(lambda row: [{"id": "9", "name": "作业", "status": "暂存", "preview": True}])
+        client.class_quizzes = Mock(return_value=[
+            {"id": "9", "name": "课堂练习", "status": "已保存", "deadline": "剩余 5 分钟",
+             "preview": True, "available": True, "questionlist": ["private"]},
+            {"id": "10", "name": "第二次练习", "status": "已提交"},
+            {"id": "11", "name": "第三次练习", "status": "已结束"},
+        ])
+        platform = self._cx_platform(client)
+        status, body = self.request("GET", "/api/platforms/cx/tasks?course=101:202")
+        self.assertEqual(status, 200)
+        rows = {item["id"]: item for item in json.loads(body)["tasks"]}
+        self.assertIn("class-quiz-9", rows)
+        quiz = rows["class-quiz-9"]
+        self.assertEqual((quiz["category"], quiz["name"], quiz["status"], quiz["deadline"]),
+                         ("随堂测验", "课堂练习", "已保存", "剩余 5 分钟"))
+        self.assertFalse(quiz.get("preview"))
+        self.assertFalse(quiz["available"])
+        self.assertFalse(quiz["done"])
+        self.assertTrue(rows["class-quiz-10"]["done"])
+        self.assertFalse(rows["class-quiz-11"]["done"])
+        self.assertTrue(rows["homework-9"]["preview"])
+        self.assertNotIn("private", str(rows))
+        self.assertNotIn("private", str(platform.cache))
+        self.assertEqual(set(platform.entries["101:202"]), {"work-9"})
+        for action, data in (("preview", {}), ("save", {"version": "v", "answers": []}),
+                             ("submit", {"version": "v", "confirmed": True})):
+            params = {"course": "101:202", "task": "class-quiz-9", **data}
+            self.assertEqual(self.request("POST", "/api/platforms/cx/homework-" + action, body=params)[0], 400)
+        params = {"platform": "cx", "course": "101:202", "type": "answer", "auto_submit": True,
+                  "tasks": ["class-quiz-9"]}
+        self.assertEqual(self.request("POST", "/api/jobs", body=params)[0], 400)
+        self.assertEqual(self.app.jobs_state()["jobs"], [])
+
+    def test_cx_mixed_selection_cannot_silently_launch_a_different_batch(self):
+        platform = self._cx_platform(_CxOldClient())
+        self.app.courses.tasks("cx", "101:202")
+        with self.assertRaises(HttpError) as caught:
+            self.app._selected(platform, "101:202", ["work-9", "class-quiz-9"])
+        self.assertEqual(caught.exception.status, 400)
+
+    def test_cx_summary_failures_are_independent_and_can_be_retried(self):
+        homework = {"id": "9", "name": "作业", "status": "已提交"}
+        quiz = {"id": "8", "name": "课堂练习", "status": "已保存"}
+        client = _CxCatalogClient(Mock(side_effect=[PlatformUnavailable("超时"), [homework], [homework]]))
+        client.class_quizzes = Mock(side_effect=[PlatformUnavailable("超时"), [dict(quiz, status="读取失败")],
+                                                 [quiz], PlatformUnavailable("超时"), [dict(quiz, status="已提交")]])
+        platform = self._cx_platform(client)
+
+        def read(fresh=False):
+            return self.app.courses.tasks("cx", "101:202", fresh=fresh)
+
+        failed = read()
+        self.assertEqual(len(failed["notices"]), 2)
+        self.assertIn("随堂测验", failed["notices"][1])
+        self.assertEqual([item["id"] for item in failed["tasks"]], ["work-9"])
+        self.assertEqual(read()["tasks"][-1]["status"], "读取失败")
+        self.assertEqual(read()["tasks"][-1]["status"], "已保存")
+        self.assertEqual(read()["tasks"][-1]["status"], "已保存")
+        refreshed = read(fresh=True)
+        self.assertEqual([item["id"] for item in refreshed["tasks"]], ["work-9", "homework-9"])
+        self.assertEqual(read()["tasks"][-1]["status"], "已提交")
+        self.app.courses.forget(platform, "101:202")
+        self.assertNotIn(("class_quizzes", "101:202"), platform.cache)
+
+    def test_cx_quiz_read_cannot_restore_an_old_status_after_refresh(self):
+        client = _CxOldClient()
+        quiz = {"id": "7", "name": "课堂练习", "status": "进行中"}
+        started, release = threading.Event(), threading.Event()
+
+        def slow(row):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return [quiz]
+
+        client.class_quizzes = slow
+        self._cx_platform(client)
+        read = self.app.courses.tasks
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(read, "cx", "101:202")
+            try:
+                self.assertTrue(started.wait(2))
+                client.class_quizzes = lambda row: [dict(quiz, status="已提交")]
+                self.assertTrue(read("cx", "101:202", fresh=True)["tasks"][-1]["done"])
+            finally:
+                release.set()
+            first.result()
+        self.assertTrue(read("cx", "101:202")["tasks"][-1]["done"])
+
+    def test_cx_quiz_read_stops_when_the_account_changes_during_homework_read(self):
+        def switch(row):
+            self.app.drop(platform)
+            platform.client = _CxOldClient()
+            return []
+
+        client = _CxCatalogClient(switch)
+        client.close = Mock()
+        client.class_quizzes = Mock(return_value=[{"id": "9", "name": "旧账号", "status": "已保存"}])
+        platform = self._cx_platform(client)
+        status, body = self.request("GET", "/api/platforms/cx/tasks?course=101:202")
+        self.assertEqual(status, 409)
+        self.assertNotIn("旧账号", str(json.loads(body)))
+        self.assertEqual(platform.cache, {})
+        client.class_quizzes.assert_not_called()
+
     def test_cx_draft_preview_is_on_demand_and_never_becomes_an_answer_task(self):
         client = _CxCatalogClient(lambda row: [
             {"id": "101", "name": "练习", "status": "暂存", "preview": True},
