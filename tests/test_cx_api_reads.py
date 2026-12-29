@@ -1,18 +1,28 @@
+import json
 import unittest
 from unittest.mock import patch
 
 import requests
 
-from core.auth import AuthenticationExpired
+from core.auth import AuthenticationExpired, PlatformUnavailable
 from cx.api import CxApi
+
+PLACEHOLDER = '<script>var mArg = ""; try{ mArg = $mArg; }catch(e){ }</script>'
 
 
 CHAPTERS = '<div class="chapter_unit"><h2>第一章</h2><ul><li id="cur8001"><span>1.1</span></li></ul></div>'
 
 
-def cards(*attachments):
-    import json
-    return "mArg=" + json.dumps({"defaults": {"knowledgeid": "8001"}, "attachments": list(attachments)}) + ";"
+def cards(*attachments, **extra):
+    payload = {"defaults": {"knowledgeid": "8001"}, "attachments": list(attachments)}
+    payload.update(extra)
+    return "mArg=" + json.dumps(payload) + ";"
+
+
+def cards_with_defaults(attachments, defaults, **extra):
+    payload = {"defaults": dict(defaults, knowledgeid="8001"), "attachments": list(attachments)}
+    payload.update(extra)
+    return "mArg=" + json.dumps(payload) + ";"
 
 
 class Response:
@@ -76,6 +86,112 @@ class CxReadProtocolTest(unittest.TestCase):
         client = CxApi(session=session)
         _, found = client.cards_for({"courseId": "101", "clazzId": "202"}, {"id": "8001"})
         self.assertEqual([card["name"] for card in found], ["甲", "乙"])
+
+    def test_explicit_multipage_continues_empty_first_and_middle_pages(self, _sleep):
+        video = {"type": "video", "jobid": "v2"}
+        quiz = {"type": "workid", "jobid": "w3", "property": {"title": "章节测验"}}
+        for label, page0, chapter in (
+            ("hidden input", '<input type="hidden" id="cardcount" value="3">' + cards(), {"id": "8001"}),
+            ("chapter cardCount", cards(), {"id": "8001", "cardCount": "3"}),
+            ("mArg top cardcount", cards(cardcount="3"), {"id": "8001"}),
+            ("defaults cardCount", cards_with_defaults([], {"cardCount": 3}), {"id": "8001"}),
+        ):
+            with self.subTest(source=label):
+                session = Session(Response(page0), Response(cards()), Response(cards(video, quiz)))
+                client = CxApi(session=session)
+                _, found = client.cards_for({"courseId": "101", "clazzId": "202"}, chapter)
+                self.assertEqual([c["jobid"] for c in found], ["v2", "w3"])
+                self.assertEqual([c[2]["params"]["num"] for c in session.calls], [0, 1, 2])
+
+    def test_single_page_cardcount_stops_without_extra_request(self, _sleep):
+        video = {"type": "video", "jobid": "v1"}
+        for label, page0, chapter in (
+            ("chapter int", cards(video), {"id": "8001", "cardcount": 1}),
+            ("chapter str", cards(video), {"id": "8001", "cardCount": "1"}),
+            ("hidden name", '<input type="hidden" name="cardCount" value="1">' + cards(video), {"id": "8001"}),
+            ("mArg cardCount", cards(video, cardCount=1), {"id": "8001"}),
+            ("defaults cardcount", cards_with_defaults([video], {"cardcount": "1"}), {"id": "8001"}),
+        ):
+            with self.subTest(source=label):
+                session = Session(Response(page0), Response("unexpected extra request"))
+                client = CxApi(session=session)
+                _, found = client.cards_for({"courseId": "101", "clazzId": "202"}, chapter)
+                self.assertEqual([c["jobid"] for c in found], ["v1"])
+                self.assertEqual(len(session.calls), 1)
+
+    def test_trusted_multipage_reads_through_duplicate_and_empty_pages(self, _sleep):
+        video = {"type": "video", "jobid": "v1"}
+        quiz = {"type": "workid", "jobid": "w1"}
+        session = Session(
+            Response(cards(video, cardcount=3)),
+            Response(cards(video, cardcount=3)),  # repeated page: no new cards, still continue
+            Response(cards(quiz)),
+        )
+        client = CxApi(session=session)
+        _, found = client.cards_for({"courseId": "101", "clazzId": "202"}, {"id": "8001"})
+        self.assertEqual([c["jobid"] for c in found], ["v1", "w1"])
+        self.assertEqual(len(session.calls), 3)
+
+    def test_cardcount_change_keeps_known_count_and_caps_requests_at_seven(self, _sleep):
+        session = Session(
+            Response(cards(cardCount="4")),
+            Response(cards(cardcount=1)),  # smaller later hint must not shrink known 4
+            Response(cards(cardcount=2)),  # also smaller than 4
+            Response(cards({"type": "video", "jobid": "v4"}, cardcount=2)),
+        )
+        client = CxApi(session=session)
+        _, found = client.cards_for({"courseId": "101", "clazzId": "202"}, {"id": "8001"})
+        self.assertEqual([c["jobid"] for c in found], ["v4"])
+        self.assertEqual(len(session.calls), 4)
+
+        # Huge cardcount is capped at the existing 7-page request limit.
+        replies = [Response(cards({"type": "video", "jobid": "v%d" % i}, cardcount=10000)) for i in range(7)]
+        session = Session(*replies)
+        client = CxApi(session=session)
+        _, found = client.cards_for({"courseId": "101", "clazzId": "202"}, {"id": "8001"})
+        self.assertEqual(len(found), 7)
+        self.assertEqual([c[2]["params"]["num"] for c in session.calls], list(range(7)))
+
+    def test_invalid_cardcount_values_are_ignored(self, _sleep):
+        bad_values = (True, False, "true", "abc", "-1", -1, "2.5", 2.5, "10001", 10001, None, [2])
+        for bad in bad_values:
+            with self.subTest(value=bad):
+                session = Session(
+                    Response(cards({"type": "video", "jobid": "v1"}, cardcount=bad)),
+                    Response(cards({"type": "video", "jobid": "v1"})),  # duplicate -> conservative stop
+                    Response(cards({"type": "video", "jobid": "v2"})),
+                )
+                client = CxApi(session=session)
+                _, found = client.cards_for({"courseId": "101", "clazzId": "202"},
+                                            {"id": "8001", "cardcount": bad})
+                self.assertEqual([c["jobid"] for c in found], ["v1"])
+                self.assertEqual(len(session.calls), 2)
+
+    def test_expected_more_pages_with_placeholder_or_broken_page_raise_incomplete(self, _sleep):
+        bad_pages = (
+            PLACEHOLDER,
+            '<script>var mArg = "";</script>',
+            "mArg = {broken;",
+            "<div>broken fragment</div>",
+        )
+        for bad in bad_pages:
+            with self.subTest(bad=bad[:30]):
+                retries = [Response(bad)] * 3 if "broken" in bad or "div>" in bad else [Response(bad)]
+                session = Session(Response(cards({"type": "video", "jobid": "v1"}, cardcount=2)), *retries)
+                client = CxApi(session=session)
+                with self.assertRaises(PlatformUnavailable):
+                    client.cards_for({"courseId": "101", "clazzId": "202"}, {"id": "8001"})
+                self.assertEqual(len(session.calls), 1 + len(retries))
+
+    def test_chapter_hint_last_page_placeholder_also_reports_incomplete(self, _sleep):
+        session = Session(
+            Response(cards({"type": "video", "jobid": "v1"})),
+            Response(PLACEHOLDER),
+        )
+        client = CxApi(session=session)
+        with self.assertRaises(PlatformUnavailable):
+            client.cards_for({"courseId": "101", "clazzId": "202"}, {"id": "8001", "cardcount": 2})
+        self.assertEqual(len(session.calls), 2)
 
     def test_a_200_passport_login_page_confirms_expiry(self, _sleep):
         session = Session(Response('<form action="https://passport2.chaoxing.com/fanyalogin"></form>'),

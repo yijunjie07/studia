@@ -13,7 +13,7 @@ from core.api_client import READ_PAUSES, BaseAPIClient, RequestRateLimited
 from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.exam_errors import PlatformRefusal
 from core.log import Logger
-from cx.decode import decode_cards, decode_chapters, decode_course_list
+from cx.decode import decode_cards_page, decode_chapters, decode_course_list, parse_card_count
 from cx.homework import (DRAFT_URL, LIST_URL as HOMEWORK_LIST_URL, MAX_PAGES, SAVE_URL, add_homework, decode_homework_draft,
                          decode_homework_entry, decode_homework_page)
 
@@ -403,16 +403,27 @@ class CxApi(BaseAPIClient):
     def cards_for(self, course, chapter):
         defaults, cards = {}, []
         seen = set()
+        known_count = parse_card_count(chapter.get("cardcount"))
+        if known_count is None:
+            known_count = parse_card_count(chapter.get("cardCount"))
         for page in range(7):
+            if known_count is not None and page >= max(1, known_count):
+                break
             params = {
                 "clazzid": course["clazzId"], "courseid": course["courseId"],
                 "knowledgeid": chapter["id"], "num": page, "cpi": course.get("cpi") or self.user_id or "",
                 "ut": "s", "v": "2025-0424-1038-3", "mooc2": "1",
             }
-            page_defaults, page_cards = self._read(
-                "GET", VISIT + "/mooc-ans/knowledge/cards", decode_cards, "章节任务卡片", params=params,
+            page_defaults, page_cards, page_count, rendered = self._read(
+                "GET", VISIT + "/mooc-ans/knowledge/cards", decode_cards_page, "章节任务卡片", params=params,
             )
+            if not rendered:
+                if known_count is not None and known_count > 1 and page < known_count:
+                    raise PlatformUnavailable("章节任务卡片读取不完整：第 %d 页缺少卡片数据" % (page + 1))
+                break
             defaults.update(page_defaults)
+            if page_count is not None:
+                known_count = page_count if known_count is None else max(known_count, page_count)
             added = False
             for position, card in enumerate(page_cards):
                 key = (str(chapter["id"]), str(card.get("type") or ""),
@@ -421,7 +432,9 @@ class CxApi(BaseAPIClient):
                     seen.add(key)
                     cards.append(card)
                     added = True
-            if not added:
+            if known_count is not None and page + 1 >= known_count:
+                break
+            if known_count is None and not added:
                 break
         return defaults, cards
 

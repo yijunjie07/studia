@@ -12,6 +12,7 @@ from urllib.parse import quote
 import requests
 
 from core.api_client import READ_PAUSES
+from core.exam_catalog import collect_catalog
 from core.exam_errors import ExamError, ExamServiceError, PlatformRefusal, TaskUnavailableError
 from core.log import Logger
 from core.observability.events import record_upstream_failure
@@ -203,24 +204,16 @@ class ExamAPI:
         return payload
 
     def catalog(self, course, category):
-        items, seen = [], set()
-        for page in range(1, 101):
-            result = self.request("GET", "/course/exam/record/getExamListByStudent", read="试卷列表", params={
+        def fetch(page):
+            return self.request("GET", "/course/exam/record/getExamListByStudent", read="试卷列表", params={
                 "courseInfoId": course.get("id") or course.get("courseInfoId"),
                 "courseId": course["courseId"], "categoryId": category,
                 "pageNum": page, "pageSize": 100,
             })
-            rows = checked_list(result)
-            fresh = [x for x in rows if str(x.get("id") or x.get("examId")) not in seen]
-            if rows and not fresh:
-                raise ExamError("试卷列表分页重复，停止处理")
-            for row in fresh:
-                seen.add(str(row.get("id") or row.get("examId")))
-                items.append(row)
-            if len(rows) < 100:
-                # 平台给的顺序是乱的（专题五、二、四、三、一），也没有排序字段：按名字里的序号排。
-                return sorted(items, key=paper_number)
-        raise ExamError("试卷列表超过分页上限")
+
+        items = collect_catalog(fetch, checked_list, lambda row: str(row.get("id") or row.get("examId")))
+        # 平台给的顺序是乱的（专题五、二、四、三、一），也没有排序字段：按名字里的序号排。
+        return sorted(items, key=paper_number)
 
     def records(self, exam_id):
         if not self.user_id:

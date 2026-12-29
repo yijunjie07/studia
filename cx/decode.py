@@ -189,7 +189,37 @@ def decode_chapters(text):
     return result
 
 
+def parse_card_count(value):
+    """Explicit page count: ints or digit strings in 0..10000; bools and other values rejected."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 <= value <= 10000 else None
+    if isinstance(value, str):
+        raw = value.strip()
+        if re.fullmatch(r"\d{1,5}", raw):
+            parsed = int(raw)
+            return parsed if parsed <= 10000 else None
+    return None
+
+
+def _input_card_count(text):
+    for node in _tree(text).find_all("input"):
+        if (node.attrs.get("id", "").lower() == "cardcount"
+                or node.attrs.get("name", "").lower() == "cardcount"):
+            parsed = parse_card_count(node.attrs.get("value", ""))
+            if parsed is not None:
+                return parsed
+    return None
+
+
 def decode_cards(text):
+    defaults, cards, _, _ = decode_cards_page(text)
+    return defaults, cards
+
+
+def decode_cards_page(text):
+    """Return (defaults, cards, card_count, rendered); `rendered` is False for template placeholders."""
     defaults, cards, seen = {}, [], set()
     payloads = []
     assignments = list(re.finditer(r"\bmArg\s*=\s*", text))
@@ -207,14 +237,21 @@ def decode_cards(text):
             payloads.append(payload)
         elif not (isinstance(payload, str) and not payload):
             raise ValueError("任务卡片缺少 defaults")
+    card_count = _input_card_count(text)
     if not payloads:
         if assignments:
-            return defaults, cards  # an empty last page (`var mArg = "";`) has no task cards
+            return defaults, cards, card_count, False  # `var mArg = "";` or `$mArg` placeholder
         raise ValueError("任务卡片缺少 defaults")
     for payload in payloads:
         if not isinstance(payload.get("defaults"), dict):
             raise ValueError("任务卡片缺少 defaults")
         page_defaults = payload["defaults"]
+        if card_count is None:
+            for candidate in (payload.get("cardcount"), payload.get("cardCount"),
+                              page_defaults.get("cardcount"), page_defaults.get("cardCount")):
+                card_count = parse_card_count(candidate)
+                if card_count is not None:
+                    break
         has_identity = any(str(page_defaults.get(key) or "") for key in ("knowledgeid", "knowledgeId"))
         if not has_identity and payload.get("attachments"):
             raise ValueError("任务卡片缺少章节身份")
@@ -243,4 +280,4 @@ def decode_cards(text):
                 seen.add(key)
                 cards.append(card)
     # The last page of cards_for may be a valid empty page (no chapter identity, no attachments).
-    return defaults, cards
+    return defaults, cards, card_count, True
