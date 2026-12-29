@@ -18,6 +18,7 @@ import requests
 
 from core.api_client import READ_PAUSES
 from core.concurrency import INTERACTIVE_WORKERS
+from core.exam_catalog import collect_catalog
 from core.exam_errors import ExamError, ExamServiceError, PlatformRefusal, TaskUnavailableError
 from core.log import Logger
 from core.observability.events import record_upstream_failure
@@ -186,31 +187,28 @@ class ZjyExamAPI:
         return item
 
     def catalog(self, course, category):
-        items = {}
-        for page in range(1, 101):
-            rows = _rows(self.request("GET", "/spoc/exam/answeredExamList", read="试卷列表", params={
+        def fetch(page):
+            return self.request("GET", "/spoc/exam/answeredExamList", read="试卷列表", params={
                 "courseInfoId": course["courseInfoId"], "courseId": course["courseId"], "classId": course["classId"],
-                "categoryId": str(category), "flag": "-1", "name": "", "pageNum": page, "pageSize": 100}))
-            fresh = [row for row in rows if str(row.get("id")) not in items]
-            if rows and not fresh:
-                raise ExamError("试卷列表分页重复，停止处理")
-            for row in fresh:
-                row = dict(row, classId=row.get("classId") or course["classId"])
-                reason = self._unanswerable(row, category)
-                if reason:
-                    row["_unavailable"] = ("暂不支持", reason)
-                elif str(category) == EXAM:
-                    row["_start"] = True  # opening it starts the exam: never picked for the person
-                if str(row.get("isRecovery")) == "1":
-                    row["_unavailable"] = ("已归档", "老师已归档，平台不再接受作答。")
-                items[str(row.get("id"))] = row
-                self.register(row)
-            if len(rows) < 100:
-                tried = [row for row in items.values() if row.get("status") is not None]
-                with ThreadPoolExecutor(INTERACTIVE_WORKERS) as pool:
-                    list(pool.map(self._again, tried))
-                return sorted(items.values(), key=_paper_number)
-        raise ExamError("试卷列表超过分页上限")
+                "categoryId": str(category), "flag": "-1", "name": "", "pageNum": page, "pageSize": 100})
+
+        listed = collect_catalog(fetch, _rows, lambda row: str(row.get("id")))
+        items = {}
+        for row in listed:
+            row = dict(row, classId=row.get("classId") or course["classId"])
+            reason = self._unanswerable(row, category)
+            if reason:
+                row["_unavailable"] = ("暂不支持", reason)
+            elif str(category) == EXAM:
+                row["_start"] = True  # opening it starts the exam: never picked for the person
+            if str(row.get("isRecovery")) == "1":
+                row["_unavailable"] = ("已归档", "老师已归档，平台不再接受作答。")
+            items[str(row.get("id"))] = row
+            self.register(row)
+        tried = [row for row in items.values() if row.get("status") is not None]
+        with ThreadPoolExecutor(INTERACTIVE_WORKERS) as pool:
+            list(pool.map(self._again, tried))
+        return sorted(items.values(), key=_paper_number)
 
     def _info(self, item):
         info = self.request("GET", "/spoc/exam/info", read="试卷详情", params={

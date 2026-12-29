@@ -9,6 +9,7 @@ from urllib.parse import quote
 import requests
 
 from core.api_client import READ_PAUSES
+from core.exam_catalog import collect_catalog
 from core.exam_errors import ExamError, ExamServiceError, PlatformRefusal, TaskUnavailableError
 from core.log import Logger
 from core.observability.events import record_upstream_failure
@@ -222,11 +223,11 @@ class ZykExamAPI:
         return payload
 
     def catalog(self, course, category):
-        items, seen = [], set()
         info_id = course.get("courseInfoId") or course.get("id")
         course_id = course.get("courseId") or ""
-        for page in range(1, 101):
-            result = self.request("GET", "/teacher/homeworkExam/answeredExamList", read="试卷列表", params={
+
+        def fetch(page):
+            return self.request("GET", "/teacher/homeworkExam/answeredExamList", read="试卷列表", params={
                 "courseInfoId": info_id,
                 "courseId": course_id,
                 "categoryId": str(category),
@@ -234,16 +235,9 @@ class ZykExamAPI:
                 "pageNum": page,
                 "pageSize": 100,
             })
-            rows = _checked_list(result)
-            fresh = [x for x in rows if str(x.get("id") or x.get("examId")) not in seen]
-            if rows and not fresh:
-                raise ExamError("试卷列表分页重复，停止处理")
-            for row in fresh:
-                seen.add(str(row.get("id") or row.get("examId")))
-                items.append(row)
-            if len(rows) < 100:
-                return sorted(items, key=_paper_number)
-        raise ExamError("试卷列表超过分页上限")
+
+        items = collect_catalog(fetch, _checked_list, lambda row: str(row.get("id") or row.get("examId")))
+        return sorted(items, key=_paper_number)
 
     def records(self, exam_id):
         if not self.user_id:
