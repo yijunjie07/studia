@@ -780,9 +780,12 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .draft_body { max-height: min(58vh, 520px); overflow-y: auto; overscroll-behavior: contain; margin: 10px -4px 0; padding: 0 4px 2px; }
 .draft_q + .draft_q { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
 .draft_qtitle { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.55; overflow-wrap: anywhere; }
-.draft_opts { margin: 6px 0 0; padding: 0; list-style: none; font-size: 13.5px; line-height: 1.65; color: var(--text-2); overflow-wrap: anywhere; }
+.draft_opts, .draft_material { margin: 6px 0 0; padding: 0; list-style: none; font-size: 13.5px; line-height: 1.65; color: var(--text-2); overflow-wrap: anywhere; }
 .draft_ans { margin: 6px 0 0; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 .draft_ans.note, .draft_status { color: var(--text-3); }
+.draft_material, .draft_part .draft_qtitle { white-space: pre-wrap; }
+.draft_part, .draft_group { margin-top: 8px; }
+.draft_grouptitle { margin: 0; font-size: 13px; font-weight: 500; line-height: 1.55; color: var(--text-3); overflow-wrap: anywhere; }
 .draft_choices { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px 18px; }
 .draft_choice { display: flex; align-items: flex-start; gap: 8px; font-size: 13.5px; line-height: 1.65; color: var(--text-2); cursor: pointer; overflow-wrap: anywhere; }
 .draft_choice input { flex: none; margin: 4px 0 0; accent-color: var(--indigo); }
