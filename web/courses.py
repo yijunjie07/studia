@@ -33,12 +33,16 @@ def _task_id(pid, item, category):
     return "%s-%s" % (category, re.sub(r"[^\w-]", "_", paper_exam_id(item)))
 
 
-def _mooc_catalog(client, row):
+def _mooc_catalog(client, row, *, review_grades=False):
     """智慧职教 homework, exams and quizzes with their completion state, read in parallel."""
     api = SITES[site_of(row)]["exams"](client_of(client, row))
+    zyk = site_of(row) == "zyk"
+    review = {}
 
     def status(exam_id):
         try:
+            if exam_id in review:
+                return api.completion_status(exam_id, course=row, review=review[exam_id])
             return api.completion_status(exam_id)
         except ExamError:
             return "read_failed"
@@ -47,12 +51,22 @@ def _mooc_catalog(client, row):
         categories = (1, 2, 3)
         listed = [(row, item, category) for category, items
                   in zip(categories, pool.map(lambda category: api.catalog(row, category), categories)) for item in items]
+        if zyk and review_grades:
+            review = {paper_exam_id(item): item for _, item, _ in listed
+                      if str(item.get("status")) == "2" and score_text(item) == "0"}
         open_ids = list(dict.fromkeys(paper_exam_id(item) for _, item, category in listed
                                       if task_availability(item, category).available and not item.get("_handed_in")))
         statuses = dict(zip(open_ids, pool.map(status, open_ids)))
     # Papers not checked (closed, attempts used up) still count as handed in when they carry a score.
-    return [(course, dict(item, _completion_status=completion_with_score(item, "submitted" if item.get("_handed_in") else statuses.get(paper_exam_id(item), "unknown"))), category)
-            for course, item, category in listed]
+    catalog = []
+    for course, item, category in listed:
+        history = "submitted" if item.get("_handed_in") else statuses.get(paper_exam_id(item), "unknown")
+        state = completion_with_score(item, history)
+        entry = dict(item, _completion_status=state)
+        if zyk and state == "submitted" and not item.get("_redo") and task_availability(item, category).available:
+            entry["_unavailable"] = ("已提交", item.get("_grade_note") or "已提交，未发现新的可作答记录")
+        catalog.append((course, entry, category))
+    return catalog
 
 
 def _cx_catalog(client, row):
@@ -257,7 +271,8 @@ class Courses:
             hit = platform.cache.get(("tasks", course_id))
         if hit and time.time() - hit[0] >= WAITING_TTL and any(t.get("waiting") for t in hit[1][1]):
             fresh = True
-        listed, result = self.cached(platform, ("tasks", course_id), fresh, lambda: self._read_tasks(platform, row))
+        listed, result = self.cached(platform, ("tasks", course_id), fresh,
+                                     lambda: self._read_tasks(platform, row, review_grades=fresh))
         out = {"tasks": result}
         if pid == "cx":
             read = getattr(self.app.client(platform), "homeworks", None)
@@ -278,7 +293,7 @@ class Courses:
                     out["notices"] = ["独立作业暂时没读到：%s" % exc]
         with self.app.lock, platform.cache_lock:
             cached = platform.cache.get(("tasks", course_id))
-            if pid != "cx" or (cached and cached[1][0] is listed):
+            if (pid != "cx" and site_of(row) != "zyk") or (cached and cached[1][0] is listed):
                 platform.entries[course_id] = listed
         return out
 
@@ -325,14 +340,14 @@ class Courses:
                 platform.epoch += 1  # Prevent a list read started before submission from restoring the draft.
         return result
 
-    def _read_tasks(self, platform, row):
+    def _read_tasks(self, platform, row, *, review_grades=False):
         pid = platform.id
         client = self.app.client(platform)
         try:
             entries = (
                 catalog(client, row) if pid == "zhs"
                 else _cx_catalog(client, row) if pid == "cx"
-                else _mooc_catalog(client, row)
+                else _mooc_catalog(client, row, review_grades=review_grades)
             )
         except AuthenticationExpired:
             raise self.app.expire(platform)

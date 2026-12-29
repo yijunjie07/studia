@@ -2,7 +2,7 @@
 import re
 from collections import Counter
 
-from core.task_metrics import score_text
+from core.task_metrics import nonnegative_number, score_text
 from zyk.questions import _TYPE_NAME_TO_ID
 
 
@@ -36,7 +36,7 @@ def sent_answers(records):
     return f"发送 {len(records)} 题，有值 {filled}"
 
 
-def _detail_leaves(questions):
+def question_leaves(questions):
     if not isinstance(questions, list):
         return
     for q in questions:
@@ -44,7 +44,7 @@ def _detail_leaves(questions):
             continue
         subs = q.get("questionSubList")
         if isinstance(subs, list) and subs:
-            yield from _detail_leaves(subs)
+            yield from question_leaves(subs)
         else:
             yield q
 
@@ -62,14 +62,19 @@ def _shapes(counts):
     return "、".join(f"{name}{count}" for name, count in counts.items()) or "无"
 
 
-def detail_summary(questions):
-    """Redacted summary of a paper detail readback, counted before normalization."""
-    if not isinstance(questions, list):
-        return "未返回题目列表"
-    filled = empty = missing = 0
-    right = wrong = 0
+def _stat_number(value):
+    if re.fullmatch(r"\d{1,9}(?:\.\d{1,12})?", str(value).strip()):
+        return nonnegative_number(value)
+    return None
+
+
+def detail_stats(questions):
+    """Reusable redacted aggregate over detail leaves; never infers a paper score."""
+    filled = empty = missing = right = wrong = right_positive = 0
+    score_sum = fraction_sum = 0
+    score_count = fraction_count = 0
     student_shapes, standard_shapes = Counter(), Counter()
-    for q in _detail_leaves(questions):
+    for q in question_leaves(questions):
         values = [q[key] for key in ("stuAnswer", "recordAnswer", "studentAnswer") if key in q]
         student = next((value for value in values if _answered(value)), None)
         if student is not None:
@@ -79,15 +84,78 @@ def detail_summary(questions):
         else:
             missing += 1
         flag = str(q.get("isRight")).strip().lower()
-        right += flag in ("1", "true")
+        is_right = flag in ("1", "true")
+        right += is_right
         wrong += flag in ("0", "false")
+        score = _stat_number(q.get("score"))
+        fraction = _stat_number(q.get("fraction"))
+        if score is not None:
+            score_count += 1
+            score_sum += score
+            right_positive += is_right and score > 0
+        if fraction is not None:
+            fraction_count += 1
+            fraction_sum += fraction
         tname = str(q.get("typeName") or q.get("questionTypeName") or "").strip()
         if _TYPE_NAME_TO_ID.get(tname) in (1, 2, 3):
             if student is not None:
                 student_shapes[_answer_shape(student)] += 1
             if _answered(q.get("answer")):
                 standard_shapes[_answer_shape(q["answer"])] += 1
-    total = filled + empty + missing
-    return (f"共 {total} 题 · 本人作答有值 {filled}，空 {empty}，缺字段 {missing} · "
-            f"isRight 对 {right}，错 {wrong}，未知 {total - right - wrong} · "
-            f"客观题编码 本人 {_shapes(student_shapes)}，标准 {_shapes(standard_shapes)}")
+    return {
+        "total": filled + empty + missing,
+        "filled": filled, "empty": empty, "missing": missing,
+        "right": right, "wrong": wrong, "right_positive": right_positive,
+        "score_count": score_count, "fraction_count": fraction_count,
+        "score_sum": score_text({"score": score_sum}) if score_count else None,
+        "fraction_sum": score_text({"score": fraction_sum}) if fraction_count else None,
+        "shapes": {"student": dict(student_shapes), "standard": dict(standard_shapes)},
+    }
+
+
+def detail_summary(questions, *, stats=None):
+    """Redacted summary of a paper detail readback, counted before normalization."""
+    if not isinstance(questions, list):
+        return "未返回题目列表"
+    if stats is None:
+        stats = detail_stats(questions)
+    shapes = stats["shapes"]
+    total = stats["total"]
+    summary = (f"共 {total} 题 · 本人作答有值 {stats['filled']}，空 {stats['empty']}，缺字段 {stats['missing']} · "
+               f"isRight 对 {stats['right']}，错 {stats['wrong']}，未知 {total - stats['right'] - stats['wrong']} · "
+               f"客观题编码 本人 {_shapes(shapes['student'])}，标准 {_shapes(shapes['standard'])}")
+    scores = []
+    if stats["score_count"]:
+        scores.append(f"分值 {stats['score_sum']}/{stats['score_count']}题")
+    if stats["fraction_count"]:
+        scores.append(f"实得 {stats['fraction_sum']}/{stats['fraction_count']}题")
+    return summary + (" · " + "，".join(scores) if scores else "")
+
+
+def zero_grade_warning(stats, expected):
+    """Only a complete readback with every answer marked wrong explains a zero."""
+    if not stats or not stats["total"]:
+        return "平台返回 0 分，未读到本次逐题判分"
+    total = stats["total"]
+    if (stats["wrong"] == stats["filled"] == total == expected
+            and stats["fraction_sum"] in (None, "0")):
+        return ""
+    parts = [f"平台返回 0 分，送交 {expected} 题，回读 {total} 题，作答有值 {stats['filled']} 题，判对 {stats['right']} 题"]
+    if stats["score_count"]:
+        parts.append(f"{stats['score_count']} 题分值合计 {stats['score_sum']}，其中有分值且判对 {stats['right_positive']} 题")
+    if stats["fraction_count"]:
+        parts.append(f"{stats['fraction_count']} 题实得 {stats['fraction_sum']} 分")
+    return "，".join(parts)
+
+
+def zero_grade_note(stats):
+    """Explain a historical zero only as far as the platform's details allow."""
+    if not stats or not stats["total"]:
+        return ""
+    if stats["score_count"] == stats["total"] and stats["score_sum"] == "0":
+        return "已提交，平台返回的题目分值均为 0"
+    if stats["right"]:
+        return "已提交，判对 %d 题，平台总分 0 分" % stats["right"]
+    if stats["wrong"] == stats["total"] and stats["fraction_sum"] in (None, "0"):
+        return "已提交，平台判定 %d 题全错" % stats["total"]
+    return ""

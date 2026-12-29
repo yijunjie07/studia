@@ -193,6 +193,9 @@ def rerun_check(item: dict, run: dict) -> Optional[bool]:
     (A run that hit the item again is told apart by the caller, from the run's own findings.)"""
     touched = run.get("touched") or {}
     code, name = item.get("code"), str(item.get("name") or "")[:120]
+    if code == "paper_grade":
+        # A later preview or unrelated successful run cannot verify a corrected grade.
+        return None
     if code in _UNIT_CODES:
         state = (touched.get("units") or {}).get(name)
         return None if state is None else state == "done"

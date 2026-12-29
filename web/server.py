@@ -36,7 +36,7 @@ from core.issue_check import build_issue_check, make_finding, should_report_fail
 from core.observability.runs import PAPER_DONE, build_run, trail_add, unit_add
 from mooc.oauth_login import oauth_login
 from core.settings import SettingsStore
-from core.task_capabilities import task_type_label
+from core.task_capabilities import task_availability, task_type_label
 from zhs.answer import ZHSAnswerRunner
 from zhs.api import CaptchaRequired, StudyTimeLimit, ZHSError
 from zhs.memory import ZhsAnswerMemory
@@ -733,6 +733,10 @@ class Studia:
         selected = [entries[str(task_id)] for task_id in task_ids if str(task_id) in entries]
         if not selected:
             raise HttpError(400, "请先选择试卷（试卷列表可能已过期，请刷新）")
+        if icve.site_of(selected[0][0]) == "zyk":
+            if len(selected) != len(task_ids) or any(not task_availability(item, category).available
+                                                     for _, item, category in selected):
+                raise HttpError(400, "部分资源库试卷已提交或不可作答，请刷新试卷列表后再试")
         return selected
 
     def _take_turn(self, job):
@@ -801,6 +805,8 @@ class Studia:
                 overall = (job.get("progress") or {}).get("overall") or {}
                 if isinstance(overall.get("results"), list):
                     state, summary = _answer_outcome(overall)
+                    if any(f.get("code") == "paper_grade" for f in job.get("findings") or ()):
+                        state, summary = "partial", summary + "，成绩异常，请核对平台判分"
                     # Each failure was classified per paper. A blocked batch adds no protocol error.
                     non_adaptation_error = True
             elif job.get("kind") == "study" and not job.get("replay_of"):
@@ -1232,6 +1238,14 @@ class Studia:
                 if isinstance(exc, ExamServiceError):
                     result["failure_class"] = "transient"
             status = result["status"]
+            if status == "submitted":
+                for finding in result.get("findings") or ():
+                    if finding.get("code") == "paper_grade":
+                        job.setdefault("findings", []).append(finding)
+                        logger.warning("交卷后成绩异常 · %s · %s", name, finding.get("detail"))
+                if icve.site_of(course) == "zyk" and not job.get("replay_of"):
+                    with self.lock:
+                        platform.entries.get(job["course"], {}).pop(_task_id(platform.id, item, category), None)
             if status not in PAPER_DONE:
                 log_paper = logger.error if status in ("error", "ai_error") else logger.warning
                 log_paper("答题未完成 · %s · 课程「%s」· 试卷「%s」· 状态：%s · %s%s",

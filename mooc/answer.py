@@ -594,7 +594,8 @@ class AnswerRunner:
             task_id = task.get("id")
             if not task_id:
                 raise _PaperExamError("未取得作答记录 ID，停止处理", failure_class="protocol")
-            if str(task_id) in submitted_task_ids or attempt_not_draft(records, task_id):
+            if ((submitted_task_ids and task.get("_synthetic")) or str(task_id) in submitted_task_ids
+                    or attempt_not_draft(records, task_id)):
                 raise _PaperExamError("平台未提供新的可作答记录，无法再次作答。本次未交卷，请刷新任务状态",
                                       failure_class="eligibility")
             if str(paper.get("typeId")) == "3" or str(paper.get("questionSettingMethod")) == "3":
@@ -662,6 +663,14 @@ class AnswerRunner:
                         )
                     ],
                 )
+            if self.auto_submit and paper.get("_zero_points"):
+                self.capture = None
+                detail = "平台返回的 %d 道题分值全为 0，已停止自动交卷，本次未交卷" % paper["_zero_points"]
+                report.update(status="error", message=detail, failure_class="protocol", stop_queue=True,
+                              findings=[make_finding("paper_error", name=report["paper"], kind=kind_label,
+                                                     detail=detail, reason_key="zero_paper_points",
+                                                     evidence={"stage": "open"})])
+                return report
             remaining = paper.get("surplusSecond")
             if remaining is not None:
                 remaining = int(remaining)
@@ -1032,7 +1041,18 @@ class AnswerRunner:
                 if self.api.verify_submitted(exam_id, task_id):
                     submitted_task_ids.append(str(task_id))
                     report.update(status="submitted", message="平台作答记录已确认交卷")
+                    # A detail read can fail or be interrupted after the hand-in has been confirmed.
+                    write_report(path, report)
                     self.learn(course, exam_id, [str(task_id)])
+                    check_grade = getattr(self.api, "grade_warning", None)
+                    if callable(check_grade):
+                        warning = check_grade(course, exam_id, str(task_id), len(entries))
+                        if isinstance(warning, str) and warning:
+                            detail = "已交卷，%s，已停止后续交卷" % warning
+                            report.update(message=detail, failure_class="protocol", stop_queue=True,
+                                          findings=[make_finding("paper_grade", name=report["paper"], kind=kind_label,
+                                                                 detail=detail, reason_key="zero_grade",
+                                                                 evidence={"stage": "grade"})])
                 else:
                     detail = "请求已发送但未确认已交卷状态，请在网页核对；不会自动重发"
                     report.update(

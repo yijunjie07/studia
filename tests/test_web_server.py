@@ -362,6 +362,139 @@ class WebServerTest(unittest.TestCase):
         self.assertIn("exam_id=missing · status=2 score=缺失 · 显示 —", text)
         self.assertNotIn("private", text)
 
+    def _fake_exam_api(self, by_category, statuses):
+        api = Mock()
+        api.catalog.side_effect = lambda row, category: by_category.get(category, [])
+        api.completion_status.side_effect = lambda exam_id: statuses.get(exam_id, "unknown")
+        return api
+
+    def test_zyk_submitted_papers_are_unselectable_in_list_and_jobs_api(self):
+        platform = self.app.platforms["mooc"]
+        row = {"_site": "zyk", "courseName": "资源库课", "courseId": "czyk", "courseInfoId": "info1"}
+        platform.rows, platform.client = [row], Mock()
+        items = [
+            {"id": "hist-zero", "name": "历史零分", "status": 2, "score": 0},
+            {"id": "score-zero", "name": "成绩兜底零分", "status": 2, "score": 0},
+            {"id": "pending", "name": "待批测验", "status": 1, "score": None},
+            {"id": "open", "name": "未交测验", "status": 0},
+            {"id": "custom-off", "name": "禁考已交", "status": 2, "score": 10,
+             "_unavailable": ("禁止考试", "老师已禁用")},
+        ]
+        api = self._fake_exam_api({3: items}, {
+            "hist-zero": "submitted", "score-zero": "not_started",
+            "pending": "unknown", "open": "not_started", "custom-off": "submitted",
+        })
+        with patch.dict(SITES["zyk"], {"exams": Mock(return_value=api)}), \
+                patch.object(self.app, "_go", side_effect=lambda job, target, p: {"ok": True, "id": job["id"]}):
+            status, body = self.request("GET", "/api/platforms/mooc/tasks?course=czyk")
+            self.assertEqual(status, 200)
+            by_id = {t["id"]: t for t in json.loads(body)["tasks"]}
+            for tid in ("3-hist-zero", "3-score-zero", "3-pending"):
+                self.assertEqual((by_id[tid]["available"], by_id[tid]["done"], by_id[tid]["status"]),
+                                 (False, True, "已提交"), tid)
+            self.assertEqual(by_id["3-hist-zero"]["score"], "0")
+            self.assertEqual(by_id["3-score-zero"]["score"], "0")
+            self.assertEqual(by_id["3-pending"]["score"], "待批")
+            self.assertTrue(by_id["3-open"]["available"])
+            self.assertFalse(by_id["3-open"]["done"])
+            # An existing unavailable reason is kept rather than overwritten.
+            self.assertFalse(by_id["3-custom-off"]["available"])
+            self.assertEqual(by_id["3-custom-off"]["reason"], "老师已禁用")
+            api.paper.assert_not_called()
+
+            for chosen in (["3-hist-zero"], ["3-score-zero"], ["3-pending"], ["3-open", "3-hist-zero"]):
+                status, body = self.request("POST", "/api/jobs", body={
+                    "platform": "mooc", "type": "answer", "course": "czyk", "tasks": chosen, "auto_submit": True})
+                self.assertEqual(status, 400, (chosen, body))
+                self.assertIn("刷新", json.loads(body)["error"])
+            self.assertEqual(self.app.jobs_state()["jobs"], [])
+
+    def test_zyk_draft_redo_and_other_sites_keep_original_selection(self):
+        platform = self.app.platforms["mooc"]
+        row = {"_site": "zyk", "courseName": "资源库课", "courseId": "czyk"}
+        platform.rows, platform.client = [row], Mock()
+        api = self._fake_exam_api({3: [
+            {"id": "draft", "name": "草稿", "status": 0},
+            {"id": "redo", "name": "可重做", "status": 2, "score": 5, "_redo": True},
+            {"id": "open", "name": "未交测验", "status": 0},
+        ]}, {"draft": "draft", "redo": "submitted", "open": "not_started"})
+        with patch.dict(SITES["zyk"], {"exams": Mock(return_value=api)}), \
+                patch.object(self.app, "_go", side_effect=lambda job, target, p: {"ok": True, "id": job["id"]}):
+            tasks = {t["id"]: t for t in json.loads(self.request("GET", "/api/platforms/mooc/tasks?course=czyk")[1])["tasks"]}
+            for tid in ("3-draft", "3-redo", "3-open"):
+                self.assertTrue(tasks[tid]["available"], tid)
+                self.assertFalse(tasks[tid]["done"], tid)
+            for chosen in (["3-draft"], ["3-redo"], ["3-draft", "3-redo", "3-open"]):
+                status, body = self.request("POST", "/api/jobs", body={
+                    "platform": "mooc", "type": "answer", "course": "czyk", "tasks": chosen, "auto_submit": True})
+                self.assertEqual(status, 200, (chosen, body))
+                self.app.jobs.clear()
+
+        # MOOC (non-zyk site) keeps its old behavior: score=0 submitted paper is not marked unavailable here.
+        mooc_row = {"courseName": "MOOC课", "courseId": "cmooc"}
+        platform.rows = [row, mooc_row]
+        mooc_api = self._fake_exam_api({1: [{"id": "m1", "name": "MOOC作业", "score": 0}]}, {"m1": "submitted"})
+        with patch.dict(SITES["mooc"], {"exams": Mock(return_value=mooc_api)}), \
+                patch.object(self.app, "_go", side_effect=lambda job, target, p: {"ok": True, "id": job["id"]}):
+            tasks = json.loads(self.request("GET", "/api/platforms/mooc/tasks?course=cmooc")[1])["tasks"]
+            self.assertTrue(tasks[0]["available"])
+            status, _ = self.request("POST", "/api/jobs", body={
+                "platform": "mooc", "type": "answer", "course": "cmooc", "tasks": ["1-m1"], "auto_submit": True})
+            self.assertEqual(status, 200)
+            self.app.jobs.clear()
+
+        # _selected on another platform still accepts listed entries regardless of availability.
+        zhs = self.app.platforms["zhs"]
+        zrow = {"courseName": "智慧树课"}
+        zhs.entries["shared-9"] = {"2-1": (zrow, {"id": "1", "_unavailable": ("已提交", "已提交")}, 2)}
+        self.assertEqual(len(self.app._selected(zhs, "shared-9", ["2-1"])), 1)
+
+    def test_zyk_refresh_explains_only_unambiguous_zero_grades_read_only(self):
+        from tests.test_zyk_attempts import FakeSession
+        from zyk.exam_api import ZykExamAPI
+
+        platform = self.app.platforms["mooc"]
+        row = {"_site": "zyk", "courseId": "c1", "id": "enrollment", "courseInfoId": "info"}
+        platform.rows, platform.client = [row], Mock(user_id="student", access_token="", default_base_url="https://example")
+        items = [{"id": key, "score": 0, "status": 2} for key in ("zero", "conflict", "ambiguous", "failed")]
+        details = []
+
+        def handler(method, url, kwargs):
+            params = kwargs["params"]
+            if url.endswith("/answeredExamList"):
+                return {"code": 200, "rows": items if params["categoryId"] == "3" else []}
+            exam = params["examId"]
+            if url.endswith("/record/list"):
+                records = [{"id": "private-" + exam, "status": "2", "score": "0.0"}]
+                if exam == "ambiguous":
+                    records.append({"id": "other", "status": "2", "score": 80})
+                return {"code": 200, "rows": records}
+            if url.endswith("/examRecordPaperList"):
+                details.append((params["courseInfoId"], params["taskId"]))
+                if exam == "failed":
+                    return {"code": 400}
+                return {"code": 200, "data": [{"score": 0 if exam == "zero" else 5, "fraction": 0,
+                                               "stuAnswer": "private-answer", "isRight": 1}]}
+            raise AssertionError(url)
+
+        session = FakeSession(handler)
+        factory = lambda client: ZykExamAPI(client, session=session)
+        with patch.dict(SITES["zyk"], {"exams": factory}), self.assertLogs("zyk.exam_api") as logs:
+            path = "/api/platforms/mooc/tasks?course=c1"
+            self.assertEqual(self.request("GET", path)[0], 200)
+            self.assertEqual(details, [])
+            status, body = self.request("GET", path + "&fresh=1")
+        self.assertEqual(status, 200)
+        self.assertTrue(all(method == "GET" for method, _, _ in session.calls))
+        self.assertCountEqual(details, [("info", "private-" + key) for key in ("zero", "conflict", "failed")])
+        self.assertNotIn("private", str(logs.output))
+        tasks = {t["id"]: t for t in json.loads(body)["tasks"]}
+        self.assertTrue(all(t["done"] and not t["available"] and t["score"] == "0" for t in tasks.values()))
+        self.assertIn("分值均为 0", tasks["3-zero"]["reason"])
+        self.assertIn("判对 1 题", tasks["3-conflict"]["reason"])
+        self.assertNotIn("判对", tasks["3-ambiguous"]["reason"])
+        self.assertNotIn("判对", tasks["3-failed"]["reason"])
+
     def test_each_handed_in_paper_drops_the_paper_list_before_the_page_hears_of_it(self):
         # The page rereads the papers on a "submitted" result; a list cached before it would still say 0 points.
         platform = self.app.platforms["mooc"]
@@ -471,6 +604,36 @@ class WebServerTest(unittest.TestCase):
         self.assertEqual((course["id"], course["courseInfoId"]), ("info", "info"))
         self.assertEqual(row["id"], "enrollment")
 
+    def test_zero_grade_filed_after_confirmed_hand_in_even_on_last_paper(self):
+        for names in (["甲卷", "乙卷"], ["甲卷"]):
+            with self.subTest(names=names):
+                platform = self.app.platforms["mooc"]
+                row = {"_site": "zyk", "courseId": "c1", "courseInfoId": "info"}
+                selected = [(row, {"name": name, "id": name}, 3) for name in names]
+                platform.entries["c1"] = {"3-甲卷": selected[0]}
+                job = _new_job("answer", "AI 答题", "mooc", "c1", "课程", papers=names)
+                self.app.jobs[job["id"]] = job
+                runner = Mock()
+                runner.capture = {"questions": [{"title": "private"}]}
+                runner.run_paper.return_value = {
+                    "status": "submitted", "stop_queue": True, "failure_class": "protocol",
+                    "message": "已交卷，平台返回 0 分",
+                    "findings": [{"code": "paper_grade", "name": "甲卷", "kind": "测验",
+                                  "reason_key": "zero_grade", "detail": "判对 3 题，总分 0 分"}],
+                }
+                self.app.on_run = Mock(return_value=True)
+                self.app._run_job(job, lambda: self.app._answer_papers(platform, runner, selected, None, job), None)
+                self.assertEqual(runner.run_paper.call_count, 1)
+                self.assertEqual(job["state"], "partial")
+                self.assertIn("已交卷 1 份", job["summary"])
+                self.assertIn("成绩异常", job["summary"])
+                self.assertEqual(job["issue_check"]["items"][0]["reason_key"], "zero_grade")
+                self.assertEqual(job["issue_check"]["counts"]["unverified"], 1)
+                check, run = self.app.on_run.call_args.args
+                self.assertEqual(check["items"][0]["code"], "paper_grade")
+                self.assertNotIn("private", json.dumps([check, run]))
+                self.assertNotIn("3-甲卷", platform.entries.get("c1", {}))
+
     def test_answer_propagates_cancel_and_handles_ai_service_error(self):
         from ai.client import AIServiceError
 
@@ -506,7 +669,7 @@ class WebServerTest(unittest.TestCase):
                    "_unavailable": ("未开考", "先在平台网页上开考，回到这里会自动刷新。"), "_waiting": True}
         reads = []
 
-        def catalog(client, course):
+        def catalog(client, course, *, review_grades=False):
             reads.append(1)
             return [(row, dict(waiting) if len(reads) == 1 else {"id": "e1", "name": "期末考试"}, 2)]
 
@@ -625,8 +788,8 @@ class WebServerTest(unittest.TestCase):
         platform.rows, platform.client = [row], Mock()
         reads = []
 
-        def catalog(client, course):
-            reads.append(1)
+        def catalog(client, course, *, review_grades=False):
+            reads.append(review_grades)
             return [(row, {"id": "e%d" % len(reads), "name": "作业"}, 1)]
 
         with unittest.mock.patch("web.courses._mooc_catalog", side_effect=catalog):
@@ -634,7 +797,7 @@ class WebServerTest(unittest.TestCase):
             self.request("GET", "/api/platforms/mooc/tasks?course=c1")
             self.assertEqual(len(reads), 1)
             self.request("GET", "/api/platforms/mooc/tasks?course=c1&fresh=1")
-        self.assertEqual(len(reads), 2)
+        self.assertEqual(reads, [False, True])
 
     def test_a_list_read_under_way_when_a_paper_is_handed_in_is_not_kept(self):
         platform = self.app.platforms["mooc"]
