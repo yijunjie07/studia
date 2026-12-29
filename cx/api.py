@@ -13,6 +13,8 @@ from core.api_client import READ_PAUSES, BaseAPIClient, RequestRateLimited
 from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.exam_errors import PlatformRefusal
 from core.log import Logger
+from cx.activities import (ACTIVE_DETAIL_URL, ACTIVE_LIST_URL, ACTIVE_REFERER, decode_quiz_detail,
+                           decode_quiz_list, quiz_list_params)
 from cx.decode import decode_cards_page, decode_chapters, decode_course_list, parse_card_count
 from cx.homework import (DRAFT_URL, LIST_URL as HOMEWORK_LIST_URL, MAX_PAGES, SAVE_URL, add_homework, decode_homework_draft,
                          decode_homework_entry, decode_homework_page)
@@ -91,12 +93,12 @@ class CxApi(BaseAPIClient):
                 return str(cookie.value)
         return None
 
-    def _fid(self):
+    def _fid(self, default="1024"):
         """Doc §1.3: the media status k comes from the cookie, 1024 only as the last resort."""
         for cookie in self.session.cookies:
             if cookie.name == "fid" and str(cookie.value):
                 return str(cookie.value)
-        return "1024"
+        return default
 
     def _serialize(self):
         self.user_id = self._uid()
@@ -128,6 +130,11 @@ class CxApi(BaseAPIClient):
                 if write:
                     # A 403 on a write is the study rate guard; resending would dig deeper.
                     raise CxCaptchaRequired("学习通拒绝了这次学习写入，请到学习通 App 处理验证后再试")
+                if response.status_code == 403 and url in (ACTIVE_LIST_URL, ACTIVE_DETAIL_URL):
+                    # An activity may be restricted to only part of the class.
+                    if _needs_person(response.text):
+                        raise CxCaptchaRequired("学习通要求验证，请先在学习通处理")
+                    raise PlatformUnavailable("学习通拒绝读取随堂测验")
                 raise AuthenticationExpired("学习通登录已过期或无权访问")
             if method == "GET" and url == COURSE_MIDDLE and response.status_code == 302:
                 return response  # _homework_entry checks the one allowed destination.
@@ -278,6 +285,53 @@ class CxApi(BaseAPIClient):
             if row.pop("_draft", None):
                 row["preview"] = True
         return list(rows.values())
+
+    def class_quizzes(self, course):
+        """Read in-class quiz summaries without opening any answering page."""
+        try:
+            params = quiz_list_params(course, self._fid(default="0"))
+        except ValueError:
+            raise PlatformUnavailable("课程或班级编号无效") from None
+        try:
+            rows = decode_quiz_list(self._quiz_data(ACTIVE_LIST_URL, params))
+        except ValueError:
+            raise PlatformUnavailable("随堂测验列表格式异常") from None
+        for row in rows:
+            if row["status"] != "进行中":
+                continue
+            detail_params = {"activeId": row["id"], "moreClassAttendEnc": "",
+                             "DB_STRATEGY": "PRIMARY_KEY", "STRATEGY_PARA": "activeId"}
+            try:
+                detail = self._quiz_data(ACTIVE_DETAIL_URL, detail_params)
+                row["status"] = decode_quiz_detail(detail, row["id"])
+            except (PlatformUnavailable, ValueError):
+                row["status"] = "读取失败"
+        return rows
+
+    def _quiz_data(self, url, params):
+        text = self._text(self._request("GET", url, params=params, headers={"Referer": ACTIVE_REFERER}))
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            if _needs_person(text):
+                raise CxCaptchaRequired("学习通要求验证，请先在学习通处理") from None
+            raise PlatformUnavailable("随堂测验响应无法解析") from None
+        if not isinstance(payload, dict):
+            raise PlatformUnavailable("随堂测验响应格式不对")
+        # Only envelope messages signal checks; question stems may mention captchas.
+        code = str(payload.get("code") or "")
+        msg = " ".join(str(payload.get(k)) for k in ("msg", "message", "errorMsg")
+                       if isinstance(payload.get(k), str))
+        if code == "429" or "频繁" in msg or "限流" in msg:
+            raise RequestRateLimited("平台请求过于频繁，请稍后重试")
+        if _needs_person(msg):
+            raise CxCaptchaRequired("学习通要求验证，请先在学习通处理")
+        success = str(payload.get("result")) == "1"
+        if code == "401" or (not success and ("登录" in msg or "登陆" in msg)):
+            raise AuthenticationExpired("学习通登录已过期，请重新扫码登录")
+        if code == "403" or not success or not isinstance(payload.get("data"), dict):
+            raise PlatformUnavailable("学习通未返回随堂测验数据")
+        return payload["data"]
 
     def _read_draft(self, course, work_id):
         """Recheck the list on demand. Read an existing draft once and never follow a redirect."""

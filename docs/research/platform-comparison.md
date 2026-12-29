@@ -14,7 +14,7 @@
 
 ## 学习通
 
-Studia 在 2026-12-10 合入学习通。现有音视频、文档、阅读、图书和章节测验，独立作业显示只读摘要。直播、投票、问卷、要求回帖的讨论和当前未开放的章节仍需要用户在学习通处理。因此，用户能在课程里看到的待办，可能没有出现在 Studia 的可自动处理列表中。[接入记录](https://github.com/yijunjie07/studia/pull/186)
+Studia 在 2026-12-10 合入学习通。现有音视频、文档、阅读、图书和章节测验，独立作业支持查看已有草稿和手动处理部分题型。随堂测验按活动编号去重，仅展示名称、状态和时间，作答需回到学习通。直播、投票、问卷和要求回帖的讨论也需要用户在学习通处理。[接入记录](https://github.com/yijunjie07/studia/pull/186) · [随堂测验对照源码](https://github.com/RRRRUDDDD/chaoxing-gui/blob/2edf5632c205962b0e3465fba59443203f7d2931/api/homework.py#L1545-L1643)
 
 - **RRRRUDDDD/chaoxing-gui** 是独立作业和闯关课最直接的参考。v1.6.0 支持作业列表分页、暂存、人工核验、按顺序处理闯关章节、直播和资料下载。Studia 已有章节测验，补齐独立作业时需要单独识别作业入口、草稿和提交状态。[功能表](https://github.com/RRRRUDDDD/chaoxing-gui/blob/v1.6.0/README.md#L22-L33) · [作业列表](https://github.com/RRRRUDDDD/chaoxing-gui/blob/v1.6.0/api/homework.py#L233-L345) · [暂存](https://github.com/RRRRUDDDD/chaoxing-gui/blob/v1.6.0/api/homework.py#L632) · [CI](https://github.com/RRRRUDDDD/chaoxing-gui/actions/runs/52216354461)
 - **unraous/uxuescript** 的 v2.6.1 支持独立作业和考试中的连线题，区分整卷预览和逐题页面。逐题模式要求允许回看，不支持单题或分组限时。独立作业和考试均由用户检查后手动提交。[支持边界](https://github.com/unraous/uxuescript/blob/v2.6.1/README.md#L48-L79) · [CI](https://github.com/unraous/uxuescript/actions/runs/51263568190)

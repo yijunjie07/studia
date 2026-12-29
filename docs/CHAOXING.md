@@ -40,6 +40,7 @@
 | `passport2.chaoxing.com` | 账号密码登录 `POST /fanyalogin`；扫码登录 `GET /login`、`POST /refreshQRCode`、`GET /createqr`、`POST /getauthstatus/v2`（§2.4）；账户信息 `GET /mooc/accountManage`（`id="messageName"` 的 value 是真实姓名） | A `api/base.py`、E `api/qr_login.py`、F `auth.py`、G `login.dart` |
 | `mooc2-ans.chaoxing.com` | 课程列表、章节页 `GET /mooc2-ans/mycourse/studentcourse` | A `api/base.py`、B `classis/Course` |
 | `mooc1.chaoxing.com` | 任务卡片、视频状态与进度上报、阅读/文档、章节测验、作业记录与提交 | A `api/base.py` |
+| `mobilelearn.chaoxing.com` | 随堂测验列表与状态 | [chaoxing-gui 活动读取](https://github.com/RRRRUDDDD/chaoxing-gui/blob/2edf5632c205962b0e3465fba59443203f7d2931/api/homework.py#L1545-L1643) |
 | `mooc1-1.chaoxing.com` / `mooc1-2.chaoxing.com` | 媒体状态、阅读/文档/图书的另一主机；播放器 Referer 主机 | B `classis/Media/*`、A `api/base.py` |
 | `stat2-ans.chaoxing.com` | 课程统计与进度（`/study-data/index`、`/stat2/task/s/index`、`/stat2/task/s/progress/detail`） | B `classis/Course` |
 | `zhibo.chaoxing.com` | 直播计时 `/saveTimePc` | B `classis/Media/Live.py`，首期不支持 |
@@ -325,15 +326,18 @@ B 的两个细节：取不到 `knowledge_id` ⇒ 章节锁定（`available=False
 
 ## 5. 章节测验、作业与考试
 
-### 5.1 三种入口不能混用【参考】
+### 5.1 测验、作业与考试入口【参考】
 
 | 场景 | 入口 |
 | --- | --- |
 | 章节任务点测验 | 卡片 `type=workid` → `GET https://mooc1.chaoxing.com/mooc-ans/api/work`（A）→ `POST …/mooc-ans/work/addStudentWorkNew`（A `api/base.py:1208`） |
 | 独立作业 | 从课程的作业页签读取列表。已有草稿可按需预览，符合条件的表单支持人工暂存、确认提交和回查 |
+| 随堂测验 | 只读 `GET /v2/apis/active/student/activelist` 中的 `activeType=42`，按活动编号去重。仅对进行中的活动通过 `GET /v2/apis/quiz/quizDetail2` 核对状态 |
 | 考试 | C 的页面路由线索 `exam-ans/exam/test/reVersionTestStartNew`、`/mooc2/exam/preview`、`/work/view`；D 的自测走 `exm-mayuan-ans…/selftest/start-test` |
 
 开考类请求本身有副作用。批量答题只选择章节任务点测验。独立作业通过单独的操作入口处理。
+
+随堂测验仅展示名称、状态和平台给出的时间。详情中的个人作答字段只用于识别“已保存”，以参与记录 `pptUserAttend.status=3` 识别“已提交”。“已结束”仅表示活动关闭。详情读取失败时可刷新列表重新核对。上述状态通过离线样本验证，实课待核对。
 
 #### 独立作业的列表与已有草稿
 
