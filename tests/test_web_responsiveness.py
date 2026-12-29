@@ -1297,9 +1297,9 @@ class WebResponsivenessTests(unittest.TestCase):
         self.page.locator("[data-units-sync]", has_text="同步进度").click()
         self.page.locator("[data-units-sync]", has_text="停止同步").wait_for(timeout=2000)
         self.page.locator("[data-me]").first.click()
-        self.page.locator("[data-signout]").first.click()
-        self.page.wait_for_load_state("domcontentloaded")
-        self.page.evaluate("import('/app/units.js').then((m) => m.loadUnits('zhs', 'hike-1', true))")
+        # Sign-out awaits the logout request before reloading. Wait for the next document's event.
+        with self.page.expect_event("domcontentloaded", timeout=5000):
+            self.page.locator("[data-signout]").first.click()
         self.page.locator("[data-units-sync]", has_text="同步进度").wait_for(timeout=3000)
         settled = self.page.evaluate("() => window.__syncIntervals.length")
         self.page.wait_for_timeout(700)
