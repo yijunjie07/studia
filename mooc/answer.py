@@ -554,6 +554,7 @@ class AnswerRunner:
                   "task_id": previous.get("task_id"),
                   "submitted_task_ids": submitted_task_ids}
         kind_label = task_type_label(item, category)
+        platform_name = {"zyk": "资源库", "zjy": "职教云"}.get(course.get("_site"), "MOOC")
         clock = None
         parallel = None
         started_at = time.monotonic()
@@ -574,6 +575,9 @@ class AnswerRunner:
             # The browser uses this same paper endpoint for '再次答题'. Older
             # submitted attempts must not prevent opening a fresh draft.
             records = self.api.records(exam_id)
+            log_attempts = getattr(self.api, "log_attempts", None)
+            if callable(log_attempts):
+                log_attempts(exam_id, report["paper"], item, records, previous)
             self.learn(course, exam_id, [str(r.get("id") or r.get("taskId")) for r in records
                                          if str(r.get("status")) == "2" and (r.get("id") or r.get("taskId"))])
             availability = task_availability(item, category)
@@ -582,7 +586,7 @@ class AnswerRunner:
             paper = self.api.paper(exam_id)
             task = paper.get("taskExamRecord") or {}
             if str(paper.get("tjzt")) == "1" or str(task.get("status")) != "0":
-                raise _PaperExamError("平台未提供新的可作答记录，本次无法再次作答；请检查剩余次数和开放状态",
+                raise _PaperExamError("平台未提供新的可作答记录，无法再次作答。本次未交卷，请检查剩余次数和开放状态",
                                       failure_class="eligibility")
             owner = task.get("userId") or task.get("studentId")
             if owner and str(owner) != str(self.api.user_id):
@@ -591,12 +595,12 @@ class AnswerRunner:
             if not task_id:
                 raise _PaperExamError("未取得作答记录 ID，停止处理", failure_class="protocol")
             if str(task_id) in submitted_task_ids or attempt_not_draft(records, task_id):
-                raise _PaperExamError("平台未提供新的可作答记录，本次无法再次作答；请刷新任务状态",
+                raise _PaperExamError("平台未提供新的可作答记录，无法再次作答。本次未交卷，请刷新任务状态",
                                       failure_class="eligibility")
             if str(paper.get("typeId")) == "3" or str(paper.get("questionSettingMethod")) == "3":
                 logger.warning(
-                    "MOOC · 课程「%s」· 试卷「%s」（exam_id=%s）· 附件或材料试卷暂不支持自动作答 · 原始字段：%s",
-                    report["course"], report["paper"], exam_id,
+                    "%s · 课程「%s」· 试卷「%s」（exam_id=%s）· 附件或材料试卷暂不支持自动作答 · 原始字段：%s",
+                    platform_name, report["course"], report["paper"], exam_id,
                     summarize_fields(paper, keys=("id", "name", "typeId", "questionSettingMethod", "questionCount", "tjzt")),
                 )
                 raise _PaperExamError(
@@ -618,8 +622,8 @@ class AnswerRunner:
                 self.capture = {"parser": "mooc", "questions": raw_questions}
             if not raw_questions:
                 logger.warning(
-                    "MOOC · 课程「%s」· 试卷「%s」（exam_id=%s）· 试卷为空或结构不受支持 · 原始字段：%s",
-                    report["course"], report["paper"], exam_id,
+                    "%s · 课程「%s」· 试卷「%s」（exam_id=%s）· 试卷为空或结构不受支持 · 原始字段：%s",
+                    platform_name, report["course"], report["paper"], exam_id,
                     summarize_fields(paper, keys=("id", "name", "typeId", "questionSettingMethod", "questionCount")),
                 )
                 raise _PaperExamError(
@@ -640,8 +644,8 @@ class AnswerRunner:
             count = paper.get("questionCount")
             if count is not None and int(count) != len(raw_questions):
                 logger.warning(
-                    "MOOC · 课程「%s」· 试卷「%s」（exam_id=%s）· 声明题数 %s 与解析题数 %s 不一致 · 原始字段：%s",
-                    report["course"], report["paper"], exam_id, count, len(raw_questions),
+                    "%s · 课程「%s」· 试卷「%s」（exam_id=%s）· 声明题数 %s 与解析题数 %s 不一致 · 原始字段：%s",
+                    platform_name, report["course"], report["paper"], exam_id, count, len(raw_questions),
                     summarize_fields(paper, keys=("id", "name", "typeId", "questionSettingMethod", "questionCount")),
                 )
                 raise _PaperExamError(
@@ -855,8 +859,8 @@ class AnswerRunner:
                             replay={"parser": "mooc", "question": top} if isinstance(top, dict) else None,
                         )
                     logger.warning(
-                        "MOOC · 课程「%s」· 试卷「%s」· 第 %s 题失败：%s · 原始题目字段：%s",
-                        report["course"], report["paper"], position + 1, exc,
+                        "%s · 课程「%s」· 试卷「%s」· 第 %s 题失败：%s · 原始题目字段：%s",
+                        platform_name, report["course"], report["paper"], position + 1, exc,
                         summarize_fields(value, keys=("id", "typeId", "typeName", "questionTypeName", "title", "answerNum")),
                     )
                     if isinstance(exc, AIServiceError):
@@ -1092,19 +1096,19 @@ class AnswerRunner:
                      "needs_review": "答案未完成", "skipped": "已跳过", "submission_unknown": "交卷结果待确认"}.get(
                          report["status"], "处理停止")
             self.progress.questions(stage, completed, question_total)
-            report_location = "；报告 %s" % path if path.exists() else ""
+            report_location = "；报告 %s" % path.name if path.exists() else ""
             self.output("%s：%s%s" % (report["paper"], report["status"], report_location))
             if report.get("message"):
                 self.output("原因：%s" % report["message"])
             if report["status"] not in ("submitted", "preview"):
                 logger.warning(
-                    "MOOC · 课程「%s」· 试卷「%s」（exam_id=%s）· 状态：%s · %s",
-                    report["course"], report["paper"], exam_id, report["status"],
+                    "%s · 课程「%s」· 试卷「%s」（exam_id=%s）· 状态：%s · %s",
+                    platform_name, report["course"], report["paper"], exam_id, report["status"],
                     report.get("message") or "无详情",
                 )
             record_paper_summary(
                 logger,
-                platform="MOOC",
+                platform=platform_name,
                 course=report["course"] or "未知课程",
                 paper=report["paper"],
                 status=report["status"],

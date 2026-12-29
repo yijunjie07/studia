@@ -12,10 +12,14 @@ from core.api_client import READ_PAUSES
 from core.exam_errors import ExamError, ExamServiceError, PlatformRefusal, TaskUnavailableError
 from core.log import Logger
 from core.observability.events import record_upstream_failure
+from core.observability.redact import type_shape
 from zyk.api import encrypt_zyk_payload
+from zyk.diagnostics import detail_summary, grade_fields, sent_answers
 from zyk.questions import _normalize_memory_questions, _normalize_question_types, platform_records
 
 logger = Logger(__name__).get_log()
+_PAPER_DIAGNOSTIC = {"paper_diagnostic": True}
+_SUBMISSION = {"paper_diagnostic": "submission"}
 
 DIGITS = {c: i for i, c in enumerate("零一二三四五六七八九")}
 
@@ -117,9 +121,12 @@ class ZykExamAPI:
             endpoint = "/teacher/taskExamProblemRecord/examRecordPaperList"
             read = read or "作答记录"
             params = kwargs.get("params")
+            current = False
             if isinstance(params, dict):
                 params = dict(params)
-                real_id = self._submitted_record_ids.get(str(params.get("taskId") or ""))
+                task_id = str(params.get("taskId") or "")
+                current = task_id in self._verified_tasks
+                real_id = self._submitted_record_ids.get(task_id)
                 if real_id:
                     params["taskId"] = real_id
                 kwargs = dict(kwargs, params=params)
@@ -128,11 +135,14 @@ class ZykExamAPI:
                 res = self._request(method, endpoint, read, **kwargs)
                 if is_get_info and isinstance(res, dict):
                     data = res.get("data")
+                    questions = data.get("questions") if isinstance(data, dict) else data
+                    exam_id = params.get("examId") if isinstance(params, dict) else None
+                    logger.info("资源库%s作答回读 · exam_id=%s · %s", "本次" if current else "历史",
+                                exam_id, detail_summary(questions), extra=_SUBMISSION if current else _PAPER_DIAGNOSTIC)
+                    if isinstance(questions, list):
+                        _normalize_memory_questions(questions)
                     if isinstance(data, list):
-                        _normalize_memory_questions(data)
                         return {**res, "data": {"questions": data}}
-                    if isinstance(data, dict) and isinstance(data.get("questions"), list):
-                        _normalize_memory_questions(data["questions"])
                 return res
             except ExamError as error:
                 passing = getattr(error, "passing", False)
@@ -164,10 +174,7 @@ class ZykExamAPI:
         if response.status_code >= 500:
             raise _passing(ExamError("平台返回 HTTP %s" % response.status_code))
         if response.status_code != 200:
-            logger.warning(
-                "资源库试卷接口异常：%s %s · HTTP %s · body=%s",
-                method, url, response.status_code, response.text.strip()[:300],
-            )
+            logger.warning("资源库试卷接口异常：%s %s · HTTP %s", method, url, response.status_code)
             raise ExamError("平台返回 HTTP %s" % response.status_code)
         try:
             payload = response.json()
@@ -183,10 +190,8 @@ class ZykExamAPI:
             code = payload.get("code") if isinstance(payload, dict) else "unknown"
             msg = str(payload.get("msg") or "").strip()[:60] if isinstance(payload, dict) else ""
             logger.warning(
-                "资源库试卷接口异常：%s %s · HTTP %s · code=%s · keys=%s · body=%s",
-                method, url, response.status_code, code,
-                list(payload.keys())[:12] if isinstance(payload, dict) else type(payload).__name__,
-                response.text.strip()[:300],
+                "资源库试卷接口异常：%s %s · HTTP %s · code=%s · 响应字段=%s",
+                method, url, response.status_code, code, type_shape(payload),
             )
             if read:
                 error = ExamError("资源库返回 code=%s%s" % (code, "（%s）" % msg if msg else ""))
@@ -269,6 +274,20 @@ class ZykExamAPI:
             return "draft"
         return "unknown"
 
+    def log_attempts(self, exam_id, name, item, records, previous):
+        """Pair the selected list row with actual hand-ins, never a synthetic or guessed latest grade."""
+        submitted = [r for r in records if str(r.get("status")) in _SUBMITTED_STATUSES
+                     and str(r.get("id") or r.get("taskId")) not in self._synthetic_tasks]
+        history = " / ".join(grade_fields(row) for row in submitted[:3])
+        if len(submitted) > 3:
+            history += " / …"
+        local = ""
+        if previous.get("status") == "submitted" and isinstance(previous.get("answers"), list):
+            local = " · 上次本地报告已交卷 %d 题" % len(previous["answers"])
+        logger.info("资源库「%s」· exam_id=%s · 选卷列表 %s · 已有交卷 %d %s%s",
+                    name[:60], exam_id, grade_fields(item), len(submitted), history, local,
+                    extra=_PAPER_DIAGNOSTIC)
+
     def paper(self, exam_id):
         res = None
         try:
@@ -280,10 +299,9 @@ class ZykExamAPI:
         if isinstance(res, dict):
             had_task = bool(res.get("taskExamRecord"))
             logger.info(
-                "资源库读取试卷结构：exam_id=%s · duration=%s · surplusSecond=%s · tjzt=%s · taskExamRecord=%s",
+                "资源库读取试卷结构：exam_id=%s · duration=%s · surplusSecond=%s · tjzt=%s · 作答记录状态=%s",
                 exam_id, res.get("duration"), res.get("surplusSecond"), res.get("tjzt"),
-                {k: res["taskExamRecord"].get(k) for k in ("id", "status", "userId", "studentId")}
-                if isinstance(res.get("taskExamRecord"), dict) else res.get("taskExamRecord"),
+                res["taskExamRecord"].get("status") if isinstance(res.get("taskExamRecord"), dict) else "缺失",
             )
             if res.get("questions"):
                 _normalize_question_types(res["questions"], self._judgement_maps)
@@ -340,7 +358,9 @@ class ZykExamAPI:
             created_id = _extract_record_id(res)
             if created_id:
                 self._submitted_record_ids[raw_task_id] = created_id
-        logger.info("资源库交卷响应：%s · exam_id=%s · res=%s", endpoint, body.get("examId"), str(res)[:200])
+        logger.info("资源库交卷响应 · exam_id=%s · %s · %s · code=%s", exam_id, endpoint,
+                    sent_answers(body.get("taskExamProblemRecordList")), res.get("code"),
+                    extra=_PAPER_DIAGNOSTIC)
         return res
 
     def verify_submitted(self, exam_id, task_id):
@@ -351,29 +371,24 @@ class ZykExamAPI:
         recs = []
         for attempt in range(3):
             recs = self.records(exam_id)
-            submitted = [x for x in recs if str(x.get("status")) in _SUBMITTED_STATUSES]
-            if expected_id:
-                if any(str(x.get("id") or x.get("taskId") or "") == expected_id for x in submitted):
-                    self._verified_tasks.add(task_key)
-                    return True
-            if is_synthetic:
-                if pre_snapshot is not None:
-                    fresh = self._new_submitted_records(task_key, recs)
-                    if fresh:
-                        if len(fresh) == 1:
-                            real_id = fresh[0].get("id") or fresh[0].get("taskId")
-                            if real_id:
-                                self._submitted_record_ids[task_key] = str(real_id)
-                        self._verified_tasks.add(task_key)
-                        return True
-            elif not expected_id:
-                if task_key and any(str(x.get("id") or x.get("taskId") or "") == task_key for x in submitted):
-                    return True
+            match_id = expected_id or (None if is_synthetic else task_key)
+            matched = [r for r in recs if match_id and str(r.get("status")) in _SUBMITTED_STATUSES
+                       and str(r.get("id") or r.get("taskId") or "") == match_id]
+            if not matched and is_synthetic and pre_snapshot is not None:
+                matched = self._new_submitted_records(task_key, recs)
+                if len(matched) == 1:
+                    real_id = matched[0].get("id") or matched[0].get("taskId")
+                    if real_id:
+                        self._submitted_record_ids[task_key] = str(real_id)
+            if matched:
+                self._verified_tasks.add(task_key)
+                grade = grade_fields(matched[0]) if len(matched) == 1 else "多条记录，无法唯一对应成绩"
+                logger.info("资源库本次交卷回查 · exam_id=%s · %s", exam_id, grade, extra=_SUBMISSION)
+                return True
             if attempt < 2:
                 time.sleep(1)
         logger.warning(
-            "资源库交卷回查未确认：exam_id=%s · task_id=%s · records=%s",
-            exam_id, task_id,
-            [{k: r.get(k) for k in ("id", "taskId", "examId", "status")} for r in recs[:5]],
+            "资源库交卷回查未确认 · exam_id=%s · 未匹配本次交卷 · 返回 %d 条记录",
+            exam_id, len(recs), extra=_PAPER_DIAGNOSTIC,
         )
         return False

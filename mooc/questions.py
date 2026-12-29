@@ -24,6 +24,15 @@ def contains_media(raw):
     )
 
 
+def _has_trailing_placeholder(items):
+    """资源库 sometimes sends a blank last slot after a positional set of text choices."""
+    if len(items) < 3 or not isinstance(items[-1], dict) or items[-1].get("Content") != "":
+        return False
+    return all(isinstance(item, dict) and item.keys() == {"SortOrder", "name", "Content"}
+               and str(item["SortOrder"]) == str(index) and item["name"] == chr(65 + index)
+               for index, item in enumerate(items))
+
+
 def prepare_question(raw, number, parent=None, child_number=None):
     if not isinstance(raw, dict):
         raise ValueError("题目格式未知")
@@ -43,8 +52,10 @@ def prepare_question(raw, number, parent=None, child_number=None):
     if kind in (1, 2):
         if not 2 <= len(arr) <= 26:
             raise ValueError("选项数量无效")
+        # Keep the entire original array for optionSort and the saved-answer fingerprint.
+        items = arr[:-1] if not media and _has_trailing_placeholder(arr) else arr
         seen = set()
-        for idx, item in enumerate(arr):
+        for idx, item in enumerate(items):
             if not isinstance(item, dict) or item.get("SortOrder") is None:
                 raise ValueError("缺少选项原始 SortOrder")
             value = str(item["SortOrder"])

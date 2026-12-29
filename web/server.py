@@ -16,6 +16,7 @@ import threading
 import time
 import webbrowser
 import zlib
+from collections import Counter
 from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -177,7 +178,8 @@ class Studia:
                 job["lines"].insert(0, line)
                 del job["lines"][60:]
                 # The whole run, in order, for a 适配上报 (the page's lines above keep only the latest 60).
-                trail_add(job, {"t": time.time(), "level": line.get("level", ""), "text": line.get("text", "")})
+                trail_add(job, {"t": time.time(), "level": line.get("level", ""), "text": line.get("text", ""),
+                                "paper_diagnostic": event.get("paper_diagnostic", False)})
         if job is not None and event.get("type") == "progress":
             _track(job.setdefault("progress", {}), event)
             if event.get("kind") == "unit" and event.get("status") != "running":
@@ -795,6 +797,12 @@ class Studia:
                     break
             if job["cancel"].is_set():
                 state, summary = "stopped", "已停止"
+            elif job.get("kind") == "answer" and not job.get("replay_of"):
+                overall = (job.get("progress") or {}).get("overall") or {}
+                if isinstance(overall.get("results"), list):
+                    state, summary = _answer_outcome(overall)
+                    # Each failure was classified per paper. A blocked batch adds no protocol error.
+                    non_adaptation_error = True
             elif job.get("kind") == "study" and not job.get("replay_of"):
                 latest = (job.get("findings") or ())[attempt_start:]
                 pending = _manual_study_units(latest, job.get("unit_marks") or {})
@@ -1224,7 +1232,7 @@ class Studia:
                 if isinstance(exc, ExamServiceError):
                     result["failure_class"] = "transient"
             status = result["status"]
-            if status not in ("submitted", "saved", "preview"):
+            if status not in PAPER_DONE:
                 log_paper = logger.error if status in ("error", "ai_error") else logger.warning
                 log_paper("答题未完成 · %s · 课程「%s」· 试卷「%s」· 状态：%s · %s%s",
                           pname, course_name, name, status, result.get("message") or "无详情",
@@ -1287,7 +1295,7 @@ class Studia:
             if result.get("message"):
                 self.publish({"type": "log", "text": f"{name}：{result['message']}", "job": job["id"],
                               "level": "error" if status in ("error", "ai_error") else ""})
-            done += status in ("submitted", "saved", "preview")
+            done += status in PAPER_DONE
             # A paper skipped over an old unconfirmed submission sent nothing new: the rest still run.
             if result.get("stop_queue") or (status in ("ai_error", "submission_unknown", "submitting", "paused")
                                             and not result.get("reused")):
@@ -1324,7 +1332,10 @@ class _EventLogHandler(logging.Handler):
             return
         try:
             level = "error" if record.levelno >= logging.ERROR else "warn" if record.levelno >= logging.WARNING else ""
-            app.publish({"type": "log", "text": record.getMessage(), "level": level, "job": match[1]})
+            event = {"type": "log", "text": record.getMessage(), "level": level, "job": match[1]}
+            if getattr(record, "paper_diagnostic", False):
+                event["paper_diagnostic"] = record.paper_diagnostic
+            app.publish(event)
         except Exception:
             pass
 
@@ -1394,6 +1405,24 @@ def _new_job(kind, title, pid, course_id, course_name, **extra):
     return {"id": secrets.token_hex(4), "kind": kind, "title": title, "course": course_id, "platform": pid,
             "course_name": course_name, "cancel": threading.Event(), "state": "queued", "summary": "",
             "started": time.time(), "ended": None, "lines": [], "progress": {}, "resumes": 0, "findings": [], **extra}
+
+
+def _answer_outcome(overall):
+    """Report actual paper outcomes, including papers left in the queue on an early stop."""
+    results = overall["results"]
+    counts = Counter(row["status"] for row in results)
+    done = sum(counts[key] for key in PAPER_DONE)
+    total = overall["total"]
+    state = "done" if done == total else "partial" if done else "error"
+    parts = [f"共 {total} 份试卷"]
+    for key in PAPER_DONE:
+        if counts[key]:
+            parts.append(f"{STATUS_TEXT[key]} {counts[key]} 份")
+    if done < len(results):
+        parts.append(f"未完成 {len(results) - done} 份")
+    if len(results) < total:
+        parts.append(f"未开始 {total - len(results)} 份")
+    return state, "，".join(parts)
 
 
 def _manual_study_units(findings, marks):

@@ -19,7 +19,7 @@ from core.settings import SettingsStore
 from web.icve import SITES
 from web.platforms import PLATFORMS, course_features
 from web.courses import _course
-from web.server import STATIC, HttpError, LocalAccess, Studia, StudiaServer, make_handler, static_build
+from web.server import STATIC, HttpError, LocalAccess, Studia, StudiaServer, _new_job, make_handler, static_build
 
 
 class WebServerTest(unittest.TestCase):
@@ -344,6 +344,24 @@ class WebServerTest(unittest.TestCase):
         self.assertEqual(tasks[0]["status"], "已提交")
         self.assertIn("1-e_1", platform.entries["c1"])
 
+    def test_zyk_refresh_logs_the_source_and_display_of_zero_pending_and_missing_scores(self):
+        platform = self.app.platforms["mooc"]
+        row = {"_site": "zyk", "courseName": "网络", "courseId": "c1"}
+        platform.rows, platform.client = [row], Mock()
+        entries = [(row, dict(item, _completion_status="submitted", studentId="private"), 3)
+                   for item in ({"id": "zero", "status": 3, "score": 0},
+                                {"id": "pending", "status": 1, "score": None},
+                                {"id": "missing", "status": 2})]
+        with patch("web.courses._mooc_catalog", return_value=entries), self.assertLogs("web.courses", "DEBUG") as logs:
+            status, body = self.request("GET", "/api/platforms/mooc/tasks?course=c1&fresh=1")
+        self.assertEqual(status, 200)
+        self.assertEqual([row["score"] for row in json.loads(body)["tasks"]], ["0", "待批", None])
+        text = "\n".join(logs.output)
+        self.assertIn("exam_id=zero · status=3 score=0 · 显示 0", text)
+        self.assertIn("exam_id=pending · status=1 score=空 · 显示 待批", text)
+        self.assertIn("exam_id=missing · status=2 score=缺失 · 显示 —", text)
+        self.assertNotIn("private", text)
+
     def test_each_handed_in_paper_drops_the_paper_list_before_the_page_hears_of_it(self):
         # The page rereads the papers on a "submitted" result; a list cached before it would still say 0 points.
         platform = self.app.platforms["mooc"]
@@ -400,6 +418,44 @@ class WebServerTest(unittest.TestCase):
                                                           "failure_class": "protocol"}
             self.app._answer(platform, [(row, item, 1)], True, job)
         self.assertIn("minSubmitDuration=5", job["findings"][0]["fields"])
+
+    def test_finished_answer_job_tells_failed_partial_and_successful_batches_apart(self):
+        platform = self.app.platforms["mooc"]
+        for statuses, expected_state, expected_summary in (
+                (["error", "needs_review"], "error", "未完成 2 份"),
+                (["error", "error"], "error", "未完成 2 份"),
+                (["submitted", "error"], "partial", "已交卷 1 份"),
+                (["preview", "saved"], "done", "已保存答案 1 份，已生成答案 1 份"),
+                (["submission_unknown"], "error", "未开始 1 份")):
+            with self.subTest(statuses=statuses):
+                papers = ["甲卷", "乙卷"]
+                selected = [({}, {"name": name, "id": name}, 1) for name in papers]
+                job = _new_job("answer", "AI 答题", "mooc", "c1", "课程", papers=papers)
+                self.app.jobs[job["id"]] = job
+                runner = Mock()
+                runner.run_paper.side_effect = [
+                    {"status": status, "failure_class": "eligibility" if status == "error" else "adaptation"}
+                    for status in statuses]
+                self.app._run_job(job, lambda: self.app._answer_papers(platform, runner, selected, None, job), None)
+                self.assertEqual(job["state"], expected_state)
+                self.assertIn(expected_summary, job["summary"])
+                if statuses == ["error", "error"]:
+                    self.assertNotIn("issue_check", job)
+                if "needs_review" in statuses:
+                    self.assertEqual(len(job["issue_check"]["items"]), 1)
+
+    def test_answer_job_with_no_result_events_is_not_reported_as_success(self):
+        job = _new_job("answer", "AI 答题", "mooc", "c1", "课程", papers=["甲卷"] * 47)
+        self.app.jobs[job["id"]] = job
+
+        def target():
+            self.app.progress_event(job, "begin", "AI 答题", total=47, unit="份试卷",
+                                   papers=[{"id": str(i), "name": "甲卷"} for i in range(47)])
+            return "处理完成 0/47 份试卷"
+
+        self.app._run_job(job, target, None)
+        self.assertEqual(job["state"], "error")
+        self.assertIn("未开始 47 份", job["summary"])
 
     def test_a_zyk_paper_is_answered_under_its_course_info_id(self):
         # The shared runner takes course["id"] as courseInfoId; a 资源库 course row's id may be the enrollment.

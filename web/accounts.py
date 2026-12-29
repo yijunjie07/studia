@@ -1011,8 +1011,24 @@ class Accounts:
         with self.lock:
             rows = self.db.execute("SELECT * FROM runs WHERE report_id = ? ORDER BY at DESC, rowid DESC",
                                    (str(report_id),)).fetchall()
-        return [dict(self._run_brief(row), trail=self._parse_json(row["trail_json"], []),
+        runs = [dict(self._run_brief(row), trail=self._parse_json(row["trail_json"], []),
                      papers=self._parse_json(row["papers_json"], [])) for row in rows]
+        if not runs or runs[0]["job_kind"] != "answer" or not rows[0]["uid"]:
+            return runs
+        # A retry can have only eligibility errors. Keep the previous receipt separate, in the same account.
+        for row, run in zip(rows[1:], runs[1:]):
+            if row["uid"] != rows[0]["uid"] or run["job_kind"] != "answer" or not run["trail"]:
+                continue
+            evidence = [line for line in run["trail"] if line.get("paper_diagnostic") == "submission"]
+            if not evidence and any(line["text"].startswith("资源库交卷响应：") for line in run["trail"]):
+                # Older logs include raw responses. Only use their sanitized, confirmed paper outcomes.
+                story = self._parse_json(row["story_json"], {})
+                evidence = [{"text": "已交卷 · " + paper["name"]} for paper in story.get("papers", [])
+                            if paper.get("status") == "submitted"]
+            if evidence:
+                runs[0]["previous_submission"] = {"at": run["at"], "trail": evidence}
+                break
+        return runs
 
     def issue_report(self, report_id):
         """One report as the admin list shows it (without its runs), or None."""
