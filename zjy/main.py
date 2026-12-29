@@ -115,7 +115,8 @@ def _resource_changed(before, after):
     """A progress-only response can omit file metadata. Compare the fields that identify the pending work."""
     def file_key(item):
         file = file_of(item.get("fileUrl"))
-        return (file.get("url"), file.get("duration"), file.get("page_count") or file.get("pageCount"))
+        return (file.get("url"), file.get("duration"), file.get("videoTime"),
+                file.get("page_count") or file.get("pageCount"))
 
     def attachments(cell):
         return [(item.get("resourceId"), item.get("fileType"), file_key(item))
@@ -216,14 +217,10 @@ class ZjyHandler:
             self.logging.info("职教云 · 课程「%s」· 已完成「%s」（%s）", self._current_course_name, name, kind or "资源")
             self.cancel_event.wait(random.uniform(1.0, 2.0))
             return "success"
-        except MissingDuration as exc:
+        except (MissingDuration, UnlearnableResource) as exc:
             report_unknown = False
             self.logging.warning("职教云 · 课程「%s」· 跳过「%s」· %s", self._current_course_name, name, exc)
-            return "pending"
-        except UnlearnableResource as exc:
-            report_unknown = False
-            self.logging.warning("职教云 · 课程「%s」· 跳过「%s」· %s", self._current_course_name, name, exc)
-            return "skipped"
+            return "pending" if isinstance(exc, MissingDuration) else "skipped"
         except CancelledError:
             return "cancelled"
         except (AuthenticationExpired, RequestRateLimited):
@@ -309,11 +306,14 @@ class ZjyHandler:
             total = 1
         else:
             raw = cell.get("fileUrl") or node.get("fileUrl")
-            if rule.strategy == "seconds" and not file_of(raw):
-                raise MissingDuration("平台没有给出时长")
-            if not file_of(raw) and not cell.get("linkUrl"):
+            if file_of(raw):
+                total = total_for(rule, raw)
+            elif not cell.get("linkUrl"):
                 raise RuntimeError("课件文件已失效")
-            total = 1 if not file_of(raw) else total_for(rule, raw)
+            elif rule.strategy == "seconds":
+                raise MissingDuration("平台没有给出时长")
+            else:
+                total = 1
         if not cell.get("studentStudyRecord"):
             yield dict(base, totalNum=total, **opened)
         if total > 1 or cell.get("studentStudyRecord"):

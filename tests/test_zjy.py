@@ -580,6 +580,7 @@ class StudyTest(unittest.TestCase):
                 (picture, {"fileType": "文档"}),
                 (picture, {"fileType": "链接"}),
                 (picture, {"fileUrl": {"url": "replacement.jpg"}}),
+                (leaf(1, fileUrl={"videoTime": 35}), {"fileUrl": {"videoTime": 52}}),
                 (dict(picture, resourceId="old"), {"resourceId": "new"}),
                 (group, {"knowledgeExplainStudyDetails": [dict(file, resourceId="b")]}),
                 (group, {"knowledgeExplainStudyDetails": [file, dict(file, resourceId="b")]}),
@@ -696,6 +697,13 @@ class StudyTest(unittest.TestCase):
         self.assertEqual(site.sent, [])
         self.assertEqual(handler.findings, [])
         self.assertTrue(handler._course_pending)
+
+    def test_video_with_no_file_or_link_keeps_the_expired_file_error(self, _):
+        site = FakeSite(self.tree(leaf(1, fileUrl=None)))
+        handler = self.study(site)
+        self.assertEqual(site.sent, [])
+        self.assertTrue(handler._course_failed)
+        self.assertIn("课件文件已失效", handler.findings[0]["detail"])
 
 
 class ApiTest(unittest.TestCase):

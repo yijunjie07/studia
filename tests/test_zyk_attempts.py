@@ -314,6 +314,31 @@ class ZykAttemptTests(unittest.TestCase):
                     self.assertTrue(saved["stop_queue"])
                 self.assertEqual(sum(method == "POST" for method, _, _ in session.calls), 1)
 
+
+    def test_grade_review_rejects_duplicate_question_numbers_for_conflict(self):
+        api, _ = self.make_api(lambda *args: {"code": 200, "rows": []})
+        rows = [{"questionNo": 1, "stuAnswer": "A", "isRight": "1", "score": 5, "fraction": 5},
+                {"questionNo": "1", "stuAnswer": "B", "isRight": "0", "score": 5, "fraction": 0}]
+        from zyk.diagnostics import detail_stats
+        api._zero_grades[("exam", "task")] = detail_stats(rows)
+        with patch.object(api, "records", return_value=[{"id": "task", "status": "2", "score": 0}]):
+            review = api.grade_review({"id": "c"}, "exam", "task", 2)
+        self.assertIsNotNone(review)
+        self.assertFalse(review["conflict"])
+        self.assertIn("0 分", review["message"])
+
+    def test_duplicate_detail_id_cannot_trigger_a_grade_report(self):
+        from zyk.diagnostics import detail_stats
+
+        api, _ = self.make_api(lambda *args: {"code": 200, "rows": []})
+        row = {"id": "hidden-id", "isRight": 1, "score": 5, "stuAnswer": "hidden-answer"}
+        api._zero_grades[("exam", "task")] = detail_stats([row, dict(row)])
+        with patch.object(api, "records", return_value=[{"id": "task", "status": "2", "score": 0}]):
+            review = api.grade_review({"id": "c"}, "exam", "task", 2)
+        self.assertFalse(review["conflict"])
+        self.assertIn("重复", review["message"])
+        self.assertNotIn("hidden", str(review))
+
     def test_snapshot_read_failure_is_error_not_submission_unknown(self):
         calls = 0
 

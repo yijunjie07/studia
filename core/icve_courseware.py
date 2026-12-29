@@ -6,18 +6,19 @@ from core.task_metrics import nonnegative_number
 
 
 MEDIA_TYPES = frozenset(
-    "video 视频 m4v mp4 webm ogg flv avi wmv mov rm rmvb f4v mkv audio 音频 mp3 wav m4a wma aac flac".split()
+    "video 视频 m4v mp4 webm ogg flv avi wmv mov rm rmvb f4v mkv mpg mpeg 3gp ts "
+    "audio 音频 mp3 wav m4a wma aac flac".split()
 )
 
 
-def file_of(raw) -> dict:
+def file_of(raw, *, unwrap=True) -> dict:
     """The platform also wraps the file in JSON text or a one-element list."""
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
         except ValueError:
             return {}
-    if isinstance(raw, list):
+    if unwrap and isinstance(raw, list):
         raw = raw[0] if raw else None
     return raw if isinstance(raw, dict) else {}
 
@@ -51,7 +52,8 @@ def courseware_total(node, strategy, duration_parser, mp3_duration, *, allow_sho
         if seconds or strategy != "audio":
             return seconds
         # Keep the original MP3 lookup limited to the links used by each site.
-        url = file.get("ossOriUrl") or (file.get("url") if allow_short_url else None)
+        links = file_of(node.get("fileUrl"), unwrap=False)
+        url = links.get("ossOriUrl") or (links.get("url") if allow_short_url else None)
         if isinstance(url, str) and url.startswith(("https://", "http://")):
             return duration_parser(mp3_duration(url)) or None
         return None

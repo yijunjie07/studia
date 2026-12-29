@@ -227,6 +227,7 @@ class StudiaRunTest(unittest.TestCase):
                 app._run_job(data, target, None)
                 self.assertEqual(data["state"], status)
                 self.assertNotEqual(data["summary"], "学习完成")
+                self.assertNotIn("时长", data["summary"])
                 self.assertIsNone(got[-1][0])
 
     def test_zjy_skips_are_visible_without_filing_an_issue(self):

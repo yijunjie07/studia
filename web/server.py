@@ -827,7 +827,8 @@ class Studia:
                         len(pending), pname, pending[0], "等内容" if len(pending) > 1 else "")
                 elif overall.get("study_status") == "partial":
                     state = "error" if job.get("replay_of") else "partial"
-                    summary = "部分课件未能确认时长，已跳过，请在平台核对"
+                    non_adaptation_error = True
+                    summary = "部分课件未完成，请查看任务记录"
         except KeyboardInterrupt:
             state, summary = "stopped", "已停止"
         except (CaptchaRequired, CxCaptchaRequired, StudyTimeLimit, NeedsRetry) as exc:

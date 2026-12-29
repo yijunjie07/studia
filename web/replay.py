@@ -77,9 +77,15 @@ def replay_unit(capture):
                 return False, "未能确认音视频时长"
         return True, rule.label
     if parser == "zjy.unit":
-        from zjy.rules import resolve_zjy_rule
+        from core.util import parse_duration
+        from zjy.rules import file_total, resolve_zjy_rule
 
         rule = resolve_zjy_rule(data.get("fileType"), data.get("fileUrl"))
+        if rule.known and rule.strategy in ("seconds", "pages"):
+            try:
+                file_total(rule, data.get("fileUrl"), lambda _url: {}, parse_duration)
+            except RuntimeError as error:
+                return False, str(error)
         return rule.known, rule.label
     if parser == "zhs.ai_unit":
         from zhs.rules import resolve_zhs_ai_rule

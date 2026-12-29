@@ -2,7 +2,7 @@ import unittest
 from copy import deepcopy
 from unittest.mock import MagicMock, patch
 
-from zyk.diagnostics import detail_stats, detail_summary
+from zyk.diagnostics import detail_stats, detail_summary, zero_grade_note, zero_grade_warning
 from zyk.exam_api import ZykExamAPI
 
 
@@ -148,6 +148,53 @@ class DetailStatsTest(unittest.TestCase):
         for secret in ("q-secret", "秘密题干", "秘密作答", "秘密答案"):
             self.assertNotIn(secret, line)
             self.assertNotIn(secret, repr(stats))
+
+    def test_compound_parent_placeholders_and_shared_paper_do_not_discard_valid_grades(self):
+        rows = [{"id": "a", "paperId": "shared", "questionNo": 1, "isRight": 0, "stuAnswer": "A"},
+                {"id": "b", "paperId": "shared", "questionNo": 2, "isRight": 0, "stuAnswer": "B"}]
+        for questions in (rows, [{"stuAnswer": "", "isRight": None, "questionSubList": rows}]):
+            with self.subTest(questions=questions):
+                stats = detail_stats(questions)
+                self.assertTrue(stats["reliable"])
+                self.assertEqual(zero_grade_warning(stats, 2), "")
+
+    def test_repeated_ids_and_invalid_answers_cannot_explain_a_zero(self):
+        for key in ("id", "paperId", "questionNo"):
+            rows = [{key: 9, "stuAnswer": 0, "isRight": 0}, {key: "9", "stuAnswer": 1, "isRight": 0}]
+            with self.subTest(key=key):
+                stats = detail_stats(rows)
+                self.assertFalse(stats["reliable"])
+                self.assertIn("重复", detail_summary(rows))
+                self.assertNotIn("全错", zero_grade_note(stats))
+        for value in ([], {}, [None, ""], {"answer": []}, "  ", None):
+            with self.subTest(answer=value):
+                stats = detail_stats([{"isRight": False, "stuAnswer": value}])
+                self.assertEqual(stats["empty"], 1)
+                self.assertTrue(zero_grade_warning(stats, 1))
+                self.assertNotIn("全错", zero_grade_note(stats))
+
+    def test_duplicate_and_corrupt_detail_evidence_not_treated_as_all_wrong(self):
+        base = [{"questionNo": 1, "stuAnswer": "A", "isRight": "0", "score": 5},
+                {"questionNo": 2, "stuAnswer": "B", "isRight": "0", "score": 5}]
+        for bad in (
+                [dict(base[0]), dict(base[0], questionNo="1")],
+                [dict(base[0]), dict(base[1], questionNo=1), ],
+                [{"questionNo": 1, "stuAnswer": "A", "isRight": "0",
+                  "questionSubList": "broken"}],
+                [{"questionNo": 1, "questionSubList": [base[0], "junk"]}],
+                [{"questionNo": 1, "stuAnswer": "A", "isRight": "0",
+                  "questionSubList": [dict(base[1], questionNo=2)]}],
+        ):
+            with self.subTest(bad=bad):
+                stats = detail_stats(bad if len(bad) == 2 else [base[1]] + bad)
+                self.assertNotEqual(zero_grade_note(stats), "已提交，平台判定 2 题全错")
+                if stats["total"] == 2:
+                    self.assertTrue(zero_grade_warning(stats, 2))
+        # Anonymous leaves without questionNo and normal distinct numbers still work.
+        anon = detail_stats([{"stuAnswer": "A", "isRight": "0"}, {"stuAnswer": "B", "isRight": "0"}])
+        self.assertEqual(zero_grade_note(anon), "已提交，平台判定 2 题全错")
+        self.assertEqual(zero_grade_warning(anon, 2), "")
+        self.assertTrue(detail_stats(base)["score_sum"] == "10")
 
 
 if __name__ == "__main__":

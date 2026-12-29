@@ -331,6 +331,91 @@ class HikeUnitsTest(unittest.TestCase):
         with self.assertRaises(ZHSError):
             course_units(BadShapeClient(), {"courseName": "翻转课", "zhs": {"kind": "hike", "courseId": 42}})
 
+    def test_broken_nested_nodes_raise_zhs_error_instead_of_partial_catalog(self):
+        row = {"zhs": {"kind": "hike", "courseId": 42}}
+        bad_trees = [
+            ["not-a-dict"],
+            [{"name": "章", "childList": ["not-a-dict"]}],
+            [{"name": "章", "childList": [
+                {"id": 1, "dataType": 3, "totalTime": 60},
+                {"name": "缺编号叶子", "dataType": 3, "totalTime": 60},
+            ]}],
+            [{"name": "章", "childList": [
+                {"id": 0, "dataType": 3, "totalTime": 60},
+            ]}],
+            [{"name": "章", "childList": "not-a-list"}],
+        ]
+        for tree in bad_trees:
+            with self.subTest(tree=tree):
+                client = Mock()
+                client.hike_resources.return_value = tree
+                with self.assertRaises(ZHSError):
+                    course_units(client, row)
+
+        # Chapters without ids stay valid; empty folders without ids are still filtered.
+        client = Mock()
+        client.hike_resources.return_value = [
+            {"name": "无编号空章", "childList": []},
+            {"name": "无编号章", "childList": [
+                {"name": "无编号空文件夹", "childList": []},
+                {"id": 7, "name": "视频", "dataType": 3, "totalTime": 30, "studyTime": 30},
+            ]},
+        ]
+        chapters = course_units(client, row)
+        self.assertEqual(len(chapters), 1)
+        self.assertEqual(chapters[0]["name"], "无编号章")
+        self.assertEqual([u["id"] for u in chapters[0]["units"]], ["7"])
+
+    def test_cyclic_and_overdeep_trees_raise_zhs_error(self):
+        row = {"zhs": {"kind": "hike", "courseId": 42}}
+        a = {"id": 1, "name": "A", "childList": []}
+        b = {"id": 2, "name": "B", "childList": [a]}
+        a["childList"] = [b]
+        self_ref = {"id": 3, "name": "自引用", "childList": []}
+        self_ref["childList"].append(self_ref)
+
+        deep = {"id": 99, "dataType": 3, "totalTime": 30}
+        for level in range(300):
+            deep = {"id": 1000 + level, "name": "层%d" % level, "childList": [deep]}
+
+        for tree in ([a], [self_ref], [deep]):
+            client = Mock()
+            client.hike_resources.return_value = tree
+            with self.assertRaises(ZHSError):
+                course_units(client, row)
+
+    def test_duplicate_leaves_dedupe_by_normalized_id_only_and_conflict_raises(self):
+        row = {"zhs": {"kind": "hike", "courseId": 42}}
+        leaf = {"id": 101, "name": "视频甲", "dataType": 3, "fileId": 5001, "totalTime": 60, "studyTime": 10}
+        client = Mock()
+        client.hike_resources.return_value = [
+            {"name": "第一章", "childList": [dict(leaf), dict(leaf, id="101")]},
+            {"name": "第二章", "childList": [
+                dict(leaf, id="101"),
+                {"id": 102, "name": "视频乙", "dataType": 3, "fileId": 5001, "totalTime": 60, "studyTime": 0},
+            ]},
+        ]
+        chapters = course_units(client, row)
+        self.assertEqual(len(chapters), 2)
+        self.assertEqual([u["id"] for u in chapters[0]["units"]], ["101"])
+        self.assertEqual([u["id"] for u in chapters[1]["units"]], ["102"])
+
+        # Same node id with conflicting resource identity must fail rather than pick one.
+        for override in ({"name": "另一个名字"}, {"fileId": 9999}, {"dataType": 1}):
+            with self.subTest(override=override):
+                client.hike_resources.return_value = [
+                    {"name": "章", "childList": [dict(leaf), dict(leaf, **override)]},
+                ]
+                with self.assertRaises(ZHSError):
+                    course_units(client, row)
+
+    def test_completed_leaves_with_same_label_and_different_durations_conflict(self):
+        leaf = {"id": 2, "name": "课件", "dataType": 3, "totalTime": 60, "studyTime": 90}
+        client = Mock()
+        client.hike_resources.return_value = [leaf, dict(leaf, totalTime=90)]
+        with self.assertRaises(ZHSError):
+            course_units(client, {"zhs": {"kind": "hike", "courseId": 42}})
+
     def test_handler_does_not_register_hike_as_study_or_answer(self):
         class NoStudyClient:
             def __init__(self):

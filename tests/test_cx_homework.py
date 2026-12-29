@@ -129,6 +129,21 @@ def draft_read(form):
     return [Response(home()), Response(page(draft_item())), Response(form)]
 
 
+def choice_layout_draft(blocks_html, kind="0", answer="B"):
+    form = choice_draft().replace('name="answertype10" value="1"', 'name="answertype10" value="%s"' % kind)
+    form = form.replace('name="answer10" value="AC"', 'name="answer10" value="%s"' % answer)
+    start = form.index('<div class="stem_answer">')
+    end = form.index('<input type="hidden" name="answertype10"')
+    return form[:start] + '<div class="stem_answer">\n' + blocks_html + '\n        </div>\n        ' + form[end:]
+
+
+def hover_row(label, text, data=None, cls="hoverDiv"):
+    data = label if data is None else data
+    span_cls = "num_option_dx" if label in ("C", "D") else "num_option"
+    return ('<div class="%s"><span class="%s" data="%s">%s</span>'
+            '<div class="answer_p">%s</div></div>' % (cls, span_cls, data, label, text))
+
+
 def matching_draft():
     form = choice_draft().replace("2. (判断题) 2 是奇数", "2. (连线题) 连接城市和省份")
     start = form.index('<input type="hidden" name="answertype11"')
@@ -716,6 +731,146 @@ class CxHomeworkTest(unittest.TestCase):
         self.assertIsNone(draft.form)
         with self.assertRaisesRegex(ValueError, "只能在学习通处理"):
             draft.payload([""], submit=False)
+
+    def test_normal_choice_hover_only_layout_shows_all_options_read_only(self, _sleep):
+        rows = "\n".join((
+            hover_row("C", "丙"),
+            hover_row("A", "甲"),
+            hover_row("B", "乙"),
+        ))
+        form = choice_layout_draft(rows, kind="1", answer="AC")
+        preview = CxApi(session=Session(*draft_read(form))).homework_preview(COURSE, "9001")
+        self.assertNotIn("version", preview)
+        first = preview["questions"][0]
+        self.assertEqual(first["options"], ["C. 丙", "A. 甲", "B. 乙"])
+        self.assertEqual(first["answer"], "AC")
+        self.assertNotIn("kind", first)
+        self.assertTrue(first["note"])
+        # The other plain answerBg question must not make the form editable either.
+        self.assertEqual(preview["questions"][1]["kind"], "judge")
+
+        draft = decode_homework_draft(form, {
+            "courseId": "101", "classId": "202", "cpi": "303", "workId": "9001", "answerId": "404",
+        })
+        self.assertIsNone(draft.form)
+        with self.assertRaisesRegex(ValueError, "只能在学习通处理"):
+            draft.payload(["AC", "对"], submit=False)
+
+    def test_normal_choice_mixed_hover_and_answer_bg_shows_all_options_read_only(self, _sleep):
+        rows = "\n".join((
+            hover_row("B", "乙", cls="hoverDiv"),
+            hover_row("D", "丁", cls="answerBg"),
+            hover_row("A", "甲", cls="hoverDiv"),
+            hover_row("C", "丙", cls="answerBg"),
+        ))
+        for answer in ("B", "D"):
+            with self.subTest(answer=answer):
+                form = choice_layout_draft(rows, kind="0", answer=answer)
+                preview = CxApi(session=Session(*draft_read(form))).homework_preview(COURSE, "9001")
+                self.assertNotIn("version", preview)
+                first = preview["questions"][0]
+                self.assertEqual(first["options"], ["B. 乙", "D. 丁", "A. 甲", "C. 丙"])
+                self.assertEqual(first["answer"], answer)
+                self.assertNotIn("kind", first)
+
+        # Only the answerBg subset (D, B) used to be parsed and marked editable.
+        editable_trap = "\n".join((
+            hover_row("A", "甲", cls="hoverDiv"),
+            hover_row("D", "丁", cls="answerBg"),
+            hover_row("C", "丙", cls="hoverDiv"),
+            hover_row("B", "乙", cls="answerBg"),
+        ))
+        preview = CxApi(session=Session(*draft_read(
+            choice_layout_draft(editable_trap, kind="0", answer="B")))).homework_preview(COURSE, "9001")
+        self.assertNotIn("version", preview)
+        self.assertEqual(preview["questions"][0]["options"], ["A. 甲", "D. 丁", "C. 丙", "B. 乙"])
+
+        # A hoverDiv wrapper around answerBg must not duplicate options either.
+        nested = ('<div class="hoverDiv"><div class="answerBg">'
+                  '<span class="num_option" data="A">A</span><div class="answer_p">甲</div>'
+                  '</div></div>' + hover_row("B", "乙", cls="answerBg"))
+        preview = CxApi(session=Session(*draft_read(
+            choice_layout_draft(nested, kind="0", answer="A")))).homework_preview(COURSE, "9001")
+        self.assertEqual(preview["questions"][0]["options"], ["A. 甲", "B. 乙"])
+        self.assertNotIn("version", preview)
+
+    def test_normal_choice_new_layouts_hide_answer_on_label_conflict_or_missing(self, _sleep):
+        bad_rows = {
+            "conflict": hover_row("A", "甲", data="B") + hover_row("B", "乙", cls="answerBg"),
+            "missing_label": '<div class="hoverDiv"><div class="answer_p">甲</div></div>' + hover_row("B", "乙"),
+            "empty_label": hover_row("A", "甲").replace(">A</span>", "></span>") + hover_row("B", "乙"),
+            "duplicate": hover_row("A", "甲", data="A") + hover_row("A", "乙", data="A"),
+            "missing_text": hover_row("A", "") + hover_row("B", "乙"),
+            "bad_answer": hover_row("A", "甲") + hover_row("B", "乙"),
+            "multi_for_single": hover_row("A", "甲") + hover_row("B", "乙"),
+        }
+        cases = [
+            (bad_rows["conflict"], "0", "A"),
+            (bad_rows["missing_label"], "1", "A"),
+            (bad_rows["empty_label"], "0", "B"),
+            (bad_rows["duplicate"], "0", "A"),
+            (bad_rows["missing_text"], "0", "B"),
+            (bad_rows["bad_answer"], "0", "Z"),
+            (bad_rows["multi_for_single"], "0", "AB"),
+        ]
+        for rows, kind, answer in cases:
+            with self.subTest(rows=rows[:40], answer=answer):
+                form = choice_layout_draft(rows, kind=kind, answer=answer)
+                preview = CxApi(session=Session(*draft_read(form))).homework_preview(COURSE, "9001")
+                self.assertNotIn("version", preview)
+                first = preview["questions"][0]
+                self.assertEqual(first["options"], [])
+                self.assertEqual(first["answer"], "")
+                self.assertNotIn("kind", first)
+                self.assertTrue(first["note"])
+
+    def test_answer_bg_needs_unique_platform_labels_and_answer_fields(self, _sleep):
+        for form in (
+                *(choice_draft().replace('data="C">C', 'data="%s">C' % value)
+                  for value in ("", "1", "c", " C", "C1")),
+                choice_draft().replace('>4</div>', '>4</div><div class="answer_p">5</div>'),
+                choice_draft().replace('>C</span>', '>C</span><span class="num_option" data="D">D</span>'),
+                choice_draft().replace('value="AC">', 'value="AC"><input type="hidden" name="answer10" value="B">')):
+            with self.subTest(form=form):
+                preview = CxApi(session=Session(*draft_read(form))).homework_preview(COURSE, "9001")
+                self.assertNotIn("version", preview)
+                self.assertEqual(preview["questions"][0]["answer"], "")
+
+    def test_standard_answer_bg_can_have_a_data_only_label(self, _sleep):
+        form = choice_draft().replace('data="C">C</span>', 'data="C"></span>')
+        preview = CxApi(session=Session(*draft_read(form))).homework_preview(COURSE, "9001")
+        self.assertIn("version", preview)
+        self.assertEqual(preview["questions"][0]["answer"], "AC")
+
+    def test_pure_answer_bg_choice_remains_editable(self, _sleep):
+        rows = "\n".join((
+            hover_row("B", "乙", cls="answerBg"),
+            hover_row("A", "甲", cls="answerBg"),
+        ))
+        form = choice_layout_draft(rows, kind="0", answer="A")
+        preview = CxApi(session=Session(*draft_read(form))).homework_preview(COURSE, "9001")
+        self.assertIn("version", preview)
+        first = preview["questions"][0]
+        self.assertEqual(first["options"], ["B. 乙", "A. 甲"])
+        self.assertEqual(first["kind"], "single")
+        self.assertEqual(first["answer"], "A")
+
+    def test_duplicate_itemid_on_same_type_reading_parts_never_shares_saved_answer(self, _sleep):
+        raw = json.dumps({"dup-item": {"type": 0, "answer": "B"},
+                          "item-secret2": {"type": 1, "answer": "C"}})
+        form = compound_draft().replace(
+            "secret-answer-json", html.escape(raw, quote=True)).replace(
+            'itemid="item-secret"', 'itemid="dup-item"')
+        second_sub = ('<div class="reading_answer" itemid="dup-item" qtype="0">'
+                      '<div class="reader_answer_tit">(2) 另一个单选</div>'
+                      '<div class="stem_answer">'
+                      '<div class="hoverDiv"><span class="num_option" data="A">A</span><div class="answer_p">丙</div></div>'
+                      '<div class="hoverDiv"><span class="num_option" data="B">B</span><div class="answer_p">丁</div></div>'
+                      '</div></div>')
+        form = form.replace('<div class="reading_answer" data="202" itemid="item-secret2" qtype="1">',
+                            second_sub + '<div class="reading_answer" data="202" itemid="item-secret2" qtype="1">')
+        question = self.reading_preview(form)
+        self.assertEqual([p.get("savedAnswer") for p in question["parts"]], [None, None, "C"])
 
     def test_reading_saved_answers_confirm_valid_parts_and_skip_others(self, _sleep):
         raw = json.dumps({

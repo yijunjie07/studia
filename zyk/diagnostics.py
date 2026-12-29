@@ -26,7 +26,11 @@ def grade_fields(row):
 
 
 def _answered(value):
-    return value is not None and value != [] and value != {} and bool(str(value).strip())
+    if isinstance(value, dict):
+        return any(_answered(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_answered(item) for item in value)
+    return value is not None and bool(str(value).strip())
 
 
 def sent_answers(records):
@@ -68,6 +72,47 @@ def _stat_number(value):
     return None
 
 
+def _detail_integrity(questions):
+    """Only distinct leaves can establish a verdict. Older responses omit identifiers."""
+    if not isinstance(questions, list):
+        return False
+    pending = list(questions)
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if not isinstance(item, dict):
+            return False
+        subs = item.get("questionSubList")
+        if subs is not None and not isinstance(subs, list):
+            return False
+        if subs:
+            if any(_answered(item.get(key)) for key in
+                   ("isRight", "fraction", "stuAnswer", "recordAnswer", "studentAnswer")):
+                return False
+            pending.extend(subs)
+            continue
+        number = item.get("questionNo")
+        identifier = item.get("id")
+        # A shared paperId may describe the whole paper. Only fall back to it
+        # on legacy rows without a question number or a separate leaf ID.
+        if identifier in (None, "") and number in (None, ""):
+            identifier = item.get("paperId")
+        for key, value in (("questionNo", number), ("id", identifier)):
+            if value is None or value == "":
+                continue
+            if type(value) not in (str, int, float):
+                return False
+            text = str(value).strip()
+            if not text:
+                return False
+            if re.fullmatch(r"[0-9]+(?:\.0+)?", text):
+                text = text.partition(".")[0].lstrip("0") or "0"
+            if (key, text) in seen:
+                return False
+            seen.add((key, text))
+    return True
+
+
 def detail_stats(questions):
     """Reusable redacted aggregate over detail leaves; never infers a paper score."""
     filled = empty = missing = right = wrong = right_positive = 0
@@ -103,6 +148,7 @@ def detail_stats(questions):
             if _answered(q.get("answer")):
                 standard_shapes[_answer_shape(q["answer"])] += 1
     return {
+        "reliable": _detail_integrity(questions),
         "total": filled + empty + missing,
         "filled": filled, "empty": empty, "missing": missing,
         "right": right, "wrong": wrong, "right_positive": right_positive,
@@ -124,6 +170,8 @@ def detail_summary(questions, *, stats=None):
     summary = (f"共 {total} 题 · 本人作答有值 {stats['filled']}，空 {stats['empty']}，缺字段 {stats['missing']} · "
                f"isRight 对 {stats['right']}，错 {stats['wrong']}，未知 {total - stats['right'] - stats['wrong']} · "
                f"客观题编码 本人 {_shapes(shapes['student'])}，标准 {_shapes(shapes['standard'])}")
+    if not stats.get("reliable", True):
+        summary += " · 题目标识重复或判分结构异常"
     scores = []
     if stats["score_count"]:
         scores.append(f"分值 {stats['score_sum']}/{stats['score_count']}题")
@@ -137,6 +185,8 @@ def zero_grade_warning(stats, expected):
     if not stats or not stats["total"]:
         return "平台返回 0 分，未读到本次逐题判分"
     total = stats["total"]
+    if not stats.get("reliable", True):
+        return f"平台返回 0 分，送交 {expected} 题，回读 {total} 题，题目标识重复或判分结构异常，请核对"
     if (stats["wrong"] == stats["filled"] == total == expected
             and stats["fraction_sum"] in (None, "0")):
         return ""
@@ -150,12 +200,12 @@ def zero_grade_warning(stats, expected):
 
 def zero_grade_note(stats):
     """Explain a historical zero only as far as the platform's details allow."""
-    if not stats or not stats["total"]:
+    if not stats or not stats["total"] or not stats.get("reliable", True):
         return ""
     if stats["score_count"] == stats["total"] and stats["score_sum"] == "0":
         return "已提交，平台返回的题目分值均为 0"
     if stats["right"]:
         return "已提交，判对 %d 题，平台总分 0 分" % stats["right"]
-    if stats["wrong"] == stats["total"] and stats["fraction_sum"] in (None, "0"):
+    if stats["wrong"] == stats["filled"] == stats["total"] and stats["fraction_sum"] in (None, "0"):
         return "已提交，平台判定 %d 题全错" % stats["total"]
     return ""

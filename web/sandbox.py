@@ -18,7 +18,6 @@ CATEGORY = {"作业": 1, "考试": 2, "测验": 3}
 # Which platforms answer a kept paper with which parser's runner, and which study a kept unit.
 ANSWER_PARSERS = {"mooc": ("mooc", "zyk"), "zhs.exam": ("zhs",), "zhs.shared": ("zhs",), "cx.work": ("cx",)}
 STUDY_PARSERS = {"mooc.unit": ("mooc",), "zjy.unit": ("mooc",), "cx.unit": ("cx",)}
-SECONDS = 60
 
 
 def answer_papers(platform, papers):
@@ -177,7 +176,7 @@ class ZjyCourse(MoocCourse):
             return dict(copy.deepcopy(node), studentStudyRecord=copy.deepcopy(self.records.get(cell_id)))
 
     def resource_args(self, short_url):
-        return {"duration": "00:01:00", "page_count": SECONDS}
+        return {}
 
     def study_record(self, record):
         with self.lock:

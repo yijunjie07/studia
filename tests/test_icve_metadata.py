@@ -32,7 +32,7 @@ class CoursewareMetadataTests(unittest.TestCase):
 
     def test_unusable_duration_never_becomes_a_page_count_or_random_total(self):
         for duration in (None, False, True, "", 0, -1, "NaN", "inf", "0:62", "0:00:-5", "0.5", [], {}):
-            for kind in ("视频", "mp4", "audio", "aac", "webm"):
+            for kind in ("视频", "mp4", "audio", "aac", "webm", "mpg", "mpeg", "3gp", "ts"):
                 with self.subTest(duration=duration, kind=kind):
                     self.assertEqual(self.totals(kind, {"duration": duration, "pageCount": 8}), (None, None))
 
@@ -41,6 +41,11 @@ class CoursewareMetadataTests(unittest.TestCase):
         self.assertEqual(self.totals("ppt", '{"page_count": 12}'), (12, 12))
         self.assertEqual(self.totals("pptx", None, page_count=7), (7, 7))
         self.assertEqual(self.totals("图文", {}), (1, 1))
+
+    def test_wrapped_audio_metadata_is_read_without_probing_new_links(self):
+        wrapped = [{"ossOriUrl": "https://example.invalid/example.mp3"}]
+        self.assertEqual(self.totals("audio", wrapped), (None, None))
+        self.assertEqual(self.totals("audio", [dict(wrapped[0], duration=8)]), (8, 8))
 
     def test_school_course_secondary_metadata_precedes_a_second_read(self):
         read = Mock(side_effect=AssertionError("unnecessary metadata read"))
@@ -73,4 +78,15 @@ class CoursewareMetadataTests(unittest.TestCase):
                 self.assertEqual(states, {"bad": "skipped", "good": "done"})
 
     def test_replay_does_not_verify_a_video_with_missing_metadata(self):
-        self.assertFalse(replay_unit({"parser": "mooc.unit", "data": {"fileType": "video"}})[0])
+        for parser in ("mooc.unit", "zjy.unit"):
+            with self.subTest(parser=parser):
+                node = {"fileType": "video", "fileUrl": {"url": "example"}}
+                self.assertFalse(replay_unit({"parser": parser, "data": node})[0])
+                node["fileUrl"]["videoTime"] = 45
+                self.assertTrue(replay_unit({"parser": parser, "data": node})[0])
+
+    def test_school_course_replay_requires_actual_document_pages(self):
+        node = {"fileType": "pptx", "fileUrl": {"url": "fixture"}}
+        self.assertFalse(replay_unit({"parser": "zjy.unit", "data": node})[0])
+        node["fileUrl"]["pageCount"] = 9
+        self.assertTrue(replay_unit({"parser": "zjy.unit", "data": node})[0])
