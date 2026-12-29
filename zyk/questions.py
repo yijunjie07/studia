@@ -153,8 +153,8 @@ def _normalize_memory_questions(questions):
             _normalize_memory_questions(q["questionSubList"])
 
 
-def platform_records(records_list, maps):
-    """Convert MOOC numeric option answers back to ZYK platform codes."""
+def platform_records(records_list, maps, knowledge_points=None):
+    """Restore ZYK option codes and the quiz's original knowledge point references."""
     mapped_records = []
     for rec in records_list:
         if isinstance(rec, dict):
@@ -162,5 +162,7 @@ def platform_records(records_list, maps):
             mapping = maps.get(qid)
             if mapping and rec.get("answer") is not None:
                 rec = {**rec, "answer": _mapped_answer(rec["answer"], mapping)}
+            if knowledge_points and qid in knowledge_points:
+                rec = dict(rec, knowledgePointsId=knowledge_points[qid])
         mapped_records.append(rec)
     return mapped_records

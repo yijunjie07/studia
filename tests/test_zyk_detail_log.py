@@ -2,6 +2,7 @@ import unittest
 from copy import deepcopy
 from unittest.mock import MagicMock, patch
 
+from zyk.diagnostics import detail_stats, detail_summary
 from zyk.exam_api import ZykExamAPI
 
 
@@ -86,6 +87,67 @@ class ZykDetailLogTest(unittest.TestCase):
         with patch("zyk.exam_api.logger.info") as info:
             self.api.request("GET", "/teacher/exam/record/list", params={"examId": "exam-42"})
         info.assert_not_called()
+
+
+class DetailStatsTest(unittest.TestCase):
+    def test_zero_missing_nested_and_right_positive(self):
+        questions = [
+            {"score": 10, "fraction": 0, "isRight": "0", "stuAnswer": "A"},
+            {"score": "0", "fraction": "0.5", "isRight": True, "recordAnswer": ""},
+            {"score": "2.50", "fraction": "2.5", "isRight": "true"},
+            {"isRight": "bad"},
+            {"questionSubList": [
+                {"score": 5, "fraction": "1.25", "isRight": "false", "studentAnswer": "AB"},
+            ]},
+        ]
+        stats = detail_stats(questions)
+        for key in ("total", "filled", "empty", "missing", "right", "wrong",
+                    "right_positive", "score_count", "fraction_count"):
+            self.assertIs(type(stats[key]), int, key)
+        self.assertEqual((stats["total"], stats["filled"], stats["empty"], stats["missing"]), (5, 2, 1, 2))
+        self.assertEqual((stats["right"], stats["wrong"], stats["right_positive"]), (2, 2, 1))
+        self.assertEqual((stats["score_count"], stats["fraction_count"]), (4, 4))
+        self.assertEqual((stats["score_sum"], stats["fraction_sum"]), ("17.5", "4.25"))
+
+        zero_only = detail_stats([{"score": "0.00", "fraction": 0, "isRight": "1"}])
+        self.assertEqual((zero_only["score_sum"], zero_only["fraction_sum"]), ("0", "0"))
+        self.assertEqual(zero_only["right_positive"], 0)
+
+    def test_ignores_invalid_huge_boolean_and_imprecise_values(self):
+        bad_values = [True, False, -1, "-0.1", float("inf"), float("-inf"), float("nan"),
+                      "Infinity", "NaN", "1e100", 10**20, "0." + "1" * 30, "abc", None, ""]
+        questions = [{"score": v, "fraction": v, "isRight": "1"} for v in bad_values]
+        stats = detail_stats(questions)
+        self.assertEqual(stats["total"], len(bad_values))
+        self.assertEqual(stats["right"], len(bad_values))
+        self.assertEqual(stats["score_count"], 0)
+        self.assertEqual(stats["fraction_count"], 0)
+        self.assertIsNone(stats["score_sum"])
+        self.assertIsNone(stats["fraction_sum"])
+        self.assertEqual(stats["right_positive"], 0)
+
+        for bad in (None, "bad", {}, ["not-a-dict"]):
+            empty = detail_stats(bad)
+            self.assertEqual(empty["total"], 0)
+            self.assertIsNone(empty["score_sum"])
+
+    def test_summary_reuses_stats_and_redacts(self):
+        plain = [{"typeName": "单选题", "stuAnswer": "A", "answer": "B", "isRight": "1"}]
+        expected = ("共 1 题 · 本人作答有值 1，空 0，缺字段 0 · "
+                    "isRight 对 1，错 0，未知 0 · 客观题编码 本人 字母1，标准 字母1")
+        self.assertEqual(detail_summary(plain), expected)
+
+        graded = [{"id": "q-secret", "title": "秘密题干", "typeName": "单选题",
+                   "stuAnswer": "秘密作答", "answer": "秘密答案", "isRight": "1",
+                   "score": 10, "fraction": 0},
+                  {"score": 10, "fraction": 10, "isRight": "0"}]
+        stats = detail_stats(graded)
+        line = detail_summary(graded)
+        self.assertIn("分值 20/2题", line)
+        self.assertIn("实得 10/2题", line)
+        for secret in ("q-secret", "秘密题干", "秘密作答", "秘密答案"):
+            self.assertNotIn(secret, line)
+            self.assertNotIn(secret, repr(stats))
 
 
 if __name__ == "__main__":

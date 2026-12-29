@@ -218,6 +218,99 @@ class ZykAttemptTests(unittest.TestCase):
         self.assertIn("无法唯一对应", text)
         self.assertNotIn("score=", text)
 
+    def test_new_quiz_uses_first_submission_and_draft_keeps_its_record(self):
+        def handler(method, url, kwargs):
+            if method == "POST":
+                return {"code": 200}
+            if url.endswith("/teacher/exam/paper"):
+                return dict(paper(), groupId=8, questions=[dict(question(), knowledgePointsId="point")])
+            return {"code": 200, "rows": []}
+
+        api, session = self.make_api(handler)
+        task_id = api.paper("exam")["taskExamRecord"]["id"]
+        payload = {"examId": "exam", "categoryId": 3, "groupId": 0,
+                   "taskExamProblemRecordList": [{"questionNo": 0, "paperId": "question-1", "answer": "3"}]}
+        with patch("zyk.exam_api.encrypt_zyk_payload", side_effect=lambda data: data):
+            api.submit(dict(payload, id=task_id))
+            api.submit(dict(payload, id="draft"))
+        first, resumed = [(url, kw["data"]) for method, url, kw in session.calls if method == "POST"]
+        self.assertTrue(first[0].endswith("/teacher/homeworkExam/add"))
+        self.assertNotIn("id", first[1])
+        self.assertEqual(first[1]["status"], "")
+        self.assertEqual(first[1]["userId"], "")
+        self.assertEqual(first[1]["groupId"], 8)
+        self.assertEqual(first[1]["taskExamProblemRecordList"][0]["knowledgePointsId"], "point")
+        self.assertTrue(resumed[0].endswith("/teacher/exam/record"))
+        self.assertEqual(resumed[1]["id"], "draft")
+        self.assertEqual(resumed[1]["status"], "")
+
+    def test_all_zero_points_blocks_submission_before_generation(self):
+        def handler(method, url, kwargs):
+            if url.endswith("/teacher/exam/paper"):
+                return dict(paper(), questions=[dict(question(), score="0.0"), dict(question(), id="q2", score=0)])
+            return {"code": 200, "rows": []}
+
+        api, session = self.make_api(handler)
+        ai = self.make_ai()
+        with tempfile.TemporaryDirectory() as directory, patch("zyk.exam_api.time.sleep"):
+            report = self.make_runner(api, ai, directory).run_paper(
+                {"id": "info", "_site": "zyk", "courseId": "course"}, {"id": "exam", "name": "测验"}, 3)
+        self.assertFalse(any(method == "POST" for method, _, _ in session.calls))
+        ai.answer.assert_not_called()
+        self.assertTrue(report["stop_queue"])
+        self.assertEqual(report["findings"][0]["reason_key"], "zero_paper_points")
+        self.assertIn("未交卷", report["message"])
+
+    def test_zero_grade_stops_on_conflict_or_incomplete_evidence_without_resubmission(self):
+        for score, status, detail, memory, should_stop in (
+                (0, 2, {"isRight": 1, "score": 5, "fraction": 0}, True, True),
+                ("0.00", "2", {"isRight": True}, False, True),
+                (0, 2, {"isRight": 0, "fraction": 2}, False, True),
+                (0, 2, None, False, True),
+                (0, 2, {"isRight": 0}, False, False),
+                (0, 1, {"isRight": True}, False, False),
+                (None, 2, {"isRight": True}, False, False),
+                (5, 2, {"isRight": True}, False, False)):
+            with self.subTest(score=score, status=status, detail=detail), tempfile.TemporaryDirectory() as directory:
+                rows = []
+
+                def handler(method, url, kwargs):
+                    if url.endswith("/teacher/exam/record/list"):
+                        return {"code": 200, "rows": rows.copy()}
+                    if url.endswith("/teacher/exam/paper"):
+                        return paper()
+                    if method == "POST":
+                        rows.append({"id": "new-private", "score": score, "status": status})
+                        return {"code": 200, "data": 1}
+                    if url.endswith("/teacher/taskExamProblemRecord/examRecordPaperList"):
+                        self.assertEqual(kwargs["params"]["taskId"], "new-private")
+                        if detail is None:
+                            return {"code": 400, "msg": "private"}
+                        return {"code": 200, "data": [dict(question(), stuAnswer="private", **detail)]}
+                    raise AssertionError(url)
+
+                api, session = self.make_api(handler)
+                runner = self.make_runner(api, self.make_ai(), directory)
+                if memory:
+                    runner.memory = MoocAnswerMemory(Path(directory) / "memory.json")
+                course = {"id": "info", "_site": "zyk", "courseId": "course", "courseName": "网络"}
+                item = {"id": "exam", "name": "测验"}
+                report = runner.run_paper(course, item, 3)
+                self.assertEqual(report["status"], "submitted")
+                self.assertEqual(bool(report.get("stop_queue")), should_stop)
+                self.assertEqual(bool(report.get("findings")), should_stop)
+                reads = [url for _, url, _ in session.calls if url.endswith("/examRecordPaperList")]
+                self.assertEqual(len(reads), int(str(status) == "2" and score in (0, "0.00")))
+                if should_stop:
+                    self.assertEqual(report["findings"][0]["code"], "paper_grade")
+                    self.assertNotIn("private", json.dumps(report["findings"]))
+                    self.assertIn("0 分", report["message"])
+                    runner.run_paper(course, item, 3)
+                    saved = json.loads(next((Path(directory) / "网络").glob("*.json")).read_text())
+                    self.assertEqual(saved["status"], "submitted")
+                    self.assertTrue(saved["stop_queue"])
+                self.assertEqual(sum(method == "POST" for method, _, _ in session.calls), 1)
+
     def test_snapshot_read_failure_is_error_not_submission_unknown(self):
         calls = 0
 
@@ -329,6 +422,29 @@ class ZykAttemptTests(unittest.TestCase):
         self.assertEqual(api.completion_status("exam"), "not_started")
         rows.append({"id": "real", "status": "1"})
         self.assertEqual(api.completion_status("exam"), "submitted")
+        rows.append({"id": "new-draft", "status": "0"})
+        self.assertEqual(api.completion_status("exam"), "draft")
+
+    def test_unknown_record_id_never_sends_a_synthetic_id_for_grade_lookup(self):
+        rows = []
+
+        def handler(method, url, kwargs):
+            if url.endswith("/teacher/exam/record/list"):
+                return {"code": 200, "rows": rows.copy()}
+            if url.endswith("/teacher/exam/paper"):
+                return paper()
+            if method == "POST":
+                rows.append({"status": 2, "score": 0})
+                return {"code": 200, "data": 1}
+            return {"code": 200, "data": []}
+
+        api, session = self.make_api(handler)
+        with tempfile.TemporaryDirectory() as directory:
+            report = self.make_runner(api, self.make_ai(), directory).run_paper(
+                {"id": "info", "courseId": "course"}, {"id": "exam", "name": "测验"}, 3)
+        self.assertEqual(report["status"], "submitted")
+        self.assertTrue(report["stop_queue"])
+        self.assertFalse(any(url.endswith("/examRecordPaperList") for _, url, _ in session.calls))
 
     def test_browser_submission_during_ai_stops_duplicate_submit(self):
         rows = []
@@ -355,6 +471,29 @@ class ZykAttemptTests(unittest.TestCase):
         self.assertNotEqual(report["status"], "submitted")
         self.assertNotEqual(report["status"], "submission_unknown")
         self.assertFalse(any(method == "POST" for method, _, _ in session.calls))
+
+    def test_lagging_history_cannot_reopen_a_locally_confirmed_quiz(self):
+        rows = []
+
+        def handler(method, url, kwargs):
+            if url.endswith("/teacher/exam/record/list"):
+                return {"code": 200, "rows": rows.copy()}
+            if url.endswith("/teacher/exam/paper"):
+                return paper()
+            if method == "POST":
+                rows.append({"id": "real", "status": 2, "score": 10})
+                return {"code": 200, "data": {"id": "real"}}
+            raise AssertionError(url)
+
+        with tempfile.TemporaryDirectory() as directory:
+            args = ({"id": "info", "courseId": "course"}, {"id": "exam", "name": "测验"}, 3)
+            api, _ = self.make_api(handler)
+            self.assertEqual(self.make_runner(api, self.make_ai(), directory).run_paper(*args)["status"], "submitted")
+            rows.clear()
+            api, session = self.make_api(handler)
+            report = self.make_runner(api, self.make_ai(), directory).run_paper(*args)
+            self.assertFalse(any(method == "POST" for method, _, _ in session.calls))
+            self.assertEqual(report["failure_class"], "eligibility")
 
     def test_verify_uses_snapshot_when_response_id_is_not_listed(self):
         response_id = "123e4567-e89b-12d3-a456-426614174000"

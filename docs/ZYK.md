@@ -21,7 +21,9 @@
   - 试卷拉取优先请求 `/teacher/exam/paper`，回退 `/teacher/homeworkExam/paper`；
   - 将 `typeName="判断题"` 统一归一化为 `typeId=3`，仅在明确不限时（`duration` 字段为 `None`/`0` 且无其他限时字段）时将 `surplusSecond=0` 归一化为 `None`；
   - 作业无 `taskExamRecord` 时为每次作答生成独立的临时 `task_id`，提交前记录已有作答记录快照并严格按新记录校验交卷结果；
-  - 提交按 `categoryId` 分流至 `/teacher/homeworkExam/add`（作业/测验）或 `/teacher/exam/record`（考试）。
+  - 测验（`categoryId=3`）按资源库网页的作答入口分流。首次作答走 `jobTest` 的 `/teacher/homeworkExam/add`，续答真实草稿走 `keepTest` 的 `/teacher/exam/record`。作业和考试走 `/teacher/homeworkExam/add`；
+  - 取卷时若全部题目分值均为 0，停止自动交卷。交卷后仅核对本次已批阅记录，结合逐题分值 `score`、实得分 `fraction` 和判定 `isRight` 检查异常零分。异常时保留已交卷状态，停止队列并生成适配诊断；
+  - 手动刷新试卷列表时，对列表与唯一已批阅记录均为 0 分的试卷，只读核对逐题详情。页面显示平台原始总分。
 - **职教云统一登录**：MOOC 与资源库共用「职教云登录」，登录一次自动接入。资源库现在是「智慧职教」平台里的一站，和 MOOC、职教云共用一次登录和一张课表（`web/icve.py`）；旧的 `zyk` 链接自动转过去。
 
 ## 3. 本 PR 一并包含的通用修复

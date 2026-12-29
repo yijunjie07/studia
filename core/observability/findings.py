@@ -24,6 +24,7 @@ FINDING_META = {
     "paper_skipped": ("试卷暂不支持或被跳过", "skipped"),
     "paper_error": ("试卷未能完成", "failed"),
     "paper_unknown": ("交卷结果未确认", "unverified"),
+    "paper_grade": ("交卷后成绩异常", "unverified"),
     "job_error": ("任务执行异常", "failed"),
 }
 
@@ -235,6 +236,8 @@ def _fingerprint(platform: Any, course_kind: Any, course_id: Any, job_kind: Any,
 def _headline(job_kind: str, counts: dict, items: list) -> str:
     total = counts["total"]
     if job_kind == "answer":
+        if any(item.get("code") == "paper_grade" for item in items):
+            return "检测到交卷后成绩异常，请核对平台判分"
         return "有 %d 份试卷未能自动完成或被跳过" % total
     if counts["unknown"] and counts["unverified"]:
         return "发现 %d 项未适配或提交后仍未完成的内容" % total

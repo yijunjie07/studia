@@ -13,8 +13,11 @@ from core.exam_errors import ExamError, ExamServiceError, PlatformRefusal, TaskU
 from core.log import Logger
 from core.observability.events import record_upstream_failure
 from core.observability.redact import type_shape
+from core.task_metrics import nonnegative_number
 from zyk.api import encrypt_zyk_payload
-from zyk.diagnostics import detail_summary, grade_fields, sent_answers
+from zyk.diagnostics import (
+    detail_stats, detail_summary, grade_fields, question_leaves, sent_answers, zero_grade_note, zero_grade_warning,
+)
 from zyk.questions import _normalize_memory_questions, _normalize_question_types, platform_records
 
 logger = Logger(__name__).get_log()
@@ -103,6 +106,10 @@ def _extract_record_id(res):
     return None
 
 
+def _graded_zero(record):
+    return str(record.get("status")) == "2" and nonnegative_number(record.get("score")) == 0
+
+
 class ZykExamAPI:
     def __init__(self, client, session=None):
         self.user_id = client.user_id
@@ -113,6 +120,8 @@ class ZykExamAPI:
         self._pre_submit = {}
         self._submitted_record_ids = {}
         self._verified_tasks = set()
+        self._zero_grades = {}
+        self._quiz_fields = {}
         self._judgement_maps = {}
 
     def request(self, method, endpoint, *, read="", **kwargs):
@@ -121,14 +130,20 @@ class ZykExamAPI:
             endpoint = "/teacher/taskExamProblemRecord/examRecordPaperList"
             read = read or "作答记录"
             params = kwargs.get("params")
+            grade_key = None
             current = False
             if isinstance(params, dict):
                 params = dict(params)
                 task_id = str(params.get("taskId") or "")
                 current = task_id in self._verified_tasks
+                grade_key = (params.get("examId"), task_id)
+                if grade_key in self._zero_grades:
+                    self._zero_grades[grade_key] = {}  # a failed read is distinct from no read yet
                 real_id = self._submitted_record_ids.get(task_id)
                 if real_id:
                     params["taskId"] = real_id
+                elif task_id in self._synthetic_tasks or task_id.startswith("zyk-new-"):
+                    raise ExamError("未取得平台作答记录 ID，无法核对逐题判分")
                 kwargs = dict(kwargs, params=params)
         for pause in (READ_PAUSES if read else ()) + (None,):
             try:
@@ -137,8 +152,12 @@ class ZykExamAPI:
                     data = res.get("data")
                     questions = data.get("questions") if isinstance(data, dict) else data
                     exam_id = params.get("examId") if isinstance(params, dict) else None
+                    stats = detail_stats(questions)
+                    if grade_key in self._zero_grades:
+                        self._zero_grades[grade_key] = stats
                     logger.info("资源库%s作答回读 · exam_id=%s · %s", "本次" if current else "历史",
-                                exam_id, detail_summary(questions), extra=_SUBMISSION if current else _PAPER_DIAGNOSTIC)
+                                exam_id, detail_summary(questions, stats=stats),
+                                extra=_SUBMISSION if current else _PAPER_DIAGNOSTIC)
                     if isinstance(questions, list):
                         _normalize_memory_questions(questions)
                     if isinstance(data, list):
@@ -260,15 +279,21 @@ class ZykExamAPI:
             return submitted[pre_count:]
         return fresh
 
-    def completion_status(self, exam_id):
+    def completion_status(self, exam_id, *, course=None, review=None):
         if not exam_id:
             return "unknown"
         records = [r for r in self.records(exam_id)
                    if str(r.get("id") or r.get("taskId")) not in self._synthetic_tasks]
         if not records:
             return "not_started"
+        if any(str(r.get("status")) == "0" and (r.get("id") or r.get("taskId")) for r in records):
+            return "draft"
         statuses = {str(record.get("status")) for record in records}
         if statuses & _SUBMITTED_STATUSES:
+            if review is not None and course and len(records) == 1 and _graded_zero(records[0]):
+                task_id = records[0].get("id") or records[0].get("taskId")
+                if task_id:
+                    review["_grade_note"] = zero_grade_note(self._read_grade(course, exam_id, str(task_id)))
             return "submitted"
         if statuses == {"0"}:
             return "draft"
@@ -304,6 +329,15 @@ class ZykExamAPI:
                 res["taskExamRecord"].get("status") if isinstance(res.get("taskExamRecord"), dict) else "缺失",
             )
             if res.get("questions"):
+                stats = detail_stats(res["questions"])
+                logger.info("资源库取卷分值 · exam_id=%s · 共 %d 题，%d 题有分值，合计 %s",
+                            exam_id, stats["total"], stats["score_count"], stats["score_sum"] or "未知",
+                            extra=_PAPER_DIAGNOSTIC)
+                if stats["score_count"] == stats["total"] and stats["score_sum"] == "0":
+                    res["_zero_points"] = stats["total"]
+                points = {str(q["id"]): q["knowledgePointsId"] for q in question_leaves(res["questions"])
+                          if q.get("id") and "knowledgePointsId" in q}
+                self._quiz_fields[str(exam_id)] = (res.get("groupId", 0), points)
                 _normalize_question_types(res["questions"], self._judgement_maps)
             if res.get("questions") and not had_task:
                 pre_recs = self.records(exam_id)
@@ -323,6 +357,7 @@ class ZykExamAPI:
                         "id": synthetic_id,
                         "status": "0",
                         "userId": self.user_id,
+                        "_synthetic": True,
                     }
             if res.get("surplusSecond") in (0, "0") and _is_untimed_paper(res):
                 res["surplusSecond"] = None
@@ -340,14 +375,22 @@ class ZykExamAPI:
             body.pop("id", None)
         elif body.get("id") and str(body.get("id")) == exam_id:
             body.pop("id", None)
-        if self.user_id and not body.get("userId"):
-            body["userId"] = self.user_id
-        records_list = body.get("taskExamProblemRecordList")
-        if isinstance(records_list, list) and self._judgement_maps:
-            body["taskExamProblemRecordList"] = platform_records(records_list, self._judgement_maps)
-        body.setdefault("status", "2")
+        points = None
         cat = str(body.get("categoryId") or "")
-        endpoint = "/teacher/homeworkExam/add" if cat in ("1", "2") else "/teacher/exam/record"
+        if cat == "3":
+            # ZYK seejob opens jobTest for a new quiz, keepTest only for a saved taskId.
+            endpoint = "/teacher/exam/record" if body.get("id") else "/teacher/homeworkExam/add"
+            group, points = self._quiz_fields.get(exam_id, (body.get("groupId"), {}))
+            body.update(status="", userId="", groupId=group)
+            body.setdefault("resitId", "")
+        else:
+            if self.user_id and not body.get("userId"):
+                body["userId"] = self.user_id
+            body.setdefault("status", "2")
+            endpoint = "/teacher/homeworkExam/add" if cat in ("1", "2") else "/teacher/exam/record"
+        records_list = body.get("taskExamProblemRecordList")
+        if isinstance(records_list, list) and (self._judgement_maps or points):
+            body["taskExamProblemRecordList"] = platform_records(records_list, self._judgement_maps, points)
         res = self.request(
             "POST",
             endpoint,
@@ -382,6 +425,8 @@ class ZykExamAPI:
                         self._submitted_record_ids[task_key] = str(real_id)
             if matched:
                 self._verified_tasks.add(task_key)
+                if len(matched) == 1 and _graded_zero(matched[0]):
+                    self._zero_grades[exam_id, task_key] = None
                 grade = grade_fields(matched[0]) if len(matched) == 1 else "多条记录，无法唯一对应成绩"
                 logger.info("资源库本次交卷回查 · exam_id=%s · %s", exam_id, grade, extra=_SUBMISSION)
                 return True
@@ -392,3 +437,21 @@ class ZykExamAPI:
             exam_id, len(recs), extra=_PAPER_DIAGNOSTIC,
         )
         return False
+
+    def _read_grade(self, course, exam_id, task_id):
+        key = (exam_id, task_id)
+        if self._zero_grades.get(key) is None:
+            self._zero_grades[key] = {}
+            try:
+                self.request("GET", "/course/exam/record/getInfo", params={
+                    "courseInfoId": course.get("courseInfoId") or course.get("id"), "taskId": task_id,
+                    "examId": exam_id, "studentId": self.user_id, "type": "1"})
+            except (ExamError, KeyError, ValueError, TypeError):
+                logger.warning("资源库零分明细读取失败 · exam_id=%s", exam_id, extra=_PAPER_DIAGNOSTIC)
+        return self._zero_grades.pop(key)
+
+    def grade_warning(self, course, exam_id, task_id, expected):
+        """Use the verified record only. The memory read usually already supplied its details."""
+        if (exam_id, task_id) not in self._zero_grades:
+            return ""
+        return zero_grade_warning(self._read_grade(course, exam_id, task_id), expected)
