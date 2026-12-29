@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 from core.auth import PlatformUnavailable
 from core.settings import SettingsStore
+from web.platforms import CACHE_TTL
 from web.server import Studia
 
 
@@ -64,6 +65,32 @@ class CourseProgressTest(unittest.TestCase):
         self.assertEqual(courses.tasks("cx", cid, fresh=True)["tasks"], [])
         self.assertEqual(courses.units("cx", cid)["progress"], 0)
         self.assertEqual(client.cards_for.call_count, 2)
+
+    def test_expired_catalog_progress_is_not_extended_by_a_grid_cache_hit(self):
+        platform = self.app.platforms["cx"]
+        courses = self.app.courses
+        cid = "101:202"
+        courses.units("cx", cid)
+        key = ("units", cid)
+        timestamp, chapters = platform.cache[key]
+        platform.cache[key] = (timestamp - CACHE_TTL + 30, chapters)
+        self.assertEqual(courses.units("cx", cid)["progress"], 25)
+        self.assertEqual(platform.cache[("progress", cid)][0], platform.cache[key][0])
+        platform.cache[("progress", cid)] = (timestamp - CACHE_TTL, 25)
+        self.assertIsNone(courses.list("cx")["courses"][0]["progress"])
+
+    def test_forget_and_failed_refresh_remove_only_the_old_progress(self):
+        platform = self.app.platforms["cx"]
+        courses = self.app.courses
+        cid = "101:202"
+        courses.units("cx", cid)
+        courses.forget(platform, cid)
+        self.assertIsNone(courses.list("cx")["courses"][0]["progress"])
+        self.assertEqual(courses.units("cx", cid)["progress"], 25)
+        platform.client.cards_for = Mock(side_effect=PlatformUnavailable("暂时不可用"))
+        with self.assertRaises(PlatformUnavailable):
+            courses.tasks("cx", cid, fresh=True)
+        self.assertIsNone(courses.list("cx")["courses"][0]["progress"])
 
     def test_failed_refresh_can_retry_and_does_not_evict_another_class(self):
         platform = self.app.platforms["cx"]

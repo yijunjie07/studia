@@ -15,7 +15,7 @@ from core.exam_errors import PlatformRefusal
 from core.log import Logger
 from cx.activities import (ACTIVE_DETAIL_URL, ACTIVE_LIST_URL, ACTIVE_REFERER, decode_quiz_detail,
                            decode_quiz_list, quiz_list_params)
-from cx.decode import decode_cards_page, decode_chapters, decode_course_list, parse_card_count
+from cx.decode import card_key, decode_cards_page, decode_chapters, decode_course_list, parse_card_count
 from cx.homework import (DRAFT_URL, LIST_URL as HOMEWORK_LIST_URL, MAX_PAGES, SAVE_URL, add_homework, decode_homework_draft,
                          decode_homework_entry, decode_homework_page)
 
@@ -469,7 +469,8 @@ class CxApi(BaseAPIClient):
                 "ut": "s", "v": "2025-0424-1038-3", "mooc2": "1",
             }
             page_defaults, page_cards, page_count, rendered = self._read(
-                "GET", VISIT + "/mooc-ans/knowledge/cards", decode_cards_page, "章节任务卡片", params=params,
+                "GET", VISIT + "/mooc-ans/knowledge/cards",
+                lambda text: decode_cards_page(text, knowledge_id=chapter["id"]), "章节任务卡片", params=params,
             )
             if not rendered:
                 if known_count is not None and known_count > 1 and page < known_count:
@@ -480,8 +481,7 @@ class CxApi(BaseAPIClient):
                 known_count = page_count if known_count is None else max(known_count, page_count)
             added = False
             for position, card in enumerate(page_cards):
-                key = (str(chapter["id"]), str(card.get("type") or ""),
-                       str(card["jobid"]) if card.get("jobid") not in (None, "") else "position:%d" % position)
+                key = card_key(card, chapter["id"], position)
                 if key not in seen:
                     seen.add(key)
                     cards.append(card)

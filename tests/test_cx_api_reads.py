@@ -6,6 +6,7 @@ import requests
 
 from core.auth import AuthenticationExpired, PlatformUnavailable
 from cx.api import CxApi
+from cx.decode import decode_cards_page
 
 PLACEHOLDER = '<script>var mArg = ""; try{ mArg = $mArg; }catch(e){ }</script>'
 
@@ -14,7 +15,8 @@ CHAPTERS = '<div class="chapter_unit"><h2>第一章</h2><ul><li id="cur8001"><sp
 
 
 def cards(*attachments, **extra):
-    payload = {"defaults": {"knowledgeid": "8001"}, "attachments": list(attachments)}
+    kid = extra.pop("defaults_kid", "8001")
+    payload = {"defaults": {"knowledgeid": kid}, "attachments": list(attachments)}
     payload.update(extra)
     return "mArg=" + json.dumps(payload) + ";"
 
@@ -86,6 +88,49 @@ class CxReadProtocolTest(unittest.TestCase):
         client = CxApi(session=session)
         _, found = client.cards_for({"courseId": "101", "clazzId": "202"}, {"id": "8001"})
         self.assertEqual([card["name"] for card in found], ["甲", "乙"])
+
+    def test_jobless_same_position_different_resource_or_name_kept_and_duplicates_removed(self, _sleep):
+        page0 = cards({"type": "video", "property": {"objectId": "o1", "name": "甲"}}, cardcount=2)
+        page1 = cards(
+            {"type": "video", "property": {"objectId": "o2", "name": "乙"}},
+            {"type": "video", "property": {"objectId": "o1", "name": "甲"}},
+        )
+        session = Session(Response(page0), Response(page1))
+        client = CxApi(session=session)
+        _, found = client.cards_for({"courseId": "101", "clazzId": "202"}, {"id": "8001"})
+        self.assertEqual([c["name"] for c in found], ["甲", "乙"])
+        self.assertTrue(all(not c.get("jobid") for c in found))
+
+        same_pos = "".join(cards({"type": "video", "property": {"name": name}}) for name in ("甲", "乙", "甲"))
+        _, decoded, _, _ = decode_cards_page(same_pos)
+        self.assertEqual([c["name"] for c in decoded], ["甲", "乙"])
+
+    def test_jobless_same_title_different_lowercase_objectids_are_distinct(self, _sleep):
+        page = cards(*[{"type": "video", "property": {"name": "讲解", "objectid": oid}}
+                       for oid in ("a", "b", "a")])
+        _, decoded, _, _ = decode_cards_page(page)
+        self.assertEqual([c["property"]["objectid"] for c in decoded], ["a", "b"])
+
+    def test_conflicting_knowledgeid_blocks_catalog_and_unit_passed(self, _sleep):
+        wrong = cards({"type": "video", "jobid": "v1", "isPassed": True}, defaults_kid="9002")
+        session = Session(*[Response(wrong) for _ in range(3)])
+        client = CxApi(session=session)
+        with self.assertRaises(PlatformUnavailable):
+            client.cards_for({"courseId": "101", "clazzId": "202"}, {"id": "8001"})
+
+        session = Session(*[Response(wrong) for _ in range(3)])
+        client = CxApi(session=session)
+        with self.assertRaises(PlatformUnavailable):
+            client.unit_passed({"courseId": "101", "clazzId": "202"},
+                               {"knowledgeid": "8001", "jobid": "v1", "type": "video"})
+
+    def test_absent_or_contradictory_chapter_identity_cannot_confirm_progress(self, _sleep):
+        for defaults in ({"clazzId": "202"}, {"knowledgeid": "8001", "knowledgeId": "9002"}):
+            page = cards({"type": "video", "jobid": "v1", "isPassed": True}, defaults=defaults, cardcount=1)
+            client = CxApi(session=Session(*(Response(page) for _ in range(3))))
+            with self.subTest(defaults=defaults), self.assertRaises(PlatformUnavailable):
+                client.unit_passed({"courseId": "101", "clazzId": "202"},
+                                   {"knowledgeid": "8001", "jobid": "v1", "type": "video"})
 
     def test_explicit_multipage_continues_empty_first_and_middle_pages(self, _sleep):
         video = {"type": "video", "jobid": "v2"}

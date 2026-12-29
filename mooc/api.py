@@ -131,8 +131,8 @@ class AIMoocApi(BaseAPIClient):
             "queryType": query_type
         }
         if strict:
-            return course_page(authenticated_get(self, endpoint, params=params))
-        return course_page(self.get(endpoint, params=params))
+            return course_page(authenticated_get(self, endpoint, params=params, unwrap=False))
+        return course_page(self.get(endpoint, params=params, origin_response=True))
 
     def read_list(self, endpoint: str, params: Dict[str, Any], what: str) -> List[Any]:
         """A list the course page and study jobs build on. A failed read raises instead of answering None:

@@ -88,6 +88,13 @@ class WebQaTest(unittest.TestCase):
         self.assertEqual(self.app.qa.posts("zhs", "shared-1000091138")["room"]["ask"], 5)
         self.assertEqual(platform.client.score_earned.call_count, 2)
 
+    def test_history_filters_other_offerings_and_keeps_older_records_without_recruit(self):
+        qa = self.app.qa
+        for recruit in (None, 444872, 111):
+            qa._record_post(1000091138, "answer", "q", "a", 1, recruit=recruit)
+        posts = qa.posts("zhs", "shared-1000091138")["posts"]
+        self.assertEqual([post.get("recruit") for post in posts], [444872, None])
+
     def test_score_finishing_after_logout_does_not_restore_the_old_cache(self):
         platform = self.app.platforms["zhs"]
         entered, release = threading.Event(), threading.Event()

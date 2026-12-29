@@ -148,6 +148,13 @@ class EmptyCourseListTests(unittest.TestCase):
             for page in self.pages(payload):
                 self.assertEqual(page["rows"], [])
 
+    def test_strict_course_reads_keep_the_outer_total_across_all_three_sites(self):
+        rows = [{"courseId": "c1", "courseInfoId": "info1"}]
+        for data in (rows, {"rows": rows}):
+            with self.subTest(data=data):
+                for page in self.pages({"code": 200, "total": 12, "data": data}):
+                    self.assertEqual((page["rows"], page["total"]), (rows, 12))
+
     def test_a_missing_list_is_not_taken_for_no_courses(self):
         for payload in ({"code": 200, "total": 3, "rows": None}, {"code": 200, "rows": None}):
             for page in list(self.pages(payload))[::2]:

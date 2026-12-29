@@ -11,6 +11,7 @@ from core.auth import AuthenticationExpired
 from zhs.qa import ANSWER_CAP, ASK_PACE, DAILY_ANSWERS, DAILY_ANSWERS_FULL, DAILY_QUESTIONS, QA_PACE, QUESTION_CAP, REFERENCE_ANSWERS, \
     MAX_QUESTION, QaBridge, _clean_question, answer_questions, publish_questions, qa_room, question_flaw, write_questions
 from web.errors import HttpError, NeedsRetry
+from web.platforms import _course_id
 
 QA_POSTS = 300  # posts kept per account for the web list
 PEER_ANSWERS = 5  # a question with 5 valid answers earns its asker the point; more from us adds nothing
@@ -182,7 +183,7 @@ class Qa:
             if str(post.get("course")) == str(z.get("courseId")) and _beijing_day(post.get("at") or 0) == today:
                 posted[post.get("kind")] = posted.get(post.get("kind"), 0) + 1
         try:
-            counts = self.app.courses.cached(platform, ("earned", z.get("courseId")), False,
+            counts = self.app.courses.cached(platform, ("earned", _course_id(platform.id, row)), False,
                                   lambda: self.app.client(platform).score_earned(z["courseId"], z["recruitId"]))["qa"]
         except Exception:  # without the score the daily limit still holds
             counts = {}
@@ -236,9 +237,11 @@ class Qa:
 
     def posts(self, pid, course_id):
         platform = self.app.platform(pid)
-        z = self.app.courses.find_row(platform, course_id).get("zhs") or {}
         row = self.app.courses.find_row(platform, course_id)
-        mine = [p for p in self._posts() if str(p.get("course")) == str(z.get("courseId"))]
+        z = row.get("zhs") or {}
+        recruit = z.get("recruitId") or z.get("classId")
+        mine = [p for p in self._posts() if str(p.get("course")) == str(z.get("courseId"))
+                and (not p.get("recruit") or str(p["recruit"]) == str(recruit))]
         return {"posts": mine[-50:][::-1], "room": self.room(platform, row), "peers": self.sharing()}
 
     # 站内互答 is opt-in both ways: answer classmates' questions first, and let them answer mine. A marker file next

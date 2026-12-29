@@ -5,7 +5,7 @@ import urllib.parse
 from unittest.mock import Mock, patch
 
 import requests
-from core.auth import AuthenticationExpired, PlatformUnavailable
+from core.auth import AuthenticationExpired, PlatformResponseError, PlatformUnavailable
 from zhs import api
 from zhs.api import (
     CaptchaRequired,
@@ -375,6 +375,73 @@ class CourseListTest(unittest.TestCase):
         self.assertEqual(client.shared_courses(), [{"id": 1}, {"id": 2}])
         self.assertEqual(calls, [1, 2])
 
+    def test_shared_courses_without_total_reads_first_page_only(self):
+        client = make_api()
+        client.secure = Mock(return_value={"code": 200, "result": {
+            "courseOpenDtos": [{"id": i} for i in range(5)],
+        }})
+        self.assertEqual(len(client.shared_courses()), 5)
+        self.assertEqual(client.secure.call_count, 1)
+
+    def test_shared_courses_early_empty_page_raises(self):
+        client = make_api()
+        client.secure = Mock(side_effect=[
+            {"code": 200, "result": {"totalCount": 6, "courseOpenDtos": [{"id": i} for i in range(5)]}},
+            {"code": 200, "result": {"totalCount": 6, "courseOpenDtos": []}},
+        ])
+        with self.assertRaises(PlatformResponseError):
+            client.shared_courses()
+
+    def test_shared_courses_duplicate_page_raises(self):
+        client = make_api()
+        page = [{"id": 1}, {"id": 2}]
+        client.secure = Mock(side_effect=[
+            {"code": 200, "result": {"totalCount": 6, "courseOpenDtos": page}},
+            {"code": 200, "result": {"totalCount": 6, "courseOpenDtos": list(page)}},
+        ])
+        with self.assertRaises(PlatformResponseError):
+            client.shared_courses()
+
+    def test_shared_courses_reject_missing_later_page_even_without_its_total(self):
+        client = make_api()
+        client.secure = Mock(side_effect=[
+            {"result": {"totalCount": 6, "courseOpenDtos": [{"id": i} for i in range(5)]}},
+            {"result": {"courseOpenDtos": []}},
+        ])
+        with self.assertRaises(PlatformResponseError):
+            client.shared_courses()
+
+    def test_shared_courses_reject_replayed_earlier_page_even_if_progress_changed(self):
+        client = make_api()
+        client.secure = Mock(side_effect=[
+            {"result": {"totalCount": 11, "courseOpenDtos": [
+                {"secret": "s%d" % i, "recruitId": i, "progress": page}
+                for i in range(start, start + 5)]}}
+            for page, start in enumerate((1, 6, 1))
+        ])
+        with self.assertRaises(PlatformResponseError):
+            client.shared_courses()
+
+    def test_shared_courses_total_growth_reads_more_pages(self):
+        client = make_api()
+        client.secure = Mock(side_effect=[
+            {"code": 200, "result": {"totalCount": 6, "courseOpenDtos": [{"id": i} for i in range(5)]}},
+            {"code": 200, "result": {"totalCount": 11, "courseOpenDtos": [{"id": i} for i in range(5, 10)]}},
+            {"code": 200, "result": {"totalCount": 11, "courseOpenDtos": [{"id": 10}]}},
+        ])
+        courses = client.shared_courses()
+        self.assertEqual([c["id"] for c in courses], list(range(11)))
+        self.assertEqual([call.args[1]["pageNo"] for call in client.secure.call_args_list], [1, 2, 3])
+
+    def test_shared_courses_over_200_pages_raises(self):
+        client = make_api()
+        client.secure = Mock(return_value={"code": 200, "result": {
+            "totalCount": 1005, "courseOpenDtos": [{"id": 1}],
+        }})
+        with self.assertRaises(PlatformResponseError):
+            client.shared_courses()
+        self.assertEqual(client.secure.call_count, 1)
+
     def test_my_course_list_rows(self):
         client = make_api()
         client.shared_courses = Mock(return_value=[
@@ -443,6 +510,51 @@ class CourseListTest(unittest.TestCase):
         client.ai_courses = Mock(return_value=[])
         with self.assertRaises(AuthenticationExpired):
             client.my_course_list()
+
+    def test_my_course_list_isolates_malformed_items(self):
+        client = make_api()
+        client.shared_courses = Mock(return_value=[
+            None,
+            "broken",
+            {"secret": [], "recruitId": 2},
+            {"secret": {"bad": 1}, "recruitId": 3},
+            {"secret": "s1", "recruitId": 1, "courseId": 10},
+            {"secret": "s2", "recruitId": 2, "courseId": 0, "courseInfo": ["broken"]},
+        ])
+        client.ai_courses = Mock(return_value=[
+            123,
+            {"courseId": 7, "classId": 8, "courseName": "智慧"},
+        ])
+        rows = client.my_course_list()["rows"]
+        self.assertEqual([row["zhs"]["kind"] for row in rows], ["shared", "shared", "ai"])
+        self.assertEqual(rows[1]["zhs"]["courseId"], 0)
+
+    def test_my_course_list_isolates_non_list_source(self):
+        client = make_api()
+        client.shared_courses = Mock(return_value={"bad": 1})
+        client.ai_courses = Mock(return_value=[{"courseId": 7, "classId": 8}])
+        result = client.my_course_list()
+        self.assertEqual(len(result["rows"]), 1)
+        self.assertEqual(result.get("unread"), ["共享课"])
+
+        client.ai_courses = Mock(return_value=None)
+        with self.assertRaises(PlatformUnavailable):
+            client.my_course_list()
+
+    def test_my_course_list_dedupes_by_opening_identity(self):
+        client = make_api()
+        client.shared_courses = Mock(return_value=[
+            {"secret": "s1", "recruitId": 9, "courseId": 3, "courseName": "甲"},
+            {"secret": "s1", "recruitId": 9, "courseId": 3, "courseName": "重复"},
+            {"secret": "s2", "recruitId": 10, "courseId": 3, "courseName": "另一开课"},
+        ])
+        client.ai_courses = Mock(return_value=[
+            {"courseId": 7, "classId": 8, "courseName": "一班"},
+            {"courseId": "7", "classId": "8", "courseName": "一班重复"},
+            {"courseId": 7, "classId": 9, "courseName": "二班"},
+        ])
+        rows = client.my_course_list()["rows"]
+        self.assertEqual([row["courseName"] for row in rows], ["甲", "另一开课", "一班", "二班"])
 
 
 class LoginTest(unittest.TestCase):

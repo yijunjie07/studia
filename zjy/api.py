@@ -222,7 +222,7 @@ class ZjyApi(BaseAPIClient):
 
     def my_course_list(self, page_num: int = 1, page_size: int = 9999, *, strict: bool = True) -> Dict[str, Any]:
         return course_page(authenticated_get(self, "/spoc/courseInfoStudent/myCourseListNew",
-                                             params={"pageNum": page_num, "pageSize": page_size}))
+                                             params={"pageNum": page_num, "pageSize": page_size}, unwrap=False))
 
     # ------------------------------------------------------------ reads
 

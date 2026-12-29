@@ -53,9 +53,18 @@ def parse_response(response, endpoint=""):
 
 
 def course_page(payload):
-    """A course list page with `rows` always a list. An account without courses gets `rows: null, total: 0`;
-    any other missing list stays as it came, so the caller reports a failed read instead of "no courses"."""
-    if isinstance(payload, dict) and payload.get("rows") is None and str(payload.get("total")) == "0":
+    """Keep the server's total even when the course rows are wrapped in data."""
+    if not isinstance(payload, dict):
+        return payload
+    if str(payload.get("code", 200)) != "200":
+        return None
+    data = payload.get("data")
+    if not isinstance(payload.get("rows"), list):
+        if isinstance(data, list):
+            payload = dict(payload, rows=data)
+        elif isinstance(data, dict):
+            payload = {**payload, **data}
+    if payload.get("rows") is None and str(payload.get("total")) == "0":
         return dict(payload, rows=[])
     return payload
 
