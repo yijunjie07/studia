@@ -690,6 +690,13 @@ class StudyTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             file_total(resolve_zjy_rule("video"), '{"url":"x"}', lambda url: {}, lambda text: 0)
 
+    def test_link_alone_cannot_confirm_video_duration(self, _):
+        site = FakeSite(self.tree(leaf(1, fileUrl=None, linkUrl="example")))
+        handler = self.study(site)
+        self.assertEqual(site.sent, [])
+        self.assertEqual(handler.findings, [])
+        self.assertTrue(handler._course_pending)
+
 
 class ApiTest(unittest.TestCase):
     def api(self):

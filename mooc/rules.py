@@ -7,10 +7,9 @@ Add a new entry to MOOC_UNIT_RULES when an issue report reveals a new fileType:
 """
 from __future__ import annotations
 
-import json
-import random
 from dataclasses import dataclass
 
+from core.icve_courseware import MEDIA_TYPES, courseware_total
 from core.util import get_mp3_duration, parse_duration
 
 
@@ -49,14 +48,12 @@ MOOC_UNIT_RULES = {
     "audio": _AUDIO,
     "mp3": _AUDIO,
     "音频": _AUDIO,
-    # 即时浏览类（固定/随机浏览计数即可）
+    # 即时浏览类（按项计数，PPT 优先使用页数）
     "ppt": _INSTANT,
     "img": _INSTANT,
     "图文": _INSTANT,
     # 依赖 fileUrl 元数据（时长/页数）或默认计数的常规资源
-    "video": _METADATA,
-    "mp4": _METADATA,
-    "视频": _METADATA,
+    **{kind: _METADATA for kind in MEDIA_TYPES if kind not in ("mp3", "audio", "音频")},
     "pptx": _METADATA,
     "image": _METADATA,
     "图片": _METADATA,
@@ -95,32 +92,6 @@ def compute_study_total(
     rng=None,
     mp3_duration=get_mp3_duration,
     duration_parser=parse_duration,
-) -> int:
-    """Compute the platform study totalNum/studyDuration for a MOOC node according to its rule."""
-    chooser = rng or random
-    total_num = chooser.randint(1, 10)
-    raw_content = node.get("fileUrl", "")
-    course_content = None
-    url_short = None
-    if isinstance(raw_content, str) and raw_content.strip():
-        course_content = json.loads(raw_content)
-        if isinstance(course_content, dict):
-            url_short = course_content.get("url")
-    elif isinstance(raw_content, dict):
-        course_content = raw_content
-        url_short = course_content.get("url")
-
-    if rule.strategy == "instant":
-        return total_num
-
-    if rule.strategy == "audio" and isinstance(course_content, dict) and course_content.get("ossOriUrl"):
-        return int(mp3_duration(course_content.get("ossOriUrl")))
-
-    if url_short and isinstance(course_content, dict):
-        duration = course_content.get("duration")
-        has_txt = course_content.get("has_txt_file")
-        if duration:
-            return duration_parser(duration)
-        if has_txt:
-            return course_content.get("page_count")
-    return total_num
+) -> int | None:
+    """Keep rng for compatibility with callers of the old random fallback."""
+    return courseware_total(node, rule.strategy, duration_parser, mp3_duration)

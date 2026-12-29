@@ -132,6 +132,25 @@ class CourseFeaturesTest(unittest.TestCase):
         with self.assertRaises(HttpError):
             app.courses.find_row(platform, first["id"])
 
+    def test_late_rule_cannot_restore_features_removed_by_a_newer_list(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = Studia(SettingsStore(directory))
+            platform = app.platforms["zhs"]
+            client = platform.client = Mock()
+            client.my_course_list.return_value = {"rows": [SHARED]}
+
+            def late_rule(*args):
+                client.score_shares.side_effect = None
+                client.score_shares.return_value = NEITHER
+                app.courses.list("zhs")
+                return EARNS
+
+            client.score_shares.side_effect = late_rule
+            for _ in range(2):
+                course, = app.courses.list("zhs")["courses"]
+                self.assertEqual(course["shares"], NEITHER)
+                self.assertFalse(app.courses.features(platform, platform.rows[0])["qa"])
+
     def test_out_of_order_list_keeps_latest_classes_and_notices(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

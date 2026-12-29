@@ -47,8 +47,8 @@ def study_nodes(platform, items):
 
 
 def no_download(_url):
-    """How long an audio unit plays: the real code downloads the file to measure it, a replay doesn't."""
-    return SECONDS
+    """Offline replay can only verify a duration present in the capture."""
+    return 0
 
 
 def no_wait(_seconds):

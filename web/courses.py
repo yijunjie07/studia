@@ -156,10 +156,14 @@ class Courses:
             self._check_client(platform, client)
             # A late list must not register old classes and change current course links.
             rows = identify_courses(platform, rows) if sequence > platform.list_applied else []
-        shares = self._score_shares(platform, client, rows)
+        rules = self._score_shares(platform, client, rows)
         with self.app.lock, platform.cache_lock:
             self._check_client(platform, client)
             if sequence > platform.list_applied:
+                # Publish assessment rules with their list. An older request may
+                # still be waiting on one of the same courses.
+                platform.cache.update({("shares", cid): entry for cid, entry in rules.items()})
+                shares = {cid: entry[1] for cid, entry in rules.items()}
                 if pid == "cx":
                     for row in rows:
                         known = platform.cache.get(("progress", _course_id(pid, row)))
@@ -180,15 +184,21 @@ class Courses:
         return {"courses": courses, "unread": unread}
 
     def _score_shares(self, platform, client, rows):
-        """Each shared course's assessment rule (course id -> shares), read side by side and kept a while.
+        """Each shared course's assessment rule (course id -> timestamp, shares), read side by side.
         A course whose rule cannot be read is left out, so it keeps the platform's features."""
         shared = [row for row in rows if (row.get("zhs") or {}).get("kind") == "shared"]
 
         def read(row):
             z = row["zhs"]
             try:
-                return self.cached(platform, ("shares", _course_id(platform.id, row)), False,
-                                    lambda: client.score_shares(z["courseId"], z["recruitId"]), client=client)
+                with platform.cache_lock:
+                    self._check_client(platform, client)
+                    cached = platform.cache.get(("shares", _course_id(platform.id, row)))
+                    if cached and time.time() - cached[0] < CACHE_TTL:
+                        return cached
+                value = client.score_shares(z["courseId"], z["recruitId"])
+                if value is not None:
+                    return time.time(), value
             except AuthenticationExpired:
                 raise
             except Exception as exc:

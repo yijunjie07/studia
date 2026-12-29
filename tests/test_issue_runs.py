@@ -134,7 +134,8 @@ class ReplayTest(unittest.TestCase):
 
     def test_unit_and_course_types_replay_with_the_rules_running_now(self):
         self.assertFalse(replay_unit({"parser": "mooc.unit", "data": VR_NODE})[0])
-        self.assertTrue(replay_unit({"parser": "mooc.unit", "data": dict(VR_NODE, fileType="视频")})[0])
+        video = dict(VR_NODE, fileType="视频", fileUrl={"duration": 25})
+        self.assertTrue(replay_unit({"parser": "mooc.unit", "data": video})[0])
         self.assertTrue(replay_unit({"parser": "zhs.course", "data": {"kind": "shared"}})[0])
         self.assertFalse(replay_unit({"parser": "zhs.course", "data": {"kind": "新课型"}})[0])
         with patch.dict("mooc.rules.MOOC_UNIT_RULES", {"vr_lab": __import__("mooc.rules").rules._METADATA}):
@@ -209,6 +210,24 @@ class StudiaRunTest(unittest.TestCase):
             self.assertEqual(filed["story"]["problems"][0]["name"], "互动实验")
             self.assertEqual((check["job_state"], filed["state"]), ("partial", "partial"))
             self.assertTrue(data["issue_check"]["filed"])
+
+    def test_study_result_cannot_silently_turn_into_done_or_a_new_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            got = []
+            app = self._studia(directory, got)
+            for status in ("partial", "error"):
+                data = self._job(app)
+
+                def target():
+                    progress = Reporter(app.progress_of(data))
+                    progress.begin("学习管理", 1, "门课程")
+                    progress.result("课程", status)
+                    return "学习完成"
+
+                app._run_job(data, target, None)
+                self.assertEqual(data["state"], status)
+                self.assertNotEqual(data["summary"], "学习完成")
+                self.assertIsNone(got[-1][0])
 
     def test_zjy_skips_are_visible_without_filing_an_issue(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -12,7 +12,7 @@ from core.issue_check import make_finding
 from core.log import Logger, summarize_fields
 from core.observability.redact import snapshot
 from core.reporting import Reporter
-from core.study import check_study_response, first_resource, run_resources
+from core.study import check_study_response, course_status, first_resource, run_resources
 from core.util import get_mp3_duration, parse_duration
 from zyk.api import ZykApi
 from zyk.rules import compute_study_total, is_node_completed, resolve_zyk_rule
@@ -171,10 +171,10 @@ class ZykHandler:
                     continue
                 self._course_failed = False
                 self._course_processed = False
+                self._course_pending = False
                 self.progress.detail(course_name)
                 self.process_course(course)
-                status = "error" if self._course_failed else "success" if self._course_processed else "skipped"
-                self.progress.result(course_name, status)
+                self.progress.result(course_name, course_status(self))
         except (AuthenticationExpired, RequestRateLimited):
             # The page signs the account out on these; swallowing them ended the task as "learned".
             raise
@@ -224,6 +224,9 @@ class ZykHandler:
 
         try:
             total_num = compute_study_total(node, rule, parse_duration, get_mp3_duration)
+            if total_num is None:
+                self.logging.warning("「%s」未能确认音视频时长，已跳过，请在平台核对", resource_name)
+                return "pending"
             study_time = max(1, int(total_num))
             record = node.get("studentStudyRecord")
             record_id = str(record.get("id")) if isinstance(record, dict) and record.get("id") else None

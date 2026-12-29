@@ -1,11 +1,12 @@
 """How each kind of 职教云 courseware is finished: the page counts seconds of a video, pages of a document, and
 one for anything that is simply opened."""
-import json
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Callable, Dict, Optional
 
+from core.icve_courseware import MEDIA_TYPES, file_of, media_seconds, page_total
 from core.task_capabilities import PLATFORM_TIMEZONE
+from core.task_metrics import nonnegative_number
 
 CONTAINERS = ("父节点", "子节点", "文件夹", "章", "节", "单元", "模块", "项目", "任务", "篇", "节点", "dir", "folder")
 _TIMED = (("controlType", "fixedPublishTime"), ("topicControlType", "topicFixedPublishTime"),
@@ -32,7 +33,7 @@ _FALLBACK = ZjyUnitRule("study", "instant", "未收录类型（兜底）", known
 
 # The page's own split by file extension (toPre), and the catalog's fileType words.
 _KINDS = {
-    _SECONDS: "video 视频 m4v mp4 flv avi wmv mov rm rmvb f4v audio 音频 mp3 wav m4a wma aac flac",
+    _SECONDS: " ".join(sorted(MEDIA_TYPES)),
     _PAGES: "office word ppt pptx doc docx xls xlsx excel txt pdf 文档 文本",
     _INSTANT: "pic img image 图片 png jpeg jpg gif bmp 模型 3d fbx glb obj stl 3mf amf dae ply hep5 ziph html htm "
               "链接 外链 link linkurl url",
@@ -79,22 +80,12 @@ def opens_at(node: Dict[str, Any], now: Optional[datetime] = None) -> str:
 
 
 def is_done(node: Dict[str, Any]) -> bool:
-    try:
-        return float(node.get("speed") or 0) >= 100
-    except (TypeError, ValueError):
-        return False
+    speed = nonnegative_number(node.get("speed"))
+    return speed is not None and speed >= 100
 
 
-def file_of(raw: Any) -> Dict[str, Any]:
-    """The courseware's file; the platform sends it as JSON text, now and then inside a list."""
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except ValueError:
-            return {}
-    if isinstance(raw, list):
-        raw = raw[0] if raw else None
-    return raw if isinstance(raw, dict) else {}
+class MissingDuration(RuntimeError):
+    """The platform did not provide a usable media duration."""
 
 
 def file_total(rule: ZjyUnitRule, raw: Any, read_args: Callable[[str], Dict[str, Any]],
@@ -109,18 +100,14 @@ def file_total(rule: ZjyUnitRule, raw: Any, read_args: Callable[[str], Dict[str,
         if asked:
             if not file.get("url"):
                 break
-            args = read_args(str(file["url"]))
-        if rule.strategy == "seconds":
-            total = duration_parser(args.get("duration")) if args.get("duration") else 0
-        else:
-            try:
-                total = int(args.get("page_count") or args.get("pageCount") or 0)
-            except (TypeError, ValueError):
-                total = 0
-        if total and total > 0:
-            return int(total)
+            args = file_of(read_args(str(file["url"])))
+        total = media_seconds(duration_parser, args) if rule.strategy == "seconds" else page_total(args)
+        if total:
+            return total
     if rule.strategy == "pages" and pptx_pages and file.get("ossOriUrl"):
         total = pptx_pages(str(file["ossOriUrl"]))
         if total > 0:
             return total
-    raise RuntimeError("平台没有给出%s" % ("时长" if rule.strategy == "seconds" else "页数，未能从原文件确认"))
+    if rule.strategy == "seconds":
+        raise MissingDuration("平台没有给出时长")
+    raise RuntimeError("平台没有给出页数，未能从原文件确认")

@@ -1,8 +1,10 @@
 """Resource rules for 智慧职教资源库 (zyk.icve.com.cn)."""
-import json
 import random
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
+
+from core.icve_courseware import MEDIA_TYPES, courseware_total
+from core.task_metrics import nonnegative_number
 
 
 @dataclass(frozen=True)
@@ -20,23 +22,11 @@ _ANSWERED = ZykUnitRule(action="answered", label="测验/作业/考试")
 _FALLBACK = ZykUnitRule(action="study", strategy="fallback", label="未收录类型（兜底）", known=False)
 
 ZYK_UNIT_RULES = {
-    "video": _METADATA,
-    "视频": _METADATA,
-    "mp4": _METADATA,
-    "webm": _METADATA,
-    "ogg": _METADATA,
-    "flv": _METADATA,
-    "avi": _METADATA,
-    "mov": _METADATA,
-    "m4v": _METADATA,
+    **dict.fromkeys(MEDIA_TYPES, _METADATA),
+    # Only these types use the MP3 reader. AAC and other audio use metadata.
     "audio": _AUDIO,
     "音频": _AUDIO,
     "mp3": _AUDIO,
-    # aac/m4a/flac/wav 不是 MPEG Layer III，get_mp3_duration 读不对，改走元数据时长
-    "wav": _METADATA,
-    "m4a": _METADATA,
-    "aac": _METADATA,
-    "flac": _METADATA,
     "office": _METADATA,
     "word": _METADATA,
     "ppt": _METADATA,
@@ -92,7 +82,7 @@ ZYK_UNIT_RULES = {
 
 
 def resolve_zyk_rule(file_type: Optional[str]) -> ZykUnitRule:
-    key = (file_type or "").strip()
+    key = str(file_type or "").strip()
     if key in ZYK_UNIT_RULES:
         return ZYK_UNIT_RULES[key]
     low = key.lower()
@@ -108,26 +98,10 @@ def is_node_completed(node: dict) -> bool:
     if isinstance(record, dict):
         if record.get("status") in (1, "1") or record.get("isComplete") in (1, "1", True):
             return True
-        try:
-            total = float(record.get("totalNum") or 0)
-            actual = float(record.get("actualNum") or 0)
-            if total > 0 and actual >= total:
-                return True
-        except (TypeError, ValueError):
-            pass
+        total = nonnegative_number(record.get("totalNum"))
+        actual = nonnegative_number(record.get("actualNum"))
+        return total is not None and total > 0 and actual is not None and actual >= total
     return False
-
-
-def _parse_file_url(raw_content: Any) -> Optional[dict]:
-    if isinstance(raw_content, dict):
-        return raw_content
-    if isinstance(raw_content, str) and raw_content.strip():
-        try:
-            parsed = json.loads(raw_content)
-            return parsed if isinstance(parsed, dict) else None
-        except Exception:
-            return None
-    return None
 
 
 def compute_study_total(
@@ -136,32 +110,5 @@ def compute_study_total(
     duration_parser: Callable[[Any], int],
     mp3_duration: Callable[[str], float],
     rng: Optional[random.Random] = None,
-) -> int:
-    chooser = rng or random
-    if rule.strategy == "instant":
-        return 1
-
-    course_content = _parse_file_url(node.get("fileUrl"))
-    if rule.strategy == "audio" and isinstance(course_content, dict):
-        oss_url = course_content.get("ossOriUrl") or course_content.get("url")
-        if oss_url and str(oss_url).startswith(("http://", "https://")):
-            dur = int(mp3_duration(str(oss_url)))
-            if dur > 0:
-                return dur
-
-    if isinstance(course_content, dict):
-        duration = course_content.get("duration")
-        if duration:
-            parsed = duration_parser(duration)
-            if parsed and parsed > 0:
-                return int(parsed)
-        page_count = course_content.get("page_count") or course_content.get("pageCount")
-        if page_count:
-            try:
-                val = int(page_count)
-                if val > 0:
-                    return val
-            except (TypeError, ValueError):
-                pass
-
-    return chooser.randint(1, 5)
+) -> Optional[int]:
+    return courseware_total(node, rule.strategy, duration_parser, mp3_duration, allow_short_url=True)

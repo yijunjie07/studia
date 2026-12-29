@@ -71,7 +71,10 @@ def replay_unit(capture):
         if not rule.known or rule.action == "unsupported":
             return False, rule.label or "还不支持这种资源"
         if rule.action == "study":
-            compute_study_total(rule, data, mp3_duration=lambda _url: 1)  # what it raises is the answer
+            from web.sandbox import no_download
+
+            if compute_study_total(rule, data, mp3_duration=no_download) is None:
+                return False, "未能确认音视频时长"
         return True, rule.label
     if parser == "zjy.unit":
         from zjy.rules import resolve_zjy_rule

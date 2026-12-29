@@ -70,6 +70,14 @@ def _resource_worker(handler, args, client):
         _close_worker_client(handler, worker.client)
 
 
+def course_status(handler):
+    if handler._course_failed:
+        return 'error'
+    if handler._course_pending:
+        return 'partial'
+    return 'success' if handler._course_processed else 'skipped'
+
+
 def run_resources(handler, resources, course_name='课程'):
     # Discover the complete deduplicated workload before dispatching any writes.
     discovered = []
@@ -93,6 +101,9 @@ def run_resources(handler, resources, course_name='课程'):
             handler._course_failed = True
             return
         completed += 1
+        if status == 'pending':
+            handler._course_pending = True
+            status = 'skipped'
         counts[status] += 1
         handler._course_failed |= status == 'error'
         handler._course_processed |= status == 'success'
