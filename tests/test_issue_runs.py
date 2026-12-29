@@ -79,6 +79,19 @@ class StoryTest(unittest.TestCase):
         self.assertEqual((texts[TRAIL_HEAD], texts[-1]), (str(TRAIL_HEAD + 50), str(MAX_TRAIL + 49)))
         self.assertEqual(data["trail_cut"], 50)
 
+    def test_long_answer_run_keeps_middle_papers_and_recent_lines(self):
+        data = {}
+        for i in range(47):
+            for j in range(18):
+                trail_add(data, {"text": "进度 %d %d" % (i, j)})
+            trail_add(data, {"text": "试卷 %d 成绩" % i, "paper_diagnostic": True})
+        lines = [entry["text"] for entry in build_run(data)["trail"]]
+        self.assertEqual(len(lines), MAX_TRAIL)
+        self.assertEqual([line for line in lines if line.startswith("试卷")],
+                         ["试卷 %d 成绩" % i for i in range(47)])
+        self.assertEqual(lines[-2], "进度 46 17")
+        self.assertEqual(data["trail_cut"], 47 * 19 - MAX_TRAIL)
+
     def test_story_says_what_the_run_did(self):
         built = run(kind="study", captures=[], units=[("视频", "done"), ("视频", "done"), ("虚拟仿真实验", "skipped"),
                                                       ("1.3 课件", "failed")],
@@ -278,6 +291,28 @@ class AccountsRunTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.accounts = Accounts(temporary.name)
+
+    def test_retry_includes_only_the_same_members_previous_submission_evidence(self):
+        report_id = self.accounts.submit_issue_report(answer_check(), uid="u1", username="alice", source="auto")["id"]
+        for uid, job_id in [("u1", "first"), ("u1", "second"), ("u2", "other")]:
+            data = job(job_id, papers=[("测验", "submitted")])
+            trail_add(data, {"text": job_id + " 成绩", "paper_diagnostic": "submission"})
+            trail_add(data, {"text": "无关日志"})
+            self.accounts.add_run(build_run(data), uid=uid, username="同名", report_id=report_id)
+        self.accounts.add_run(run("retry"), uid="u1", username="同名", report_id=report_id)
+        latest = self.accounts.issue_runs(report_id)[0]
+        self.assertEqual([entry["text"] for entry in latest["previous_submission"]["trail"]], ["second 成绩"])
+
+    def test_legacy_submission_uses_the_paper_summary_instead_of_copying_raw_responses(self):
+        report_id = self.accounts.submit_issue_report(answer_check(), uid="u1", username="alice", source="auto")["id"]
+        data = job("old", papers=[("测验甲", "submitted"), ("测验乙", "needs_review")])
+        trail_add(data, {"text": "资源库交卷响应：private-legacy-response"})
+        self.accounts.add_run(build_run(data), uid="u1", username="alice", report_id=report_id)
+        self.accounts.add_run(run("new"), uid="u1", username="alice", report_id=report_id)
+        previous = self.accounts.issue_runs(report_id)[0]["previous_submission"]
+        self.assertIn("测验甲", str(previous))
+        self.assertNotIn("测验乙", str(previous))
+        self.assertNotIn("private", str(previous))
 
     def test_each_job_is_one_row_and_only_report_runs_keep_their_detail(self):
         report_id = self.accounts.submit_issue_report(answer_check(), uid="u1", username="alice", source="auto")["id"]

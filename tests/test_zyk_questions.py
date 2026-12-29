@@ -1,7 +1,9 @@
 import copy
+import json
 import unittest
 
-from mooc.questions import answer_record, prepare_question
+from web.replay import replay
+from mooc.questions import answer_record, prepare_question, question_fingerprint
 from zyk.questions import (
     _judgement_mapping_from_question,
     _normalize_memory_questions,
@@ -122,6 +124,72 @@ class ZykQuestionsTest(unittest.TestCase):
         _normalize_memory_questions([raw])
         self.assertEqual(raw["answer"], "A")
         self.assertEqual(raw["typeId"], 3)
+
+
+def tail_placeholder_question():
+    return {
+        "typeId": 1,
+        "typeName": "单选题",
+        "title": "示例",
+        "id": "q",
+        "dataJson": json.dumps([
+            {"SortOrder": str(index), "name": chr(65 + index), "Content": text}
+            for index, text in enumerate(["甲", "乙", "丙", "丁", ""])
+        ], ensure_ascii=False),
+    }
+
+
+class TrailingPlaceholderOptionTest(unittest.TestCase):
+    def test_tail_empty_placeholder_filtered_for_options_but_kept_raw(self):
+        raw = tail_placeholder_question()
+        original_items = json.loads(raw["dataJson"])
+        prepared = prepare_question(raw, 0)
+
+        self.assertEqual([x["label"] for x in prepared["options"]], ["A", "B", "C", "D"])
+        self.assertEqual([x["value"] for x in prepared["options"]], ["0", "1", "2", "3"])
+        self.assertEqual(prepared["raw_options"], original_items)
+
+        record = answer_record(prepared, "D")
+        self.assertEqual(record["answer"], "3")
+        self.assertEqual(json.loads(record["optionSort"]), original_items)
+        self.assertEqual(json.loads(question_fingerprint(prepared)["raw_options"]), original_items)
+        with self.assertRaisesRegex(ValueError, "未知选项"):
+            answer_record(prepared, "E")
+
+    def test_preserved_fixture_and_answer_memory_parse_the_same_real_options(self):
+        raw = tail_placeholder_question()
+        prepared, = replay({"parser": "mooc", "question": raw})
+        memory = dict(raw, answer="2")
+        _normalize_memory_questions([memory])
+        self.assertEqual(prepare_question(memory, 1)["options"], prepared["options"])
+        self.assertEqual(answer_record(prepared, "C")["answer"], memory["answer"])
+
+    def test_missing_or_misnumbered_options_still_stop_the_paper(self):
+        raw = tail_placeholder_question()
+        items = json.loads(raw["dataJson"])
+        invalid = [
+            [items[0], dict(items[1], Content="")],
+            [items[0], dict(items[1], Content=""), *items[2:]],
+            [*items[:3], dict(items[3], Content=""), items[4]],
+            [*items[:4], dict(items[4], name="F")],
+            [*items[:4], dict(items[4], SortOrder="3")],
+            [*items[:4], dict(items[4], attachment="unrecognized")],
+        ]
+        for options in invalid:
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                prepare_question(dict(raw, dataJson=options), 0)
+
+    def test_media_and_valid_fifth_choice_are_kept(self):
+        raw = tail_placeholder_question()
+        items = json.loads(raw["dataJson"])
+        for changes in ({"Content": "戊"}, {"Content": "<img src='a.png'>"},
+                        {"imageUrl": "https://example.invalid/a.png"}, {}):
+            with self.subTest(changes=changes):
+                candidate = dict(raw, dataJson=[*items[:4], dict(items[4], **changes)])
+                if not changes:
+                    candidate["fileUrl"] = "https://example.invalid/file.png"
+                q = prepare_question(candidate, 1)
+                self.assertEqual(answer_record(q, "E")["answer"], "4")
 
 
 if __name__ == "__main__":

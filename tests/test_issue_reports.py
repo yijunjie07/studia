@@ -1013,6 +1013,17 @@ def _studia_js_functions(*names):
 class IssueMarkdownParityTest(unittest.TestCase):
     """「复制诊断」is built in the browser; it must say what the Python formatter says."""
 
+    def test_copy_includes_previous_submission_separately_from_the_retry(self):
+        code = _studia_js_functions("trailRows", "runMarkdown")
+        script = "const STATE_WORD = {}, shortTime = String, clock = String;\n" + code
+        run = {"at": 102, "trail": [{"text": "本次未交卷"}],
+               "previous_submission": {"at": 101, "trail": [{"text": "本次交卷回查 score=0"}]}}
+        out = subprocess.run(["node", "-e", script + "\nprocess.stdout.write(runMarkdown(" + json.dumps([run]) + "));"],
+                             capture_output=True, text=True, timeout=10, check=True)
+        self.assertIn("本次未交卷", out.stdout)
+        self.assertIn("上次交卷", out.stdout)
+        self.assertIn("本次交卷回查 score=0", out.stdout)
+
     def _js_markdown(self, check):
         code = _studia_js_functions("issueEvidenceLine", "snapshotJson", "formatIssueMarkdown")
         script = ("const fs = require('fs'); const input = JSON.parse(fs.readFileSync(0, 'utf8'));"

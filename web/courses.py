@@ -16,6 +16,7 @@ from cx.api import CxCaptchaRequired
 from cx.exam_api import CxExamAPI
 from zhs.answer import catalog
 from zhs.api import CaptchaRequired
+from zyk.diagnostics import grade_fields
 from web.errors import HttpError
 from web.icve import SITES, client_of, site_of
 from web.platforms import CACHE_TTL, WAITING_TTL, _course_id, course_features, read_only_course
@@ -359,6 +360,9 @@ class Courses:
                 score = score_text(item)
                 score = None if score in ("?", "--") else score
             name = (item.get("name") if pid in ("zhs", "cx") else paper_display_name(item)) or "未命名试卷"
+            if done and site_of(row) == "zyk":
+                logger.debug("资源库刷新列表「%s」· exam_id=%s · %s · 显示 %s",
+                             name, paper_exam_id(item), grade_fields(item), score or "—")
             kind_label = "作业" if pid == "zhs" and category == 1 else "考试" if pid == "zhs" else (
                 "章节测验" if pid == "cx" else task_type_label(item, category))
             status_label = ("退回重做" if item.get("_returned") and availability.available else "已提交" if done else availability.label or ("未开考" if item.get("_start") else None)

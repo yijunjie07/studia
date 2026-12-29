@@ -1,11 +1,13 @@
 import json
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from core.exam_errors import ExamError, PlatformRefusal
 from mooc.answer import AnswerRunner
+from mooc.memory import MoocAnswerMemory
 from zyk.exam_api import ZykExamAPI, _extract_record_id
 
 
@@ -112,6 +114,109 @@ class ZykAttemptTests(unittest.TestCase):
         self.assertIn("平台未提供新的可作答记录", report["message"])
         ai.answer.assert_not_called()
         self.assertFalse(any(method == "POST" for method, _, _ in session.calls))
+
+    def test_rerun_logs_list_score_and_historical_grades_without_sending_answers(self):
+        def handler(method, url, kwargs):
+            if url.endswith("/teacher/exam/record/list"):
+                return {"code": 200, "rows": [
+                    {"id": "old-private", "status": "2", "score": 86, "totalScore": 100},
+                    {"id": "pending-private", "status": "1", "score": None},
+                    {"id": "other-private", "status": "2"},
+                ]}
+            if url.endswith("/teacher/exam/paper"):
+                return paper()
+            raise AssertionError(url)
+
+        api, session = self.make_api(handler)
+        with tempfile.TemporaryDirectory() as directory, self.assertLogs("zyk.exam_api") as logs:
+            report = self.make_runner(api, self.make_ai(), directory).run_paper(
+                {"id": "info", "courseId": "course"},
+                {"id": "exam", "name": "网络测验", "score": "0.0", "status": 3, "answerCount": 0}, 3)
+        self.assertEqual(report["failure_class"], "eligibility")
+        self.assertIn("本次未交卷", report["message"])
+        self.assertEqual([method for method, _, _ in session.calls], ["GET", "GET", "GET"])
+        text = "\n".join(logs.output)
+        self.assertIn("网络测验", text)
+        self.assertIn("选卷列表 status=3 score=0", text)
+        self.assertIn("answerCount=0", text)
+        self.assertIn("已有交卷 3", text)
+        self.assertIn("status=2 score=86 totalScore=100", text)
+        self.assertIn("status=1 score=空", text)
+        self.assertIn("status=2 score=缺失", text)
+        self.assertNotIn("private", text)
+
+    def test_grade_log_only_uses_the_confirmed_attempt_and_keeps_zero(self):
+        def handler(method, url, kwargs):
+            if method == "POST":
+                return {"code": 200, "data": {"id": "new-private", "studentName": "private"}}
+            if url.endswith("/teacher/exam/record/list"):
+                return {"code": 200, "rows": [
+                    {"id": "old-private", "status": "2", "score": 97},
+                    {"id": "new-private", "status": 2, "score": 0, "totalScore": 100},
+                ]}
+            raise AssertionError(url)
+
+        api, session = self.make_api(handler)
+        with self.assertLogs("zyk.exam_api") as logs:
+            api.submit({"id": "draft-private", "examId": "exam", "categoryId": 3,
+                        "taskExamProblemRecordList": [{"answer": 0}, {"answer": "private-answer"}]})
+            self.assertTrue(api.verify_submitted("exam", "draft-private"))
+        self.assertEqual([method for method, _, _ in session.calls], ["POST", "GET"])
+        text = "\n".join(logs.output)
+        self.assertIn("发送 2 题", text)
+        self.assertIn("有值 2", text)
+        self.assertIn("本次交卷回查", text)
+        self.assertIn("status=2 score=0 totalScore=100", text)
+        self.assertNotIn("97", text)
+        self.assertNotIn("private", text)
+
+    def test_confirmed_attempt_and_retry_have_distinct_redacted_diagnostics(self):
+        rows = []
+
+        def handler(method, url, kwargs):
+            if url.endswith("/teacher/exam/record/list"):
+                return {"code": 200, "rows": rows.copy()}
+            if url.endswith("/teacher/exam/paper"):
+                return paper()
+            if method == "POST":
+                rows.append({"id": "private-id", "status": "2", "score": 0})
+                return {"code": 200, "data": 1}
+            if url.endswith("/teacher/taskExamProblemRecord/examRecordPaperList"):
+                return {"code": 200, "data": [dict(question(), answer="0", stuAnswer="3", isRight=False)]}
+            raise AssertionError(url)
+
+        course = {"id": "info", "_site": "zyk", "courseId": "course", "courseName": "网络"}
+        methods = []
+        with tempfile.TemporaryDirectory() as directory:
+            for step, expected in (("本次", "submitted"), ("历史", "error")):
+                api, session = self.make_api(handler)
+                runner = AnswerRunner(api, self.make_ai(), directory, auto_submit=True, clock_factory=FakeClock,
+                                      memory=MoocAnswerMemory(Path(directory) / "memory.json"))
+                with self.assertLogs(level="INFO") as logs:
+                    report = runner.run_paper(course, {"id": "exam", "name": "测验"}, 3)
+                methods.extend(method for method, _, _ in session.calls)
+                self.assertEqual(report["status"], expected)
+                text = "\n".join(logs.output)
+                self.assertIn(f"资源库{step}作答回读", text)
+                self.assertIn("isRight 对 0，错 1", text)
+                self.assertIn("资源库 · 课程「网络」", text)
+                self.assertNotIn(directory, text)
+                self.assertNotIn("private-id", text)
+                if step == "历史":
+                    self.assertIn("上次本地报告已交卷 1 题", text)
+                    self.assertNotIn("本次交卷回查", text)
+        self.assertEqual(methods.count("POST"), 1)
+
+    def test_multiple_new_attempts_do_not_get_an_arbitrary_grade(self):
+        api, _ = self.make_api(lambda *args: {"code": 200, "rows": [
+            {"id": "one", "status": "2", "score": 95}, {"id": "two", "status": "2", "score": 30}]})
+        api._synthetic_tasks["zyk-new-example"] = "exam"
+        api._pre_submit["zyk-new-example"] = (set(), 0)
+        with self.assertLogs("zyk.exam_api") as logs:
+            self.assertTrue(api.verify_submitted("exam", "zyk-new-example"))
+        text = "\n".join(logs.output)
+        self.assertIn("无法唯一对应", text)
+        self.assertNotIn("score=", text)
 
     def test_snapshot_read_failure_is_error_not_submission_unknown(self):
         calls = 0

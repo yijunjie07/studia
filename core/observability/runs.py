@@ -32,12 +32,14 @@ UNIT_RANK = {"failed": 3, "skipped": 2, "done": 1}  # one name on several units:
 
 
 def trail_add(job: dict, entry: dict) -> None:
-    """Append one line to a running job's trail. Once full, the line just after the opening ones is dropped:
-    the start of a run (what it set out to do) and its latest lines both stay."""
+    """Keep the opening, per-paper evidence from the middle, and at least the latest TRAIL_HEAD lines."""
     trail = job.setdefault("trail", [])
     trail.append(entry)
     if len(trail) > MAX_TRAIL:
-        del trail[TRAIL_HEAD]
+        discard = TRAIL_HEAD
+        while discard < MAX_TRAIL - TRAIL_HEAD and trail[discard].get("paper_diagnostic"):
+            discard += 1
+        del trail[discard]
         job["trail_cut"] = int(job.get("trail_cut") or 0) + 1
 
 
@@ -73,6 +75,8 @@ def normalize_trail(raw: Any) -> list:
         if text:
             trail.append({"t": _number(entry.get("t")), "level": entry.get("level") if entry.get("level") in ("error", "warn") else "",
                           "text": text})
+            if entry.get("paper_diagnostic") == "submission":
+                trail[-1]["paper_diagnostic"] = "submission"
     return trail
 
 

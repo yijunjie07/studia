@@ -437,9 +437,13 @@ function trailRows(run) {
 }
 function runMarkdown(runs) {
   const run = runs?.[0];
-  if (!run?.trail?.length) return "";
+  if (!run?.trail?.length && !run?.previous_submission?.trail?.length) return "";
   const head = [run.username, shortTime(run.started || run.at), run.job_title, STATE_WORD[run.state] || run.state].filter(Boolean).join(" · ");
-  return `\n\n#### 最近一次运行（${head}）\n${trailRows(run).map((l) => `- ${l.time ? `[${l.time}] ` : ""}${l.text}`).join("\n")}`;
+  const lines = (entry) => trailRows(entry).map((l) => `- ${l.time ? `[${l.time}] ` : ""}${l.text}`).join("\n");
+  const previous = run.previous_submission;
+  const history = previous?.trail?.length
+    ? `\n\n#### 上次交卷记录（${shortTime(previous.at)}）\n${lines(previous)}` : "";
+  return `\n\n#### 最近一次运行（${head}）\n${lines(run)}${history}`;
 }
 function replayMarkdown(replay) {
   if (!replay?.papers?.length) return "";
