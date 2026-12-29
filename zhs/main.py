@@ -40,20 +40,74 @@ def _video_key(video):
     return "%s-%s" % (video["lessonId"], video["id"])
 
 
-def _resource_key(item):
+def _ai_status(item):
+    value = item.get("studyStatus")
+    if type(value) in (int, str) and value in (0, 1, "0", "1"):
+        return int(value)
+    return None
+
+
+def _resource_key(point, item):
     detail = item.get("resourcesDetail") or {}
-    return str(detail.get("resourcesUid") or detail.get("resourcesFileId") or item.get("resourcesUid") or "")
+    uid = detail.get("resourcesUid") or detail.get("resourcesFileId") or item.get("resourcesUid")
+    if type(uid) not in (int, str) or not str(uid).strip():
+        return ""
+    return "%s:%s" % (str(point["knowledgeId"]).strip(), str(uid).strip())
+
+
+def _ai_identity(item):
+    detail = item.get("resourcesDetail") or {}
+    # Non-file resources can use null, an empty string or zero for the file ID.
+    return ai_resource_pair(detail, item), str(detail.get("resourcesFileId") or 0).strip()
+
+
+def _ai_resources(client, course_id, class_id, point):
+    items = client.ai_resources(course_id, class_id, point["knowledgeId"])
+    if not isinstance(items, list):
+        raise ZHSError("智慧树智慧课资源目录返回格式异常")
+    resources, seen = [], {}
+    for item in items:
+        detail = item.get("resourcesDetail") if isinstance(item, dict) else None
+        if not isinstance(item, dict) or (detail is not None and not isinstance(detail, dict)):
+            raise ZHSError("智慧树智慧课资源目录返回格式异常")
+        key = _resource_key(point, item)
+        if key:
+            identity = (_ai_status(item), _ai_identity(item))
+            if key in seen:
+                if seen[key] != identity:
+                    raise ZHSError("智慧树智慧课资源信息冲突")
+                continue
+            seen[key] = identity
+        # Keep unidentified resources for the existing per-item error diagnostics.
+        resources.append(item)
+    return resources
+
+
+def _catalog_rows(parent, field):
+    if not isinstance(parent, dict):
+        raise ZHSError("智慧树课程目录返回格式异常")
+    rows = parent.get(field)
+    if rows is None:
+        return []
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ZHSError("智慧树课程目录返回格式异常")
+    return rows
 
 
 def ai_groups(client, row):
     """Knowledge points of an AI course, each with its learning resources."""
     course_id, class_id = row["zhs"]["courseId"], row["zhs"]["classId"]
-    basic = client.ai_course_basic(course_id, class_id) or {}
-    points = [point for theme in basic.get("cakeThemeList") or [] for point in theme.get("knowledgeList") or []]
-    # Each knowledge point is its own slow read; ask for all of them at once.
+    basic = client.ai_course_basic(course_id, class_id)
+    points = {}
+    for theme in _catalog_rows(basic, "cakeThemeList"):
+        for point in _catalog_rows(theme, "knowledgeList"):
+            kid = point.get("knowledgeId")
+            if type(kid) not in (int, str) or not str(kid).strip():
+                raise ZHSError("智慧树智慧课知识点缺少标识")
+            points.setdefault(str(kid).strip(), point)
     with ThreadPoolExecutor(INTERACTIVE_WORKERS) as pool:
-        resources = list(pool.map(lambda point: client.ai_resources(course_id, class_id, point["knowledgeId"]) or [], points))
-    return list(zip(points, resources))
+        resources = pool.map(lambda point: _ai_resources(client, course_id, class_id, point), points.values())
+        return list(zip(points.values(), resources))
 
 
 def shared_context(client, row, log):
@@ -80,7 +134,7 @@ def shared_context(client, row, log):
     client.shared_last_video(recruit_id)
 
     for video in videos:
-        watch, played = ZHSHandler._shared_state(states, video)
+        watch, played = ZHSHandler._shared_state(states, video, initial=True)
         video["watchState"] = watch
         video["studyTotalTime"] = played
     ctx = {
@@ -173,11 +227,14 @@ def course_units(client, row):
             for item in items:
                 detail = item.get("resourcesDetail") or {}
                 rule = resolve_zhs_ai_rule(detail, item)
+                key = _resource_key(point, item)
+                if not key:
+                    raise ZHSError("智慧树智慧课资源缺少标识")
                 units.append({
-                    "id": _resource_key(item),
+                    "id": key,
                     "name": detail.get("resourcesName") or item.get("resourcesName") or "资源",
                     "kind": rule.unit_kind,
-                    "state": "done" if _to_int(item.get("studyStatus")) == 1 else
+                    "state": "done" if _ai_status(item) == 1 else
                              "skipped" if rule.action == "unsupported" else "queued",
                 })
             chapters.append({"name": point.get("knowledgeName") or point.get("name") or "知识点", "units": units})
@@ -185,11 +242,15 @@ def course_units(client, row):
     prepared = shared_context(client, row, Logger(__name__).get_log())
     chapters = {}
     for video in prepared[1] if prepared else ():
-        chapters.setdefault(video["chapter"], []).append({
-            "id": _video_key(video), "name": video["name"], "kind": "video", "minutes": round(_nonneg_int(video["videoSec"]) / 60),
+        cid = video.get("chapterId")
+        chapter_key = ("id", str(cid)) if cid is not None and cid != "" else ("name", video["chapter"])
+        unit_id = _video_key(video)
+        chapter = chapters.setdefault(chapter_key, {"name": video["chapter"], "units": []})
+        chapter["units"].append({
+            "id": unit_id, "name": video["name"], "kind": "video", "minutes": round(_nonneg_int(video["videoSec"]) / 60),
             "state": "done" if video["watchState"] == 1 else "queued",
         })
-    return [{"name": name, "units": units} for name, units in chapters.items()]
+    return list(chapters.values())
 
 
 class ZHSHandler:
@@ -291,7 +352,7 @@ class ZHSHandler:
         self.log.info("%s：共 %d 个视频（已完成 %d）", course, len(videos), done)
         total = len(videos)
         success = skipped = failed = 0
-        failed_keys = set()
+        attempted = set()
         self.progress.resources(f"{course} · 读取资源 · 成功 0 · 跳过 0 · 失败 0", 0, total)
         for video in videos:
             if self.cancel_event.is_set():
@@ -305,12 +366,11 @@ class ZHSHandler:
                 try:
                     self.play_shared(ctx, video)
                     success += 1
-                    self.progress.unit(key, name, "done")
+                    attempted.add(key)
                 except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt):
                     raise
                 except Exception as error:
                     failed += 1
-                    failed_keys.add(key)
                     self.progress.unit(key, name, "failed")
                     self.log.error(
                         "智慧树 · %s · %s（lessonId=%s, videoId=%s）：学习失败：%s",
@@ -339,9 +399,13 @@ class ZHSHandler:
         states = self.client.shared_study_info(lesson_ids, video_ids, recruit_id) or {}
         ready = 0
         for video in videos:
-            if self._shared_state(states, video)[0] == 1:
+            watch, _ = self._shared_state(states, video)
+            key = _video_key(video)
+            if key in attempted:
+                self.progress.unit(key, video["name"], "done" if watch == 1 else "failed")
+            if watch == 1:
                 ready += 1
-            elif _video_key(video) not in failed_keys:
+            elif watch == 0 and key in attempted:
                 self._record_finding(
                     "unverified_unit",
                     name=video["name"],
@@ -401,41 +465,59 @@ class ZHSHandler:
 
     @staticmethod
     def _shared_videos(data):
-        videos = []
-        for chapter in data.get("videoChapterDtos") or []:
-            for lesson in chapter.get("videoLessons") or []:
-                smalls = lesson.get("videoSmallLessons") or []
-                if not smalls and lesson.get("videoId"):
-                    videos.append({
-                        "videoId": lesson.get("videoId"),
-                        "id": 0,
-                        "name": lesson.get("name") or "未命名视频",
-                        "lessonId": lesson.get("id"),
-                        "chapterId": chapter.get("id"),
-                        "chapter": chapter.get("name") or "未命名章节",
-                        "videoSec": lesson.get("videoSec"),
-                    })
+        videos, seen = [], {}
+        for chapter in _catalog_rows(data, "videoChapterDtos"):
+            for lesson in _catalog_rows(chapter, "videoLessons"):
+                smalls = _catalog_rows(lesson, "videoSmallLessons")
+                if not smalls and not lesson.get("videoId"):
                     continue
-                for small in smalls:
+                for entry in smalls or [lesson]:
+                    small_id = 0
+                    if smalls:
+                        raw_id = entry.get("id")
+                        if type(raw_id) not in (str, int) or not str(raw_id).isdecimal() or int(raw_id) < 1:
+                            raise ZHSError("智慧树共享课小节编号异常")
+                        small_id = int(raw_id)
+                    lesson_id = entry.get("lessonId") if smalls else None
+                    lesson_id = lesson_id or lesson.get("id")
+                    video_id = entry.get("videoId")
+                    if not lesson_id or not video_id:
+                        raise ZHSError("智慧树共享课视频缺少标识")
+                    # The two server watch tables use different identities.
+                    key = ("lv", small_id) if smalls else ("lesson", str(lesson_id))
+                    identity = (str(lesson_id), str(video_id), str(chapter.get("id")))
+                    if key in seen:
+                        if seen[key] != identity:
+                            raise ZHSError("智慧树共享课视频标识冲突")
+                        continue
+                    seen[key] = identity
                     videos.append({
-                        "videoId": small.get("videoId"),
-                        "id": small.get("id") or 0,
-                        "name": small.get("name") or lesson.get("name") or "未命名视频",
-                        "lessonId": small.get("lessonId") or lesson.get("id"),
+                        "videoId": video_id,
+                        "id": small_id,
+                        "name": entry.get("name") or lesson.get("name") or "未命名视频",
+                        "lessonId": lesson_id,
                         "chapterId": chapter.get("id"),
                         "chapter": chapter.get("name") or "未命名章节",
-                        "videoSec": small.get("videoSec"),
+                        "videoSec": entry.get("videoSec"),
                     })
         return videos
 
     @staticmethod
-    def _shared_state(states, video):
-        if video["id"] > 0:
-            item = (states.get("lv") or {}).get(str(video["id"])) or {}
-        else:
-            item = (states.get("lesson") or {}).get(str(video["lessonId"])) or {}
+    def _shared_state(states, video, *, initial=False):
+        small_id = _to_int(video.get("id"))
+        source = "lv" if small_id > 0 else "lesson"
+        key = str(small_id if small_id > 0 else video.get("lessonId"))
+        table = states.get(source, {}) if isinstance(states, dict) else None
+        item = table.get(key, {}) if isinstance(table, dict) else None
+        if not isinstance(item, dict):
+            if initial:
+                raise ZHSError("智慧树共享课进度格式异常")
+            return None, 0
         watch = item.get("watchState")
-        if watch not in (0, 1):
+        if type(watch) is not int or watch not in (0, 1):
+            # A new video may lack a record altogether. An explicit invalid state is ambiguous.
+            if initial and "watchState" in item:
+                raise ZHSError("智慧树共享课视频完成状态异常")
             watch = None
         return watch, _nonneg_int(item.get("studyTotalTime"))
 
@@ -707,14 +789,15 @@ class ZHSHandler:
                     },
                 )
             return "skipped"
-        done = sum(1 for _, items in groups for item in items
-                   if _to_int(item.get("studyStatus")) == 1)
+        statuses = [_ai_status(item) for _, items in groups for item in items]
+        if None in statuses:
+            raise ZHSError("智慧树智慧课资源完成状态异常")
+        done = statuses.count(1)
         self.log.info("%s：共 %d 项资源（已完成 %d）", course, total, done)
 
         self.progress.resources(f"{course} · 读取资源 · 成功 0 · 跳过 0 · 失败 0", 0, total)
         success = skipped = failed = 0
-        failed_keys = set()
-        skipped_keys = set()
+        attempted = set()
         # Instant resources first so visible progress is not stuck behind long videos.
         ordered = sorted(
             ((point, item) for point, items in groups for item in items),
@@ -726,14 +809,13 @@ class ZHSHandler:
             detail = item.get("resourcesDetail") or {}
             name = detail.get("resourcesName") or item.get("resourcesName") or "资源"
             self.progress.detail(f"{course} · {name}")
-            key = _resource_key(item)
+            key = _resource_key(point, item)
             rule = resolve_zhs_ai_rule(detail, item)
             rt, rdt = ai_resource_pair(detail, item)
-            if _to_int(item.get("studyStatus")) == 1:
+            if _ai_status(item) == 1:
                 skipped += 1
             elif rule.action == "unsupported":
                 skipped += 1
-                skipped_keys.add(key)
                 self.progress.unit(key, name, "skipped")
                 meta = dict(item, **detail) if isinstance(detail, dict) else dict(item)
                 type_label = "%s/%s" % (rt, rdt)
@@ -754,6 +836,8 @@ class ZHSHandler:
                 self.progress.unit(key, name, "running")
                 self.sleep(self.rng.uniform(0.2, 2))
                 try:
+                    if not key:
+                        raise ZHSError("智慧树智慧课资源缺少标识")
                     if rule.action == "play_video":
                         self.play_ai(
                             course_id, class_id, point["knowledgeId"],
@@ -767,12 +851,11 @@ class ZHSHandler:
                         )
                         self.log.info("%s · 已完成：%s", course, name)
                     success += 1
-                    self.progress.unit(key, name, "done")
+                    attempted.add(key)
                 except (CaptchaRequired, StudyTimeLimit, AuthenticationExpired, KeyboardInterrupt):
                     raise
                 except Exception as error:
                     failed += 1
-                    failed_keys.add(key)
                     self.progress.unit(key, name, "failed")
                     meta = dict(item, **detail) if isinstance(detail, dict) else dict(item)
                     type_label = "%s/%s" % (rt, rdt)
@@ -798,16 +881,24 @@ class ZHSHandler:
             )
 
         ready = 0
-        all_total = 0
-        for point, _ in groups:
-            items = self.client.ai_resources(course_id, class_id, point["knowledgeId"]) or []
-            all_total += len(items)
-            for item in items:
-                if _to_int(item.get("studyStatus")) == 1:
+        consistent = True
+        for point, original in groups:
+            latest = _ai_resources(self.client, course_id, class_id, point)
+            by_key = {_resource_key(point, item): item for item in latest}
+            expected = {_resource_key(point, item) for item in original}
+            if "" in expected or expected != by_key.keys():
+                consistent = False
+                self.log.warning("%s：知识点 %s 回查目录与初读不一致", course, point["knowledgeId"])
+            for previous in original:
+                key = _resource_key(point, previous)
+                item = by_key.get(key, {})
+                status = _ai_status(item) if _ai_identity(item) == _ai_identity(previous) else None
+                if key in attempted:
+                    name = (previous.get("resourcesDetail") or {}).get("resourcesName") or previous.get("resourcesName")
+                    self.progress.unit(key, name or "资源", "done" if status == 1 else "failed")
+                if status == 1:
                     ready += 1
-                    continue
-                key = _resource_key(item)
-                if key in failed_keys or key in skipped_keys:
+                if status != 0 or key not in attempted:
                     continue
                 detail = item.get("resourcesDetail") or {}
                 item_name = detail.get("resourcesName") or item.get("resourcesName") or "资源"
@@ -829,8 +920,8 @@ class ZHSHandler:
                     reason_key="resource:%s" % type_label,
                     evidence=self._ai_resource_evidence(meta, rt, type_label, item_name),
                 )
-        self.log.info("%s：服务端确认 %d/%d 项资源已完成", course, ready, all_total)
-        return "success" if ready == all_total and not failed else "error"
+        self.log.info("%s：服务端确认 %d/%d 项资源已完成", course, ready, total)
+        return "success" if consistent and ready == total and not failed else "error"
 
     @staticmethod
     def _ai_resource_evidence(meta, rt, type_label, title):

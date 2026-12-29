@@ -1,7 +1,8 @@
+import json
 import unittest
 from pathlib import Path
 
-from cx.decode import decode_cards, decode_chapters, decode_course_list
+from cx.decode import decode_cards, decode_cards_page, decode_chapters, decode_course_list
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "cx"
@@ -76,6 +77,50 @@ class DecodeCoursesTest(unittest.TestCase):
     def test_only_explicit_empty_markers_mean_empty_lists(self):
         self.assertEqual(decode_course_list("<div>暂无课程</div>"), [])
         self.assertEqual(decode_chapters("<div>暂无章节</div>"), [])
+
+    def test_cards_check_class_and_course_identity_when_given(self):
+        text = 'mArg={"defaults":{"knowledgeid":"8001","clazzid":202,"courseId":101},"attachments":[]} '
+        defaults, cards, _, rendered = decode_cards_page(
+            text, knowledge_id="8001", clazz_id="202", course_id="101")
+        self.assertTrue(rendered)
+        self.assertEqual(cards, [])
+        self.assertEqual(defaults["clazzid"], 202)
+
+        # Missing class/course fields stay compatible.
+        decode_cards_page('mArg={"defaults":{"knowledgeid":"8001"},"attachments":[]};',
+                          knowledge_id="8001", clazz_id="202", course_id="101")
+
+        bad_pages = (
+            {"clazzId": "202", "clazzid": "203"},
+            {"courseId": 101, "courseid": 102},
+            {"clazzid": "999"},
+            {"classId": "999"},
+            {"classid": "999", "clazzId": "202"},
+            {"courseid": "999"},
+        )
+        for fields in bad_pages:
+            with self.subTest(fields=fields):
+                payload = {"defaults": dict(fields, knowledgeid="8001"), "attachments": []}
+                page = "mArg=" + json.dumps(payload) + ";"
+                with self.assertRaises(ValueError):
+                    decode_cards_page(page, knowledge_id="8001", clazz_id="202", course_id="101")
+
+        # Fixture fields (courseid/clazzId) match the requested enrollment.
+        decode_cards_page(fixture("cards.html"), knowledge_id="8001", clazz_id=202, course_id="101")
+
+    def test_card_count_uses_largest_valid_hidden_hint(self):
+        text = ('<input id="cardCount" value="1"><input name="cardcount" value="5">'
+                '<input name="cardCount" value="99999">mArg={"defaults":{}};')
+        self.assertEqual(decode_cards_page(text)[2], 5)
+
+    def test_card_count_uses_largest_count_across_multiple_margs(self):
+        text = (
+            'mArg={"defaults":{"knowledgeid":"8001","cardcount":1},"attachments":[]};'
+            'mArg={"defaults":{"knowledgeid":"8001","cardCount":4},"attachments":[]};'
+        )
+        _, _, count, rendered = decode_cards_page(text, knowledge_id="8001")
+        self.assertTrue(rendered)
+        self.assertEqual(count, 4)
 
     def test_jobless_cards_of_the_same_type_keep_their_page_positions(self):
         text = '''mArg={"defaults":{"knowledgeid":"8001"},"attachments":[

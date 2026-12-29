@@ -5,8 +5,8 @@ from unittest.mock import patch
 
 from core.auth import AuthenticationExpired
 from core.reporting import ProgressEvent
-from zhs.api import CaptchaRequired, StudyTimeLimit, ZHSApiError
-from zhs.main import ZHSHandler, course_units
+from zhs.api import CaptchaRequired, StudyTimeLimit, ZHSApiError, ZHSError
+from zhs.main import ZHSHandler, ai_groups, course_units
 
 EV_KEY = "zzpttjd"
 
@@ -454,6 +454,70 @@ class RetryTest(unittest.TestCase):
 
 
 class AiStudyTest(unittest.TestCase):
+    def test_missing_or_replaced_resources_on_reread_do_not_confirm_success(self):
+        original = {"studyStatus": 0, "resourcesDetail": {"resourcesUid": "a", "resourcesType": 3,
+                                                          "resourcesDistributeType": 1, "resourcesName": "甲"}}
+        other = dict(original, studyStatus=1, resourcesDetail=dict(original["resourcesDetail"], resourcesUid="b"))
+        for latest in ([], [other], [dict(original, studyStatus=True)], [dict(original, studyStatus=1.5)]):
+            with self.subTest(latest=latest):
+                client = FakeClient()
+                client.basic = self.course()
+                client.ai_resources_queue = {1: [[original], latest]}
+                events = []
+                handler = run(client, [ai_row()], events)
+                self.assertEqual([e.status for e in events if e.kind == "result"], ["error"])
+                self.assertEqual(len(client.args_of("ai_complete")), 1)
+                self.assertNotIn("unverified_unit", [f["code"] for f in handler.findings])
+
+    def test_same_resource_uid_with_replaced_file_does_not_confirm_the_original(self):
+        client = FakeClient()
+        client.basic = self.course()
+        item = {"studyStatus": 1, "resourcesDetail": {"resourcesUid": "u", "resourcesFileId": 123}}
+        replacement = dict(item, resourcesDetail=dict(item["resourcesDetail"], resourcesFileId=124))
+        client.ai_resources_queue = {1: [[item], [replacement]]}
+        events = []
+        handler = run(client, [ai_row()], events)
+        self.assertEqual([e.status for e in events if e.kind == "result"], ["error"])
+        self.assertEqual(handler.findings, [])
+
+    def test_ambiguous_initial_status_does_not_start_work(self):
+        for status in (True, False, 1.5, None, "unknown"):
+            with self.subTest(status=status):
+                client = FakeClient()
+                client.basic = self.course()
+                item = {"studyStatus": status, "resourcesDetail": {"resourcesUid": "u"}}
+                client.ai_resources_queue = {1: [[item]]}
+                events = []
+                handler = run(client, [ai_row()], events)
+                self.assertEqual(client.args_of("ai_complete"), [])
+                self.assertEqual([e.status for e in events if e.kind == "result"], ["error"])
+                self.assertEqual(handler.findings, [])
+
+    def test_only_attempted_point_gets_a_failed_mark_and_finding(self):
+        client = FakeClient()
+        client.basic = {"cakeThemeList": [{"knowledgeList": [{"knowledgeId": 1}, {"knowledgeId": 2}]}]}
+        item = {"studyStatus": "0", "resourcesDetail": {"resourcesUid": "same"}}
+        client.ai_resources_queue = {1: [[dict(item, studyStatus="1")], [item]], 2: [[item], [item]]}
+        ids = [c["units"][0]["id"] for c in course_units(client, ai_row())]
+        client.ai_resources_queue = {1: [[dict(item, studyStatus="1")], [item]], 2: [[item], [item]]}
+        events = []
+        handler = run(client, [ai_row()], events)
+        self.assertEqual([(e.key, e.status) for e in events if e.kind == "unit"],
+                         [(ids[1], "running"), (ids[1], "failed")])
+        self.assertEqual([f["code"] for f in handler.findings], ["unverified_unit"])
+
+    def test_new_resource_discovered_only_on_reread_is_not_reported_as_attempted(self):
+        client = FakeClient()
+        client.basic = self.course()
+        item = {"studyStatus": 1, "resourcesDetail": {"resourcesUid": "a", "resourcesType": 3,
+                                                      "resourcesDistributeType": 1}}
+        new = dict(item, studyStatus=0, resourcesDetail=dict(item["resourcesDetail"], resourcesUid="b"))
+        client.ai_resources_queue = {1: [[item], [item, new]]}
+        events = []
+        handler = run(client, [ai_row()], events)
+        self.assertEqual([e.status for e in events if e.kind == "result"], ["error"])
+        self.assertEqual(handler.findings, [])
+
     def course(self):
         return {"cakeThemeList": [{"knowledgeList": [{"knowledgeId": 1, "knowledgeName": "k"}]}]}
 
@@ -633,6 +697,159 @@ class StudyEvidenceTest(unittest.TestCase):
         self.assertEqual(uf["reason_key"], "course:flipped")
         self.assertEqual(uf["evidence"]["stage"], "study_unit")
         self.assertEqual(uf["evidence"]["snapshot"]["zhs"]["token"], "[hidden]")
+
+
+class CatalogReadTest(unittest.TestCase):
+    def test_invalid_small_lesson_id_cannot_inherit_parent_completion(self):
+        for bad in (None, True, -1, 0, "0", "invalid", 1.5):
+            with self.subTest(bad=bad), self.assertRaises(ZHSError):
+                data = two_video_course()
+                data["videoChapterDtos"][0]["videoLessons"][1]["videoSmallLessons"][0]["id"] = bad
+                ZHSHandler._shared_videos(data)
+
+    def test_invalid_initial_watch_state_cannot_trigger_replay(self):
+        client = FakeClient()
+        client.videos = two_video_course()
+        client.lesson = {"100": {"watchState": 1}}
+        client.lv = {"11": {"watchState": True}}
+        events = []
+        handler = run(client, [shared_row()], events)
+        self.assertEqual(client.args_of("shared_prelearning"), [])
+        self.assertEqual([e.status for e in events if e.kind == "result"], ["error"])
+        self.assertEqual(handler.findings, [])
+
+    def test_shared_missing_reread_is_not_reported_as_a_refused_update(self):
+        client = FakeClient()
+        client.videos = two_video_course()
+        client.study_info_queue = [
+            {"lv": {"11": {"watchState": 1}}, "lesson": {"100": {"watchState": 1}}}, {}
+        ]
+        events = []
+        handler = run(client, [shared_row()], events)
+        self.assertEqual([e.status for e in events if e.kind == "result"], ["error"])
+        self.assertEqual(handler.findings, [])
+
+    def test_inconsistent_video_identity_cannot_share_one_watch_record(self):
+        data = two_video_course()
+        smalls = data["videoChapterDtos"][0]["videoLessons"][1]["videoSmallLessons"]
+        smalls.append(dict(smalls[0], videoId=999))
+        with self.assertRaises(ZHSError):
+            ZHSHandler._shared_videos(data)
+
+    def test_invalid_empty_payload_is_not_an_empty_catalog(self):
+        client = FakeClient()
+        client.basic = []
+        with self.assertRaises(ZHSError):
+            ai_groups(client, ai_row())
+        client.basic = {"cakeThemeList": [{"knowledgeList": [{"knowledgeId": 1}]}]}
+        client.ai_resources_queue = {1: [{}]}
+        with self.assertRaises(ZHSError):
+            ai_groups(client, ai_row())
+
+    def test_conflicting_resource_status_blocks_a_partial_catalog(self):
+        client = FakeClient()
+        client.basic = {"cakeThemeList": [{"knowledgeList": [{"knowledgeId": 1}]}]}
+        item = {"studyStatus": 1, "resourcesDetail": {"resourcesUid": 88}}
+        client.ai_resources_queue = {1: [[item, dict(item, studyStatus=0)]]}
+        with self.assertRaises(ZHSError):
+            ai_groups(client, ai_row())
+
+    def test_ai_dedupes_points_and_local_resources_but_keeps_cross_point_files(self):
+        client = FakeClient()
+        client.basic = {"cakeThemeList": [
+            {"knowledgeList": [
+                {"knowledgeId": 1, "knowledgeName": "K1"},
+                {"knowledgeId": 1, "knowledgeName": "K1"},
+            ]},
+            {"knowledgeList": [{"knowledgeId": 2, "knowledgeName": "K2"}]},
+        ]}
+        shared_video = {"studyStatus": 0, "resourcesDetail": {
+            "resourcesType": 1, "resourcesDistributeType": 3,
+            "resourcesFileId": "f-shared", "resourcesName": "same file"}}
+        doc = {"studyStatus": 1, "resourcesDetail": {
+            "resourcesType": 3, "resourcesDistributeType": 1,
+            "resourcesUid": "u1", "resourcesName": "doc"}}
+        client.ai_resources_queue = {
+            1: [[doc, dict(doc), shared_video]],
+            2: [[shared_video]],
+        }
+        chapters = course_units(client, ai_row())
+        self.assertCountEqual([call["knowledge_id"] for call in client.args_of("ai_resources")], [1, 2])
+        self.assertEqual(len(chapters), 2)
+        self.assertEqual([u["name"] for u in chapters[0]["units"]], ["doc", "same file"])
+        self.assertEqual([u["name"] for u in chapters[1]["units"]], ["same file"])
+        self.assertEqual(len({u["id"] for chapter in chapters for u in chapter["units"]}), 3)
+
+    def test_ai_status_must_not_be_truthy_bool_and_broken_catalog_raises(self):
+        client = FakeClient()
+        client.basic = {"cakeThemeList": [{"knowledgeList": [{"knowledgeId": 1, "knowledgeName": "K"}]}]}
+        item = {"studyStatus": True, "resourcesDetail": {
+            "resourcesType": 3, "resourcesDistributeType": 1,
+            "resourcesUid": "u1", "resourcesName": "doc"}}
+        client.ai_resources_queue = {1: [[item]]}
+        self.assertEqual(course_units(client, ai_row())[0]["units"][0]["state"], "queued")
+
+        client.basic = {"cakeThemeList": [{"knowledgeList": [{"knowledgeName": "no id"}]}]}
+        with self.assertRaises(ZHSError):
+            ai_groups(client, ai_row())
+        client.basic = {"cakeThemeList": "broken"}
+        with self.assertRaises(ZHSError):
+            ai_groups(client, ai_row())
+
+    def test_shared_same_name_chapters_separate_and_duplicates_removed(self):
+        data = {
+            "videoChapterDtos": [
+                {"id": 7, "name": "同名章", "videoLessons": [
+                    {"id": 100, "name": "v1", "videoId": 555, "videoSec": 60,
+                     "videoSmallLessons": []},
+                    {"id": 100, "name": "v1", "videoId": 555, "videoSec": 60,
+                     "videoSmallLessons": []},
+                ]},
+                {"id": 8, "name": "同名章", "videoLessons": [
+                    {"id": 200, "name": "v2", "videoId": 666, "videoSec": 60,
+                     "videoSmallLessons": [
+                         {"id": "11", "lessonId": 200, "videoId": 777, "name": "s1", "videoSec": 30},
+                     ]},
+                ]},
+            ],
+        }
+        videos = ZHSHandler._shared_videos(data)
+        self.assertEqual(len(videos), 2)
+
+        client = FakeClient()
+        client.videos = dict(data, courseId=9)
+        client.lesson = {"100": {"watchState": 0, "studyTotalTime": 0}}
+        client.lv = {"11": {"watchState": 1, "studyTotalTime": 30}}
+        chapters = course_units(client, shared_row())
+        self.assertEqual([c["name"] for c in chapters], ["同名章", "同名章"])
+        self.assertEqual([len(c["units"]) for c in chapters], [1, 1])
+        self.assertEqual(chapters[1]["units"][0]["state"], "done")
+        study_info = client.args_of("shared_study_info")[0]
+        self.assertNotIn(0, study_info["video_ids"])
+        self.assertNotIn("0", study_info["video_ids"])
+
+    def test_shared_state_string_id_and_strict_watch_state(self):
+        self.assertEqual(ZHSHandler._shared_state(
+            {"lv": {"11": {"watchState": 1, "studyTotalTime": 12}}},
+            {"id": "11", "lessonId": 100},
+        ), (1, 12))
+        watch, _ = ZHSHandler._shared_state(
+            {"lv": {"11": {"watchState": True, "studyTotalTime": 999}}},
+            {"id": "11", "lessonId": 100},
+        )
+        self.assertIsNone(watch)
+        watch, _ = ZHSHandler._shared_state(
+            {"lesson": {"100": {"studyTotalTime": 999}}},
+            {"id": 0, "lessonId": 100},
+        )
+        self.assertIsNone(watch)
+        self.assertEqual(ZHSHandler._shared_state(
+            {"lv": []}, {"id": "11", "lessonId": 100},
+        ), (None, 0))
+
+    def test_shared_broken_catalog_raises_instead_of_returning_partial(self):
+        with self.assertRaises(ZHSError):
+            ZHSHandler._shared_videos({"videoChapterDtos": [{"id": 1, "videoLessons": "bad"}]})
 
 
 if __name__ == "__main__":

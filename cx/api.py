@@ -457,9 +457,8 @@ class CxApi(BaseAPIClient):
     def cards_for(self, course, chapter):
         defaults, cards = {}, []
         seen = set()
-        known_count = parse_card_count(chapter.get("cardcount"))
-        if known_count is None:
-            known_count = parse_card_count(chapter.get("cardCount"))
+        hints = (parse_card_count(chapter.get(key)) for key in ("cardcount", "cardCount"))
+        known_count = max((hint for hint in hints if hint is not None), default=None)
         for page in range(7):
             if known_count is not None and page >= max(1, known_count):
                 break
@@ -470,7 +469,9 @@ class CxApi(BaseAPIClient):
             }
             page_defaults, page_cards, page_count, rendered = self._read(
                 "GET", VISIT + "/mooc-ans/knowledge/cards",
-                lambda text: decode_cards_page(text, knowledge_id=chapter["id"]), "章节任务卡片", params=params,
+                lambda text: decode_cards_page(text, knowledge_id=chapter["id"],
+                                               clazz_id=course["clazzId"], course_id=course["courseId"]),
+                "章节任务卡片", params=params,
             )
             if not rendered:
                 if known_count is not None and known_count > 1 and page < known_count:

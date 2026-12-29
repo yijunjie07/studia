@@ -5,29 +5,19 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List
 
 from core.api_client import RequestRateLimited
-from core.auth import AuthenticationExpired
+from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.concurrency import INTERACTIVE_WORKERS, validate_workers
+from core.icve_catalog import paged_course_rows
 from core.issue_check import make_finding
 from core.log import Logger, summarize_fields
 from core.observability.redact import snapshot
 from core.reporting import Reporter
-from core.study import check_study_response, run_resources
+from core.study import check_study_response, first_resource, run_resources
 from core.util import get_mp3_duration, parse_duration
 from zyk.api import ZykApi
 from zyk.rules import compute_study_total, is_node_completed, resolve_zyk_rule
 
 _zyk_logger = Logger(__name__).get_log()
-
-
-def _leaves(nodes):
-    for node in nodes or ():
-        if not isinstance(node, dict):
-            continue
-        children = node.get("children")
-        if children:
-            yield from _leaves(children)
-        else:
-            yield node
 
 
 def _course_ids(course: Dict[str, Any]):
@@ -36,38 +26,60 @@ def _course_ids(course: Dict[str, Any]):
     return info_id, course_id
 
 
-def _expand_children(client: ZykApi, info_id: str, parent_id: str, level: int) -> List[Dict[str, Any]]:
-    items = client.study_list(info_id, parent_id, level=level)
-    result: List[Dict[str, Any]] = []
-    for item in items or ():
-        if not isinstance(item, dict):
-            continue
-        ftype = item.get("fileType") or ""
-        if item.get("children"):
-            result.extend(_leaves(item["children"]))
-        elif ftype in ("子节点", "章节"):
-            result.extend(_expand_children(client, info_id, str(item.get("id") or ""), 2))
-        elif ftype == "文件夹":
-            result.extend(_expand_children(client, info_id, str(item.get("id") or ""), 3))
-        else:
-            result.append(item)
-    return result
+_CONTAINER_TYPES = ("子节点", "章节", "文件夹")
+_MAX_TREE_DEPTH = 10
+
+
+def _module_leaves(client, info_id, module):
+    expanded = set()
+    leaves = []
+
+    def visit(node, path):
+        raw_id = node.get("id") if isinstance(node, dict) else None
+        if type(raw_id) not in (str, int) or not str(raw_id).strip():
+            raise PlatformUnavailable("资源库目录节点缺少有效编号")
+        key = str(raw_id).strip()
+        if key in path:
+            raise PlatformUnavailable("资源库目录存在循环引用")
+        children = node.get("children")
+        if children is not None and not isinstance(children, list):
+            raise PlatformUnavailable("资源库子目录格式异常")
+        kind = node.get("fileType")
+        flag = node.get("isLeaf")
+        folder = flag in (0, "0") or (flag not in (1, "1") and kind in _CONTAINER_TYPES)
+        if path and not children and not folder:
+            leaves.append(node)
+            return
+        if key in expanded:
+            return
+        if len(path) >= _MAX_TREE_DEPTH:
+            raise PlatformUnavailable("资源库目录层级过深，无法完整读取")
+        expanded.add(key)
+        if not children:
+            level = 1 if not path else 3 if kind == "文件夹" else 2
+            children = client.study_list(info_id, key, level=level)
+            if not isinstance(children, list):
+                raise PlatformUnavailable("资源库子目录格式异常")
+        child_path = path | {key}
+        for child in children:
+            visit(child, child_path)
+
+    visit(module, set())
+    # A repeated directory reference may omit both its children and its type.
+    return [node for node in leaves if str(node["id"]).strip() not in expanded]
 
 
 def _load_chapters(client: ZykApi, info_id: str, course_id: str = "") -> List[tuple]:
     modules = client.study_module_list(info_id)
-    if not modules:
-        return []
+    if not isinstance(modules, list) or not all(isinstance(m, dict) for m in modules):
+        raise PlatformUnavailable("资源库课程模块格式异常")
     top_modules = [m for m in modules if m.get("parentId") in (0, "0", "", None)] or modules
-
+    # Deduplicate in module order, independent of which parallel read finishes first.
+    seen = set()
     with ThreadPoolExecutor(INTERACTIVE_WORKERS) as pool:
-        def fetch(mod):
-            if mod.get("children"):
-                return list(_leaves(mod["children"]))
-            return _expand_children(client, info_id, str(mod.get("id") or ""), 1)
-
-        cells_list = list(pool.map(fetch, top_modules))
-    return list(zip(top_modules, cells_list))
+        cells = pool.map(lambda mod: _module_leaves(client, info_id, mod), top_modules)
+        return [(mod, [node for node in nodes if first_resource(node, seen)])
+                for mod, nodes in zip(top_modules, cells)]
 
 
 def course_units(client: ZykApi, course: Dict[str, Any]):
@@ -79,7 +91,7 @@ def course_units(client: ZykApi, course: Dict[str, Any]):
     chapters = []
     for chapter, chapter_cells in chapter_pairs:
         units = []
-        for node in _leaves(chapter_cells):
+        for node in chapter_cells:
             file_type = node.get("fileType") or ""
             rule = resolve_zyk_rule(file_type)
             if rule.action == "answered":
@@ -142,8 +154,7 @@ class ZykHandler:
     def start_courses(self) -> None:
         try:
             if self.course_rows is None:
-                courses = self.client.my_course_list(page_size=9999)
-                course_rows = courses.get("rows", []) if isinstance(courses, dict) else []
+                course_rows = paged_course_rows(self.client, "zyk")
             else:
                 course_rows = self.course_rows
             if not course_rows:
@@ -184,7 +195,7 @@ class ZykHandler:
         def resources():
             for chapter, chapter_cells in chapter_pairs:
                 parent_id = str(chapter.get("id") or "")
-                for node in _leaves(chapter_cells):
+                for node in chapter_cells:
                     yield node, str(node.get("parentId") or parent_id), info_id, course_id
 
         run_resources(self, resources(), course_name)

@@ -131,12 +131,21 @@ class Courses:
     def __init__(self, app):
         self.app = app
 
+    @staticmethod
+    def _check_client(platform, client):
+        if platform.client is not client:
+            raise HttpError(409, "登录已更新，请刷新列表")
+
     def list(self, pid):
         platform = self.app.platform(pid)
-        client = self.app.client(platform)
+        with self.app.lock:
+            client = self.app.client(platform)
+            platform.list_sequence += 1
+            sequence = platform.list_sequence
         try:
             result = client.my_course_list() if pid in ("zhs", "cx") else client.my_course_list(page_size=9999, strict=True)
         except AuthenticationExpired:
+            self._check_client(platform, client)
             raise self.app.expire(platform)
         except CxCaptchaRequired as exc:
             raise HttpError(409, str(exc))
@@ -144,22 +153,25 @@ class Courses:
         if not isinstance(rows, list):
             raise PlatformUnavailable("课程列表读取失败，请稍后重试")
         with self.app.lock:
-            if platform.client is not client:
-                raise HttpError(409, "登录已更新，请刷新列表")
-            rows = identify_courses(platform, rows)
+            self._check_client(platform, client)
+            # A late list must not register old classes and change current course links.
+            rows = identify_courses(platform, rows) if sequence > platform.list_applied else []
         shares = self._score_shares(platform, client, rows)
-        if pid == "cx":  # the progress last worked out from the course's task points (units below)
-            with platform.cache_lock:
-                for row in rows:
-                    known = platform.cache.get(("progress", _course_id(pid, row)))
-                    if row.get("studySpeed") is None and known and time.time() - known[0] < CACHE_TTL:
-                        row["studySpeed"] = known[1]
-        unread = result.get("unread") or [] if isinstance(result, dict) else []
-        with self.app.lock:
-            if platform.client is not client:
-                raise HttpError(409, "登录已更新，请刷新列表")
-            platform.rows = rows
-            platform.unread = unread
+        with self.app.lock, platform.cache_lock:
+            self._check_client(platform, client)
+            if sequence > platform.list_applied:
+                if pid == "cx":
+                    for row in rows:
+                        known = platform.cache.get(("progress", _course_id(pid, row)))
+                        if row.get("studySpeed") is None and known and time.time() - known[0] < CACHE_TTL:
+                            row["studySpeed"] = known[1]
+                platform.list_applied = sequence
+                platform.rows = rows
+                platform.unread = (result.get("unread") or []) if isinstance(result, dict) else []
+            else:
+                rows = platform.rows
+                shares = {cid: value for (kind, cid), (_, value) in platform.cache.items() if kind == "shares"}
+            unread = platform.unread
         courses = [_course(pid, row, shares.get(_course_id(pid, row))) for row in rows]
         alike = Counter((course["name"], course["type"]) for course in courses)
         for course, row in zip(courses, rows):  # the same course from two teachers
@@ -176,7 +188,7 @@ class Courses:
             z = row["zhs"]
             try:
                 return self.cached(platform, ("shares", _course_id(platform.id, row)), False,
-                                    lambda: client.score_shares(z["courseId"], z["recruitId"]))
+                                    lambda: client.score_shares(z["courseId"], z["recruitId"]), client=client)
             except AuthenticationExpired:
                 raise
             except Exception as exc:
@@ -192,15 +204,18 @@ class Courses:
     def score(self, pid, course_id, fresh=False):
         """One shared course's earned points per share (the 成绩分析 page), read when its page opens."""
         platform = self.app.platform(pid)
+        client = self.app.client(platform)
         row = self.find_row(platform, course_id)
         z = row.get("zhs") or {}
         if pid != "zhs" or z.get("kind") != "shared":
             raise HttpError(400, "这门课没有考核得分可读")
-        client = self.app.client(platform)
         try:
-            return {"earned": self.cached(platform, ("earned", course_id), fresh,
-                                           lambda: client.score_earned(z["courseId"], z["recruitId"]))}
+            earned = self.cached(platform, ("earned", course_id), fresh,
+                                 lambda: client.score_earned(z["courseId"], z["recruitId"]), client=client)
+            self._check_client(platform, client)
+            return {"earned": earned}
         except AuthenticationExpired:
+            self._check_client(platform, client)
             raise self.app.expire(platform)
 
     def find_row(self, platform, course_id):
@@ -238,8 +253,10 @@ class Courses:
                 current.pop(course_id, None)
                 platform.client._catalog_cache = current
 
-    def cached(self, platform, key, fresh, load):
+    def cached(self, platform, key, fresh, load, *, client=None):
         with platform.cache_lock:
+            if client is not None:
+                self._check_client(platform, client)
             hit = platform.cache.get(key)
             if hit and not fresh and time.time() - hit[0] < CACHE_TTL:
                 return hit[1]
@@ -280,22 +297,23 @@ class Courses:
         platform = self.app.platform(pid)
         if not platform.spec["answer"]:
             raise HttpError(400, "%s 的答题还在接入中" % platform.spec["name"])
+        client = self.app.client(platform)
         row = self.find_row(platform, course_id)
         if read_only_course(pid, row):
             raise HttpError(400, "翻转课请在智慧树学习")
-        client = self.app.client(platform)
         with platform.cache_lock:
             hit = platform.cache.get(("tasks", course_id))
         if hit and time.time() - hit[0] >= WAITING_TTL and any(t.get("waiting") for t in hit[1][1]):
             fresh = True
-        listed, result = self.cached(platform, ("tasks", course_id), fresh,
-                                     lambda: self._read_tasks(platform, row, review_grades=fresh))
+        listed, result = self.cached(
+            platform, ("tasks", course_id), fresh,
+            lambda: self._read_tasks(platform, row, client=client, review_grades=fresh), client=client,
+        )
         out = {"tasks": list(result)}
         if pid == "cx":
             self._cx_extras(platform, client, row, course_id, fresh, out)
         with self.app.lock, platform.cache_lock:
-            if platform.client is not client:
-                raise HttpError(409, "登录已更新，请刷新列表")
+            self._check_client(platform, client)
             cached = platform.cache.get(("tasks", course_id))
             if cached and cached[1][0] is listed:
                 platform.entries[course_id] = listed
@@ -311,18 +329,17 @@ class Courses:
             key = (method, course_id)
             if fresh:
                 with platform.cache_lock:
+                    self._check_client(platform, client)
                     platform.cache.pop(key, None)
 
             def load():
-                if platform.client is not client:
-                    raise HttpError(409, "登录已更新，请刷新列表")
+                self._check_client(platform, client)
                 return _cx_summaries(read(row), prefix, category)
 
             try:
-                out["tasks"].extend(self.cached(platform, key, fresh, load))
+                out["tasks"].extend(self.cached(platform, key, fresh, load, client=client))
             except AuthenticationExpired:
-                if platform.client is not client:
-                    raise HttpError(409, "登录已更新，请刷新列表")
+                self._check_client(platform, client)
                 raise self.app.expire(platform)
             except CxCaptchaRequired as exc:
                 raise HttpError(409, str(exc))
@@ -372,9 +389,10 @@ class Courses:
                 platform.catalog_versions[course] = object()  # A late list must not restore the draft.
         return result
 
-    def _read_tasks(self, platform, row, *, review_grades=False):
+    def _read_tasks(self, platform, row, *, client=None, review_grades=False):
         pid = platform.id
-        client = self.app.client(platform)
+        if client is None:
+            client = self.app.client(platform)
         try:
             entries = (
                 catalog(client, row) if pid == "zhs"
@@ -382,6 +400,7 @@ class Courses:
                 else _mooc_catalog(client, row, review_grades=review_grades)
             )
         except AuthenticationExpired:
+            self._check_client(platform, client)
             raise self.app.expire(platform)
         except (CaptchaRequired, CxCaptchaRequired) as exc:
             raise HttpError(409, str(exc))
@@ -467,14 +486,17 @@ class Courses:
             return {"chapters": platform.spec["units"](course, course.row)}
         if course_id.startswith("replay-"):
             return {"chapters": []}
-        row = self.find_row(platform, course_id)
         client = self.app.client(platform)
+        row = self.find_row(platform, course_id)
         try:
-            original = self.cached(platform, ("units", course_id), fresh, lambda: platform.spec["units"](client, row))
+            original = self.cached(platform, ("units", course_id), fresh,
+                                   lambda: platform.spec["units"](client, row), client=client)
         except AuthenticationExpired:
+            self._check_client(platform, client)
             raise self.app.expire(platform)
         except (CaptchaRequired, CxCaptchaRequired) as exc:
             raise HttpError(409, str(exc))
+        self._check_client(platform, client)
         chapters = self.with_marks(pid, course_id, original)
         if pid != "cx":
             return {"chapters": chapters}

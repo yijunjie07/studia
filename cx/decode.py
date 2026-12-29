@@ -204,13 +204,14 @@ def parse_card_count(value):
 
 
 def _input_card_count(text):
+    counts = []
     for node in _tree(text).find_all("input"):
         if (node.attrs.get("id", "").lower() == "cardcount"
                 or node.attrs.get("name", "").lower() == "cardcount"):
             parsed = parse_card_count(node.attrs.get("value", ""))
             if parsed is not None:
-                return parsed
-    return None
+                counts.append(parsed)
+    return max(counts, default=None)
 
 
 def card_key(card, knowledge_id, position):
@@ -234,7 +235,12 @@ def decode_cards(text):
     return defaults, cards
 
 
-def decode_cards_page(text, knowledge_id=None):
+def _identity_ids(mapping, keys):
+    return {str(mapping[key]).strip() for key in keys
+            if mapping.get(key) is not None and str(mapping[key]).strip()}
+
+
+def decode_cards_page(text, knowledge_id=None, clazz_id=None, course_id=None):
     """Return (defaults, cards, card_count, rendered); `rendered` is False for template placeholders."""
     defaults, cards, seen = {}, [], set()
     payloads = []
@@ -259,16 +265,24 @@ def decode_cards_page(text, knowledge_id=None):
             return defaults, cards, card_count, False  # `var mArg = "";` or `$mArg` placeholder
         raise ValueError("任务卡片缺少 defaults")
     expected = str(knowledge_id) if knowledge_id not in (None, "") else ""
+    expected_clazz = str(clazz_id).strip() if clazz_id is not None else ""
+    expected_course = str(course_id).strip() if course_id is not None else ""
     for payload in payloads:
         if not isinstance(payload.get("defaults"), dict):
             raise ValueError("任务卡片缺少 defaults")
         page_defaults = payload["defaults"]
-        if card_count is None:
-            for candidate in (payload.get("cardcount"), payload.get("cardCount"),
-                              page_defaults.get("cardcount"), page_defaults.get("cardCount")):
-                card_count = parse_card_count(candidate)
-                if card_count is not None:
-                    break
+        for candidate in (payload.get("cardcount"), payload.get("cardCount"),
+                          page_defaults.get("cardcount"), page_defaults.get("cardCount")):
+            parsed = parse_card_count(candidate)
+            if parsed is not None:
+                card_count = parsed if card_count is None else max(card_count, parsed)
+        for keys, wanted, label in (
+            (("clazzId", "clazzid", "classId", "classid"), expected_clazz, "班级"),
+            (("courseId", "courseid"), expected_course, "课程"),
+        ):
+            found = _identity_ids(page_defaults, keys)
+            if len(found) > 1 or (wanted and found and wanted not in found):
+                raise ValueError("任务卡片%s与请求不符" % label)
         chapter_ids = {str(page_defaults[k]) for k in ("knowledgeid", "knowledgeId") if page_defaults.get(k)}
         if len(chapter_ids) > 1 or (expected and chapter_ids and expected not in chapter_ids):
             raise ValueError("任务卡片章节与请求不符")

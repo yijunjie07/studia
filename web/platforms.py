@@ -4,12 +4,13 @@ import hashlib
 import re
 import threading
 
+from core.icve_catalog import offering_key
 from cx.api import CxApi
 from cx.main import CxHandler
 from cx.decode import course_id as cx_course_id
 from zhs.api import ZHSApi, course_offers
 from zhs.main import ZHSHandler, course_units as zhs_units
-from web.icve import IcveApi, course_units as icve_units, offering_key, site_of
+from web.icve import IcveApi, course_units as icve_units, site_of
 from zjy.main import is_fast
 
 # The platform's unit and paper lists take seconds to tens of seconds; reuse them for a while.
@@ -43,6 +44,7 @@ class Platform:
         self.client = None
         self.rows = []
         self.offerings = {}
+        self.list_sequence = self.list_applied = 0
         self.unread = []  # names of the 智慧职教 sites whose courses the last list could not read
         self.entries = {}
         # (kind, course id) -> (time, value) for the slow unit and paper lists.
