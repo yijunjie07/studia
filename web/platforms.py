@@ -50,6 +50,8 @@ class Platform:
         # Bumped whenever a job drops cached lists: a read begun before then may have seen the platform from
         # before the job's change, so it is answered but not kept.
         self.epoch = 0
+        # Manual catalog refreshes supersede earlier reads of just that course.
+        self.catalog_versions = {}
         self.login = None
         # QR login id -> {"client", "qr", "refreshes"}. Each page showing a code polls its own: with one
         # shared code, a second tab starting over swapped the code out under the first, whose scans then
@@ -82,10 +84,20 @@ def _course_id(pid, row):
     return re.sub(r"[^\w-]", "_", str(row.get("courseName") or "course"))
 
 
+def read_only_course(pid, row):
+    """A course whose work has to be done on the platform itself (智慧树 翻转课): the catalog is
+    shown for reference, but Studia cannot study or answer it."""
+    if pid != "zhs":
+        return False
+    return (row.get("zhs") or {}).get("kind") == "hike"
+
+
 def course_features(pid, row, shares=None):
     """What one course can run: the platform's features, narrowed by the course's assessment rule
-    (zhs.api.course_offers)."""
+    (zhs.api.course_offers). Read-only courses run nothing here."""
     spec = PLATFORMS[pid]
+    if read_only_course(pid, row):
+        return {"study": False, "answer": False, "review": False, "qa": False}
     offers = course_offers(row, shares) if pid == "zhs" else {"review": False, "qa": False}
     return {"study": not (site_of(row) == "zjy" and (is_fast(row) or row.get("_bare"))),
             "answer": bool(spec["answer"]),

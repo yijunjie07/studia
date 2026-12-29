@@ -18,7 +18,7 @@ from zhs.answer import catalog
 from zhs.api import CaptchaRequired
 from web.errors import HttpError
 from web.icve import SITES, client_of, site_of
-from web.platforms import CACHE_TTL, WAITING_TTL, _course_id, course_features
+from web.platforms import CACHE_TTL, WAITING_TTL, _course_id, course_features, read_only_course
 
 STATUS_LABEL = {"submitted": "已提交", "draft": "未提交", "not_started": "未作答", "unknown": "状态未知", "read_failed": "读取失败"}
 
@@ -71,10 +71,21 @@ def _cx_catalog(client, row):
             for item in items]
 
 
+def _cx_homeworks(read, row):
+    # Only chapter tasks belong in platform.entries, even if the two lists share a work id.
+    return [{
+        "id": "homework-%s" % item["id"], "name": item["name"], "category": "独立作业",
+        "status": item["status"], "deadline": item.get("deadline", ""), "score": None,
+        "available": False, "done": item["status"] in ("已提交", "已批阅", "待批阅"),
+        "reason": "请在学习通处理",
+    } for item in read(row)]
+
+
 def _task_point_progress(chapters):
     """学习通's own measure: finished task points over all of them (its course list carries no progress)."""
     units = [unit for chapter in chapters for unit in chapter.get("units", [])]
-    if not units:
+    if not units or any(unit.get("state") == "waiting" for unit in units):
+        # A locked chapter stands for an unknown number of task points.
         return None
     return sum(unit.get("state") == "done" for unit in units) * 100 // len(units)
 
@@ -184,11 +195,29 @@ class Courses:
         shares = (platform.cache.get(("shares", (row.get("zhs") or {}).get("courseId"))) or (0, None))[1]
         return course_features(platform.id, row, shares)
 
+    @staticmethod
+    def _drop_catalog(platform, course_id):
+        """Called with cache_lock held. A late card read must write to its old snapshot."""
+        platform.cache.pop(("units", course_id), None)
+        if platform.id == "cx":
+            platform.cache.pop(("tasks", course_id), None)
+            cache = getattr(platform.client, "_catalog_cache", None)
+            if isinstance(cache, dict):
+                current = cache.copy()
+                current.pop(course_id, None)
+                platform.client._catalog_cache = current
+
     def cached(self, platform, key, fresh, load):
         with platform.cache_lock:
             hit = platform.cache.get(key)
             if hit and not fresh and time.time() - hit[0] < CACHE_TTL:
                 return hit[1]
+            kind, cid = key
+            catalog_read = kind == "units" or (kind == "tasks" and platform.id == "cx")
+            if catalog_read and (fresh or (hit and platform.id == "cx")):
+                self._drop_catalog(platform, cid)
+                platform.catalog_versions[cid] = platform.catalog_versions.get(cid, 0) + 1
+            version = platform.catalog_versions.get(cid) if catalog_read else None
             epoch = platform.epoch
             pending = platform.score_reads.get(key) if key[0] == "earned" and not fresh else None
             leader = pending is None
@@ -206,7 +235,8 @@ class Courses:
                     pending.set_exception(exc)
             raise
         with platform.cache_lock:
-            if (pending is None or platform.score_reads.get(key) is pending) and platform.epoch == epoch:
+            current = platform.epoch == epoch and (not catalog_read or platform.catalog_versions.get(cid) == version)
+            if current and (pending is None or platform.score_reads.get(key) is pending):
                 platform.cache[key] = (time.time(), value)
             if pending:
                 if platform.score_reads.get(key) is pending:
@@ -219,14 +249,36 @@ class Courses:
         if not platform.spec["answer"]:
             raise HttpError(400, "%s 的答题还在接入中" % platform.spec["name"])
         row = self.find_row(platform, course_id)
+        if read_only_course(pid, row):
+            raise HttpError(400, "翻转课请在智慧树学习")
         with platform.cache_lock:
             hit = platform.cache.get(("tasks", course_id))
         if hit and time.time() - hit[0] >= WAITING_TTL and any(t.get("waiting") for t in hit[1][1]):
             fresh = True
         listed, result = self.cached(platform, ("tasks", course_id), fresh, lambda: self._read_tasks(platform, row))
-        with self.app.lock:
-            platform.entries[course_id] = listed
-        return {"tasks": result}
+        out = {"tasks": result}
+        if pid == "cx":
+            read = getattr(self.app.client(platform), "homeworks", None)
+            if callable(read):
+                # A failed homework read must not hide the quizzes or be cached as an empty list.
+                key = ("homeworks", course_id)
+                if fresh:
+                    with platform.cache_lock:
+                        platform.cache.pop(key, None)
+                try:
+                    extra = self.cached(platform, key, fresh, lambda: _cx_homeworks(read, row))
+                    out["tasks"] = result + extra
+                except AuthenticationExpired:
+                    raise self.app.expire(platform)
+                except CxCaptchaRequired as exc:
+                    raise HttpError(409, str(exc))
+                except PlatformUnavailable as exc:
+                    out["notices"] = ["独立作业暂时没读到：%s" % exc]
+        with self.app.lock, platform.cache_lock:
+            cached = platform.cache.get(("tasks", course_id))
+            if pid != "cx" or (cached and cached[1][0] is listed):
+                platform.entries[course_id] = listed
+        return out
 
     def _read_tasks(self, platform, row):
         pid = platform.id
@@ -319,18 +371,20 @@ class Courses:
         row = self.find_row(platform, course_id)
         client = self.app.client(platform)
         try:
-            chapters = self.cached(platform, ("units", course_id), fresh, lambda: platform.spec["units"](client, row))
+            original = self.cached(platform, ("units", course_id), fresh, lambda: platform.spec["units"](client, row))
         except AuthenticationExpired:
             raise self.app.expire(platform)
         except (CaptchaRequired, CxCaptchaRequired) as exc:
             raise HttpError(409, str(exc))
-        chapters = self.with_marks(pid, course_id, chapters)
+        chapters = self.with_marks(pid, course_id, original)
         if pid != "cx":
             return {"chapters": chapters}
         progress = _task_point_progress(chapters)
         with platform.cache_lock:
-            platform.cache[("progress", course_id)] = (time.time(), progress)
-        row["studySpeed"] = progress
+            cached = platform.cache.get(("units", course_id))
+            if cached and cached[1] is original:
+                platform.cache[("progress", course_id)] = (time.time(), progress)
+                row["studySpeed"] = progress
         return {"chapters": chapters, "progress": progress}
 
     def with_marks(self, pid, course_id, chapters):
@@ -350,12 +404,10 @@ class Courses:
 
     def forget(self, platform, course_id):
         """The job changed this course's progress and papers; read them afresh next time."""
-        client = getattr(platform.client, "_catalog_cache", None)
-        if client is not None:  # shared Chaoxing chapter/card reads (study and answer)
-            client.clear()
         with platform.cache_lock:
-            platform.cache.pop(("units", course_id), None)
+            self._drop_catalog(platform, course_id)
             platform.cache.pop(("tasks", course_id), None)
+            platform.cache.pop(("homeworks", course_id), None)
             for stale in [k for k in platform.cache if k[0] == "earned"]:  # points may have moved
                 platform.cache.pop(stale, None)
             platform.score_reads.clear()

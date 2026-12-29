@@ -7,14 +7,16 @@ import tempfile
 import threading
 import unittest
 import zipfile
+from email.utils import formatdate
 from unittest.mock import Mock, patch
 from urllib.parse import unquote
 
+import requests
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
 
 from core.api_client import RequestRateLimited
-from core.auth import PlatformUnavailable
+from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.exam_errors import ExamError, TaskUnavailableError
 from core.task_capabilities import task_availability
 from mooc.memory import learn
@@ -34,9 +36,10 @@ QUESTION = {"id": "q1", "typeId": "1", "title": "选一个", "knowledgePointsId"
 THROTTLED = {"code": 500, "msg": "操作过于频繁，请稍等1分钟后再试"}
 
 
-def reply(payload, status=200):
+def reply(payload, status=200, headers=None):
     response = Mock(status_code=status)
     response.json.return_value = payload
+    response.headers = headers or {}
     return response
 
 
@@ -171,6 +174,135 @@ class StudyTest(unittest.TestCase):
         handler = self.study(FakeSite(self.tree(leaf(1)), accept=False))
         self.assertEqual([f["code"] for f in handler.findings], ["unverified_unit"])
         self.assertTrue(handler._course_failed)
+
+    def test_an_unlearnable_resource_is_skipped_and_later_units_continue(self, _):
+        site = FakeSite(self.tree(leaf(1), leaf(2, "img"), leaf(3, fileUrl=json.dumps({"url": "doc/g@1"}))))
+        save, asked = site.study_record, []
+        info = site.cell_info
+
+        def cell_info(cell_id, class_id):
+            asked.append(cell_id)
+            return info(cell_id, class_id)
+
+        def refuse(record):
+            if record["sourceId"] == "n1":
+                site.sent.append(record)
+                return {"code": 500, "msg": "该资源类型无法学习"}
+            if record["sourceId"] == "n3" and record["actualNum"] == 55:
+                site.sent.append(record)
+                return {"code": 500, "message": "该资源类型不支持学习"}
+            return save(record)
+
+        site.cell_info, site.study_record = cell_info, refuse
+        with self.assertLogs("zjy.main", level="INFO") as logs:
+            handler = ZjyHandler(client=site, course_rows=[COURSE])
+        self.assertEqual([r["sourceId"] for r in site.sent], ["n1", "n2", "n3", "n3"])
+        self.assertNotIn("n1", site.records)
+        self.assertEqual(site.records["n2"]["speed"], 100)
+        self.assertEqual(site.records["n3"]["speed"], 1)
+        self.assertEqual(asked.count("n1"), 1)
+        self.assertEqual(asked.count("n3"), 1)
+        self.assertEqual(handler.findings, [])
+        self.assertFalse(handler._course_failed)
+        self.assertTrue(handler._course_processed)
+        text = "\n".join(logs.output)
+        self.assertIn("跳过", text)
+        self.assertIn("该资源类型无法学习", text)
+        self.assertIn("该资源类型不支持学习", text)
+
+    def test_a_course_with_only_an_unlearnable_unit_is_skipped_not_done(self, _):
+        site = FakeSite(self.tree(leaf(1)))
+        site.study_record = Mock(return_value={"code": 500, "msg": "该资源类型无法学习"})
+        events = []
+        handler = ZjyHandler(client=site, course_rows=[COURSE], on_progress=events.append)
+        site.study_record.assert_called_once()
+        self.assertEqual(handler.findings, [])
+        self.assertFalse(handler._course_failed)
+        self.assertFalse(handler._course_processed)
+        self.assertEqual([e.status for e in events if e.kind == "result"], ["skipped"])
+
+    def test_only_explicit_resource_type_refusals_are_skipped(self, _):
+        for payload in (
+                {"code": 500, "msg": "无法学习"},
+                {"code": 500, "msg": "暂时无法学习，请稍后再试"},
+                {"code": 500, "msg": "系统繁忙，暂时无法学习"},
+                {"code": 500, "msg": "没有权限学习该资源"},
+                {"code": 500, "msg": "资源尚未开放，无法学习"},
+                {"code": 500, "msg": "内部服务器错误"},
+                {"code": 500, "msg": "该资源类型未知，无法学习"},
+                {"code": 500, "msg": "用户类型无法学习"},
+                {"code": 500, "msg": "该资源类型暂时无法学习，请稍后重试"},
+                {"code": 500, "msg": "当前账号类型无法学习"},
+                {"code": 500, "msg": "课程未开放，该资源类型无法学习"},
+                {"code": 500, "msg": "无权限，该资源类型无法学习"},
+                {"code": 500, "msg": "系统维护，该资源类型无法学习"},
+                {"code": 500, "msg": "该资源类型无法学习，请稍后重试"},
+                {"code": 500, "msg": "资源类型无法学习：无权限"},
+                {"code": 500, "msg": "该资源类型不支持在线学习"},
+                {"code": 0, "msg": "该资源类型无法学习"},
+                {"code": 400, "msg": "该资源类型无法学习"},
+                {"code": 500, "msg": "操作成功", "message": "该资源类型无法学习"}):
+            with self.subTest(payload=payload):
+                site = FakeSite(self.tree(leaf(1)))
+                site.study_record = Mock(return_value=payload)
+                handler = self.study(site)
+                self.assertEqual([f["code"] for f in handler.findings], ["resource_error"])
+                self.assertTrue(handler._course_failed)
+                site.study_record.assert_called_once()
+
+    def test_explicit_resource_type_refusals_with_punctuation_are_skipped(self, _):
+        for payload in (
+                {"code": 500, "msg": "资源类型无法学习，请核对数据！"},
+                {"code": "500", "message": "该 课件 类型 不支持 学习！"},
+                {"code": 500, "message": "文件类型无法学习"}):
+            with self.subTest(payload=payload):
+                site = FakeSite(self.tree(leaf(1)))
+                site.study_record = Mock(return_value=payload)
+                handler = self.study(site)
+                self.assertEqual(handler.findings, [])
+                self.assertFalse(handler._course_failed)
+                self.assertFalse(handler._course_processed)
+                site.study_record.assert_called_once()
+
+    def test_auth_and_rate_limit_codes_are_not_taken_as_unlearnable(self, _):
+        for code, error in ((401, AuthenticationExpired), (403, AuthenticationExpired),
+                            (429, RequestRateLimited)):
+            with self.subTest(code=code):
+                site = FakeSite(self.tree(leaf(1)))
+                site.study_record = Mock(return_value={"code": code, "msg": "该资源类型无法学习"})
+                with self.assertRaises(error):
+                    self.study(site)
+                site.study_record.assert_called_once()
+
+    def test_a_success_code_is_not_read_as_an_unlearnable_refusal(self, _):
+        site = FakeSite(self.tree(leaf(1)))
+        site.study_record = Mock(return_value={"code": 200, "msg": "该资源类型无法学习"})
+        handler = self.study(site)
+        self.assertEqual([f["code"] for f in handler.findings], ["unverified_unit"])
+        self.assertTrue(handler._course_failed)
+
+    def test_a_retry_after_cooldown_that_is_unlearnable_is_skipped(self, _):
+        site, clock = FakeSite(self.tree(leaf(1), leaf(2, "img"))), StudyClock()
+        save, writes = site.study_record, []
+
+        def limited_then_unlearnable(record):
+            writes.append((clock.now, record["sourceId"], record["actualNum"]))
+            if record["sourceId"] == "n1":
+                if len(writes) == 1:
+                    return THROTTLED
+                return {"code": 500, "msg": "该资源类型无法学习"}
+            return save(record)
+
+        site.study_record = limited_then_unlearnable
+        with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now):
+            handler = ZjyHandler(client=site, course_rows=[COURSE], cancel_event=clock)
+        self.assertEqual([(key, number) for _, key, number in writes],
+                         [("n1", 1), ("n1", 1), ("n2", 1)])
+        self.assertGreaterEqual(writes[1][0] - writes[0][0], 60)
+        self.assertEqual(handler.findings, [])
+        self.assertFalse(handler._course_failed)
+        self.assertTrue(handler._course_processed)
+        self.assertEqual(site.records["n2"]["speed"], 100)
 
     def test_web_job_cannot_report_completion_when_a_write_failed(self, _):
         site = FakeSite(self.tree(leaf(1)))
@@ -331,6 +463,224 @@ class ApiTest(unittest.TestCase):
             ZjyHandler(client=api, course_rows=[dict(COURSE, courseInfoId="other")], cancel_event=clock)
         self.assertGreaterEqual(clock.now, 60)
         self.assertEqual(api.session.post.call_count, 2)
+
+    def http_study(self, node):
+        api, clock = self.api(), StudyClock()
+        api.study_nodes = Mock(return_value=[node])
+        api.resource_args = Mock(return_value={"duration": "00:00:55"})
+        return api, clock
+
+    def test_http_429_retry_after_seconds_waits_and_resends_only_refused_step(self):
+        node = leaf(1)
+        api, clock = self.http_study(node)
+        api.session.post.side_effect = [
+            reply({"code": 429}, status=429, headers={"Retry-After": "30"}),
+            reply({"code": 200}),
+            reply({"code": 200}),
+        ]
+        api.cell_info = Mock(side_effect=[
+            dict(node, studentStudyRecord=None),
+            dict(node, studentStudyRecord=None),
+            {"studentStudyRecord": {"speed": 100}},
+        ])
+        with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now), \
+                patch("zjy.main.random.uniform", return_value=0):
+            handler = ZjyHandler(client=api, course_rows=[COURSE], cancel_event=clock)
+        sent = [decrypt(call.kwargs["json"]["param"], "tok") for call in api.session.post.call_args_list]
+        self.assertEqual([(r["actualNum"], r["studyTime"]) for r in sent], [(1, 1), (1, 1), (55, 5)])
+        self.assertEqual(clock.now, 30)
+        self.assertEqual(handler.findings, [])
+        self.assertTrue(handler._course_processed)
+
+    def test_http_429_http_date_waits_and_cooldown_is_never_shortened(self):
+        node = leaf(1, "img")
+        api, clock = self.http_study(node)
+        api.session.post.side_effect = [
+            reply({"code": 429}, status=429, headers={"Retry-After": formatdate(1045, usegmt=True)}),
+            reply({"code": 200}),
+        ]
+        api.cell_info = Mock(side_effect=[
+            dict(node, studentStudyRecord=None),
+            dict(node, studentStudyRecord={"speed": 0}),
+            {"studentStudyRecord": {"speed": 100}},
+        ])
+        with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now), \
+                patch("zjy.api.time.time", return_value=1000), \
+                patch("zjy.main.random.uniform", return_value=0):
+            api.study_pace.defer(20)
+            api.study_pace.defer(5)  # a shorter pause must not cut an existing cooldown
+            self.assertEqual(api.study_pace.next_write, 20)
+            handler = ZjyHandler(client=api, course_rows=[COURSE], cancel_event=clock)
+        # 20s shared cooldown, then the full 45s asked for by HTTP-date (from receipt at t=20).
+        self.assertEqual(clock.now, 65)
+        self.assertEqual(api.session.post.call_count, 2)
+        self.assertTrue(handler._course_processed)
+
+    def test_http_429_cooldown_survives_pause_and_is_shared_with_the_next_course(self):
+        node = leaf(1, "img")
+        api, clock = self.http_study(node)
+        api.cell_info = Mock(side_effect=[node, node, {"studentStudyRecord": {"speed": 100}}])
+        api.session.post.side_effect = [reply({"message": "请等待 25 秒后再试"}, status=429), reply({"code": 200})]
+        pause = threading.Event()
+        pause.wait = Mock(side_effect=lambda timeout: pause.set() or True)
+        with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now), patch("zjy.main.random.uniform", return_value=0):
+            ZjyHandler(client=api, course_rows=[COURSE], cancel_event=pause)
+            self.assertEqual(api.session.post.call_count, 1)
+            ZjyHandler(client=api, course_rows=[dict(COURSE, courseInfoId="other")], cancel_event=clock)
+        self.assertEqual(clock.now, 25)
+        self.assertEqual(api.session.post.call_count, 2)
+
+    def test_http_429_without_valid_retry_after_stops_without_blind_retry(self):
+        past = formatdate(990, usegmt=True)
+        cases = [
+            (None, {"code": 429}),
+            ("-3", {"code": 429}),
+            ("abc", {"code": 429}),
+            ("1.5", {"code": 429}),
+            ("99999", {"code": 429}),
+            ("9" * 5000, {"code": 429}),
+            ("١٢", {"code": 429}),
+            (past, {"code": 429}),
+            # JSON keys must never impersonate the Retry-After HTTP header.
+            (None, {"code": 429, "retry_after": "5", "_retryAfter": "5", "headers": {"Retry-After": "5"}}),
+        ]
+        for header, body in cases:
+            with self.subTest(header=header, body=body):
+                node = leaf(1, "img")
+                api, clock = self.http_study(node)
+                headers = {"Retry-After": header} if header is not None else {}
+                api.session.post.return_value = reply(body, status=429, headers=headers)
+                api.cell_info = Mock(return_value=dict(node, studentStudyRecord=None))
+                with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now), \
+                        patch("zjy.api.time.time", return_value=1000), \
+                        patch("zjy.main.random.uniform", return_value=0):
+                    with self.assertRaises(RequestRateLimited):
+                        ZjyHandler(client=api, course_rows=[COURSE], cancel_event=clock)
+                self.assertEqual(api.session.post.call_count, 1)
+
+    def test_http_429_zero_retry_after_and_trailing_message_are_honoured(self):
+        for limited in (
+            reply({"code": 429}, status=429, headers={"Retry-After": "0"}),
+            reply({"code": 429, "msg": "操作过于频繁，请等待5秒后重试，系统繁忙"}, status=429),
+        ):
+            with self.subTest(limited=limited):
+                node = leaf(1, "img")
+                api, clock = self.http_study(node)
+                api.session.post.side_effect = [limited, reply({"code": 200})]
+                api.cell_info = Mock(side_effect=[
+                    dict(node, studentStudyRecord=None),
+                    {"studentStudyRecord": {"speed": 0}},
+                    {"studentStudyRecord": {"speed": 100}},
+                ])
+                with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now), \
+                        patch("zjy.main.random.uniform", return_value=0):
+                    handler = ZjyHandler(client=api, course_rows=[COURSE], cancel_event=clock)
+                self.assertTrue(handler._course_processed)
+                self.assertEqual(api.session.post.call_count, 2)
+                if limited.headers:
+                    self.assertEqual(clock.now, 0)
+                else:
+                    self.assertEqual(clock.now, 5)
+
+    def test_throttled_write_requires_a_known_progress_state_to_retry(self):
+        node = leaf(1, "img")
+        for bad in ({}, {"studentStudyRecord": {}}, {"studentStudyRecord": {"speed": "未知"}}):
+            with self.subTest(bad=bad):
+                api, clock = self.http_study(node)
+                api.cell_info = Mock(side_effect=[dict(node, studentStudyRecord=None), bad])
+                api.session.post.return_value = reply({}, status=429, headers={"Retry-After": "10"})
+                with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now), \
+                        self.assertRaisesRegex(RequestRateLimited, "进度"):
+                    ZjyHandler(client=api, course_rows=[COURSE], cancel_event=clock)
+                self.assertEqual(api.session.post.call_count, 1)
+
+    def test_http_429_recheck_is_final_when_complete_and_skips_an_already_open_video(self):
+        node = leaf(1)
+        for speed, writes in ((100, 1), (12, 2)):
+            with self.subTest(speed=speed):
+                api, clock = self.http_study(node)
+                api.session.post.side_effect = [
+                    reply({}, status=429, headers={"Retry-After": "12"}), reply({"code": 200})]
+                api.cell_info = Mock(side_effect=[
+                    dict(node, studentStudyRecord=None), {"studentStudyRecord": {"speed": speed}},
+                    {"studentStudyRecord": {"speed": 100}}])
+                with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now):
+                    handler = ZjyHandler(client=api, course_rows=[COURSE], cancel_event=clock)
+                self.assertTrue(handler._course_processed)
+                self.assertEqual(api.session.post.call_count, writes)
+                self.assertEqual(api.cell_info.call_count, writes + 1)
+                if speed == 12:
+                    sent = decrypt(api.session.post.call_args.kwargs["json"]["param"], "tok")
+                    self.assertEqual(sent["actualNum"], 55)
+
+    def test_business_429_chinese_wait_and_invalid_business_429(self):
+        node = leaf(1, "img")
+        api, clock = self.http_study(node)
+        api.session.post.side_effect = [
+            reply({"code": 429, "msg": "操作过于频繁，请稍等 40 秒后再试"}),
+            reply({"code": 200}),
+        ]
+        api.cell_info = Mock(side_effect=[
+            dict(node, studentStudyRecord=None),
+            dict(node, studentStudyRecord={"speed": 0}),
+            {"studentStudyRecord": {"speed": 100}},
+        ])
+        with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now), \
+                patch("zjy.main.random.uniform", return_value=0):
+            handler = ZjyHandler(client=api, course_rows=[COURSE], cancel_event=clock)
+        self.assertEqual(clock.now, 40)
+        self.assertEqual(api.session.post.call_count, 2)
+        self.assertTrue(handler._course_processed)
+
+        for message in ("操作过于频繁", "请稍等 99 分钟后再试",
+                        "请稍等 -5 秒后再试", "请稍等 1.5 秒后再试", "请稍等 1 分钟 30 秒后再试"):
+            with self.subTest(message=message):
+                api, clock = self.http_study(node)
+                api.session.post.return_value = reply({"code": 429, "msg": message})
+                api.cell_info = Mock(return_value=dict(node, studentStudyRecord=None))
+                with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now), \
+                        patch("zjy.main.random.uniform", return_value=0):
+                    with self.assertRaises(RequestRateLimited):
+                        ZjyHandler(client=api, course_rows=[COURSE], cancel_event=clock)
+                self.assertEqual(api.session.post.call_count, 1)
+
+    def test_http_429_second_limit_stops_and_auth_500_network_are_not_rewritten(self):
+        node = leaf(1, "img")
+        api, clock = self.http_study(node)
+        api.session.post.side_effect = [
+            reply({"code": 429}, status=429, headers={"Retry-After": "15"}),
+            reply({"code": 429}, status=429, headers={"Retry-After": "15"}),
+        ]
+        api.cell_info = Mock(return_value=dict(node, studentStudyRecord=None))
+        with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now), \
+                patch("zjy.main.random.uniform", return_value=0):
+            with self.assertRaises(RequestRateLimited):
+                ZjyHandler(client=api, course_rows=[COURSE], cancel_event=clock)
+        self.assertEqual(api.session.post.call_count, 2)
+        self.assertGreaterEqual(clock.now, 15)
+
+        api, clock = self.http_study(node)
+        api.session.post.return_value = reply({"code": 401, "msg": "未登录"}, status=401)
+        api.cell_info = Mock(return_value=dict(node, studentStudyRecord=None))
+        with self.assertRaises(AuthenticationExpired):
+            ZjyHandler(client=api, course_rows=[COURSE], cancel_event=clock)
+        self.assertEqual(api.session.post.call_count, 1)
+
+        api, clock = self.http_study(node)
+        api.session.post.return_value = reply({"code": 500, "msg": "内部服务器错误"}, status=500)
+        api.cell_info = Mock(return_value=dict(node, studentStudyRecord=None))
+        with patch("zjy.main.random.uniform", return_value=0):
+            handler = ZjyHandler(client=api, course_rows=[COURSE], cancel_event=clock)
+        self.assertEqual(api.session.post.call_count, 1)
+        self.assertEqual([f["code"] for f in handler.findings], ["resource_error"])
+
+        api, clock = self.http_study(node)
+        api.session.post.side_effect = requests.ConnectionError("dropped")
+        api.cell_info = Mock(return_value=dict(node, studentStudyRecord=None))
+        with patch("zjy.main.random.uniform", return_value=0):
+            handler = ZjyHandler(client=api, course_rows=[COURSE], cancel_event=clock)
+        self.assertEqual(api.session.post.call_count, 1)
+        self.assertEqual([f["code"] for f in handler.findings], ["resource_error"])
 
     @patch("zjy.api.requests.get")
     def test_pptx_pages_reads_only_the_directory_from_the_file_server(self, get):

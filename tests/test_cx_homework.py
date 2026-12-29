@@ -1,0 +1,341 @@
+import unittest
+from unittest.mock import patch
+
+import requests
+
+from core.auth import AuthenticationExpired, PlatformUnavailable
+from cx.api import CxApi
+
+
+HOME_URL = "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse"
+LIST_URL = "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/list"
+COURSE = {"courseId": "101", "clazzId": "202", "cpi": "303"}
+
+
+class Response:
+    status_code = 200
+    content = b""
+    headers = {}
+    url = HOME_URL
+
+    def __init__(self, text="", *, status=200, headers=None, url=None):
+        self.text = text
+        self.status_code = status
+        self.headers = headers or {}
+        self.url = url or HOME_URL
+
+    def close(self):
+        pass
+
+
+class Session:
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.calls = []
+        self.cookies = requests.cookies.RequestsCookieJar()
+        self.headers = {}
+
+    def request(self, method, url, **kwargs):
+        self.calls.append((method, url, kwargs))
+        reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+        if callable(reply):
+            reply = reply(kwargs.get("params") or {})
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    def close(self):
+        pass
+
+
+def home(work_enc="enc-abc", extra=""):
+    return ('<html><body><input id="workEnc" name="workEnc" value="%s">%s</body></html>'
+            % (work_enc, extra))
+
+
+def item(work_id, title, status, deadline="", *, data_url=None):
+    url = data_url or ("https://mooc1.chaoxing.com/mooc-ans/mooc2/work/dowork?"
+                       "courseId=101&classId=202&workId=%s" % work_id)
+    deadline_html = '<p class="time fl">%s</p>' % deadline if deadline else ""
+    return ('<li onclick="goTask(this);" data="%s">'
+            '<p class="overHidden2 fl">%s</p>'
+            '<p class="status fl">%s</p>%s</li>' % (url, title, status, deadline_html))
+
+
+def page(*items, total_pages=None, pager="", empty_marker=""):
+    if total_pages is not None:
+        pager = '<input type="hidden" id="totalPage" value="%d">' % total_pages
+    return "<html><body><ul class='ulDiv'>%s</ul>%s%s</body></html>" % (
+        "".join(items), pager, empty_marker)
+
+
+@patch("cx.api.time.sleep")
+class CxHomeworkTest(unittest.TestCase):
+    def test_reads_fixed_pages_and_normalizes_items(self, _sleep):
+        session = Session(
+            Response(home("enc-abc",
+                          '<a href="https://evil.example/mooc-ans/mooc2/work/list?courseId=999">外链</a>')),
+            Response(page(
+                item("9001", "第一次作业", "已完成", "截止时间：2026-01-01 23:59"),
+                item("9002", "第二次作业", "未交"),
+            )),
+        )
+        client = CxApi(session=session)
+        rows = client.homeworks(COURSE)
+
+        self.assertEqual(rows, [
+            {"id": "9001", "name": "第一次作业", "status": "已提交",
+             "deadline": "截止时间：2026-01-01 23:59"},
+            {"id": "9002", "name": "第二次作业", "status": "待完成", "deadline": ""},
+        ])
+        self.assertEqual([call[1] for call in session.calls], [HOME_URL, LIST_URL])
+        for method, _url, kwargs in session.calls:
+            self.assertEqual(method, "GET")
+            self.assertFalse(kwargs.get("allow_redirects", True))
+        self.assertEqual(session.calls[0][2]["params"],
+                         {"courseid": "101", "clazzid": "202", "cpi": "303", "ut": "s"})
+        list_params = session.calls[1][2]["params"]
+        self.assertEqual(list_params["courseId"], "101")
+        self.assertEqual(list_params["classId"], "202")
+        self.assertEqual(list_params["cpi"], "303")
+        self.assertEqual(list_params["ut"], "s")
+        self.assertEqual(list_params["enc"], "enc-abc")
+        self.assertEqual(list_params["pageNum"], 1)
+
+    def test_preserves_padded_and_escaped_homework_tokens(self, _sleep):
+        token = "a+b/c=="
+        session = Session(
+            Response(home(token)),
+            Response(page(item("9001", "作业", "未交"))),
+        )
+        rows = CxApi(session=session).homeworks(COURSE)
+        self.assertEqual([row["id"] for row in rows], ["9001"])
+        self.assertEqual(session.calls[1][2]["params"]["enc"], token)
+
+    def test_multi_page_deduplicates_by_work_id(self, _sleep):
+        session = Session(
+            Response(home()),
+            Response(page(item("9001", "一", "未交"), total_pages=2)),
+            Response(page(item("9001", "一", "未交"), item("9002", "二", "已完成"), total_pages=2)),
+        )
+        rows = CxApi(session=session).homeworks(COURSE)
+        self.assertEqual([row["id"] for row in rows], ["9001", "9002"])
+        self.assertEqual([call[2]["params"]["pageNum"] for call in session.calls[1:]], [1, 2])
+
+    def test_page_count_over_limit_raises_platform_unavailable(self, _sleep):
+        session = Session(
+            Response(home()),
+            Response(page(item("9001", "作业1", "未交"), total_pages=39)),
+        )
+        with self.assertRaises(PlatformUnavailable):
+            CxApi(session=session).homeworks(COURSE)
+        self.assertEqual([call[1] for call in session.calls], [HOME_URL, LIST_URL])
+
+    def test_explicit_empty_page_returns_an_empty_list(self, _sleep):
+        session = Session(Response(home()), Response("<div>暂无作业</div>"))
+        self.assertEqual(CxApi(session=session).homeworks(COURSE), [])
+        self.assertEqual(len(session.calls), 2)
+
+    def test_empty_later_page_stops_cleanly(self, _sleep):
+        session = Session(
+            Response(home()),
+            Response(page(item("9001", "一", "未交"), total_pages=3)),
+            Response("<div>暂无作业</div>"),
+        )
+        rows = CxApi(session=session).homeworks(COURSE)
+        self.assertEqual([row["id"] for row in rows], ["9001"])
+        self.assertEqual(len(session.calls), 3)
+
+    def test_unrecognised_or_forbidden_pages_raise_platform_unavailable(self, _sleep):
+        for reply in ("<html><h1>服务器错误</h1></html>",
+                      "<div class='bottomList'>服务器错误</div>",
+                      "<div>无权限访问该课程作业</div>"):
+            with self.subTest(reply=reply):
+                session = Session(Response(home()), Response(reply))
+                with self.assertRaises(PlatformUnavailable):
+                    CxApi(session=session).homeworks(COURSE)
+
+    def test_missing_homework_entry_raises_platform_unavailable(self, _sleep):
+        session = Session(Response(home(work_enc="")))
+        with self.assertRaises(PlatformUnavailable):
+            CxApi(session=session).homeworks(COURSE)
+        self.assertEqual({call[1] for call in session.calls}, {HOME_URL})
+
+    def test_wrong_or_missing_course_class_parameters_are_rejected_before_requests(self, _sleep):
+        for course in ({"courseId": "101", "cpi": "303"},
+                       {"courseId": "101", "clazzId": "", "cpi": "303"},
+                       {"courseId": "101", "clazzId": "abc", "cpi": "303"}):
+            with self.subTest(course=course):
+                session = Session()
+                with self.assertRaises(PlatformUnavailable):
+                    CxApi(session=session).homeworks(course)
+                self.assertEqual(session.calls, [])
+
+    def test_redirect_is_not_followed(self, _sleep):
+        session = Session(
+            Response(home()),
+            Response("", status=302, headers={"Location": "https://evil.example/steal"}),
+        )
+        with self.assertRaises(PlatformUnavailable):
+            CxApi(session=session).homeworks(COURSE)
+        self.assertTrue(all(call[1] in (HOME_URL, LIST_URL) for call in session.calls))
+        self.assertEqual(session.calls[1][1], LIST_URL)
+
+    def test_login_expiry_is_passed_through(self, _sleep):
+        session = Session(
+            Response(home()),
+            Response('<form action="https://passport2.chaoxing.com/fanyalogin"></form>'),
+        )
+        with self.assertRaises(AuthenticationExpired):
+            CxApi(session=session).homeworks(COURSE)
+
+    def test_all_known_statuses_are_normalized(self, _sleep):
+        raw = [
+            ("9001", "退回", "退回重做"),
+            ("9002", "已保存", "暂存"),
+            ("9003", "未开始", "未开放"),
+            ("9004", "已过期", "已截止"),
+            ("9005", "待批阅", "待批阅"),
+            ("9006", "已批阅", "已批阅"),
+            ("9007", "未提交", "待完成"),
+            ("9008", "未知状态文案", "状态未知"),
+        ]
+        session = Session(
+            Response(home()),
+            Response(page(*[item(i, "作业" + i, s) for i, s, _ in raw])),
+        )
+        rows = CxApi(session=session).homeworks(COURSE)
+        self.assertEqual([row["status"] for row in rows], [expected for _, _, expected in raw])
+
+    def test_work_ids_are_numeric_and_accept_work_prefix(self, _sleep):
+        session = Session(
+            Response(home()),
+            Response(page(
+                item("work-9001", "一", "未交"),
+                item("abc", "二", "未交"),
+                item("9002x", "三", "未交"),
+                item("9003", "四", "未交"),
+            )),
+        )
+        rows = CxApi(session=session).homeworks(COURSE)
+        self.assertEqual([row["id"] for row in rows], ["9001", "9003"])
+
+    def test_deep_nested_nodes_without_ids_are_skipped(self, _sleep):
+        nested = "<div>" * 18 + "没有编号" + "</div>" * 18
+        raw = ('<li><p class="overHidden2 fl">无编号作业</p>%s</li>' % nested)
+        session = Session(
+            Response(home()),
+            Response(page(raw, item("9001", "一", "未交"))),
+        )
+        rows = CxApi(session=session).homeworks(COURSE)
+        self.assertEqual([row["id"] for row in rows], ["9001"])
+
+    def test_status_is_not_inferred_from_title(self, _sleep):
+        raw = ('<li data="https://mooc1.chaoxing.com/mooc-ans/mooc2/work/dowork?'
+               'courseId=101&amp;classId=202&amp;workId=9001">'
+               '<p class="overHidden2 fl">已提交作业说明</p></li>')
+        session = Session(Response(home()), Response(page(raw)))
+        rows = CxApi(session=session).homeworks(COURSE)
+        self.assertEqual(rows[0]["status"], "状态未知")
+
+    def test_pagination_signals_from_input_js_and_links(self, _sleep):
+        cases = [
+            '<input name="pageCount" value="2">',
+            '<script>var pageCount = 2;</script>',
+            '<script>const pager = {pageNum: 2};</script>',
+            '<a href="?pageNum=1">1</a><a href="javascript:goPage(2);">2</a>',
+            '<a href="?pageNum=1">1</a><a href="?pageNum=2">2</a>',
+        ]
+        for pager in cases:
+            with self.subTest(pager=pager):
+                session = Session(
+                    Response(home()),
+                    Response(page(item("9001", "一", "未交"), pager=pager)),
+                    Response(page(item("9002", "二", "未交"), pager=pager)),
+                )
+                rows = CxApi(session=session).homeworks(COURSE)
+                self.assertEqual([row["id"] for row in rows], ["9001", "9002"])
+                self.assertEqual([call[2]["params"]["pageNum"] for call in session.calls[1:]], [1, 2])
+
+    def test_pager_can_reveal_another_page_after_the_first(self, _sleep):
+        session = Session(
+            Response(home()),
+            Response(page(item("10", "一", "未交"), pager='<a href="?pageNum=2">下一页</a>')),
+            Response(page(item("11", "二", "未交"), pager='<a href="?pageNum=3">下一页</a>')),
+            Response(page(item("12", "三", "未交"))),
+        )
+        self.assertEqual([row["id"] for row in CxApi(session=session).homeworks(COURSE)], ["10", "11", "12"])
+
+    def test_pagination_alone_cannot_confirm_an_empty_list(self, _sleep):
+        session = Session(Response(home()), Response('<div>读取失败</div><input id="totalPage" value="1">'))
+        with self.assertRaises(PlatformUnavailable):
+            CxApi(session=session).homeworks(COURSE)
+
+    def test_total_page_field_takes_priority_over_page_links(self, _sleep):
+        pager = ('<input id="totalPage" value="1">'
+                 '<a href="?pageNum=1">1</a><a href="?pageNum=5">5</a>')
+        session = Session(
+            Response(home()),
+            Response(page(item("9001", "一", "未交"), pager=pager)),
+        )
+        rows = CxApi(session=session).homeworks(COURSE)
+        self.assertEqual([row["id"] for row in rows], ["9001"])
+        self.assertEqual(len(session.calls), 2)
+
+    def test_official_homework_list_direct_link_is_used(self, _sleep):
+        links = [
+            "/mooc-ans/mooc2/work/list?courseId=101&classId=202&cpi=303&ut=s&enc=link-enc&openc=op",
+            "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/list?courseId=101&classId=202&cpi=303&ut=s&enc=link-enc&openc=op",
+        ]
+        for link in links:
+            with self.subTest(link=link):
+                homepage = ('<html><body><iframe src="%s"></iframe></body></html>'
+                            % link.replace("&", "&amp;"))
+                session = Session(
+                    Response(homepage),
+                    Response(page(item("9001", "一", "未交"))),
+                )
+                rows = CxApi(session=session).homeworks(COURSE)
+                self.assertEqual([row["id"] for row in rows], ["9001"])
+                self.assertEqual([call[1] for call in session.calls], [HOME_URL, LIST_URL])
+                self.assertEqual(session.calls[1][2]["params"], {
+                    "courseId": "101", "classId": "202", "cpi": "303", "ut": "s",
+                    "enc": "link-enc", "openc": "op", "pageNum": 1,
+                })
+
+    def test_direct_link_with_mismatched_course_params_is_rejected(self, _sleep):
+        for key, value in (("courseId", "999"), ("classId", "999"), ("cpi", "999")):
+            with self.subTest(key=key):
+                params = {"courseId": "101", "classId": "202", "cpi": "303",
+                          "ut": "s", "enc": "link-enc"}
+                params[key] = value
+                query = "&".join("%s=%s" % pair for pair in params.items())
+                link = "/mooc-ans/mooc2/work/list?%s" % query
+                session = Session(Response(home("enc-input", '<a href="%s">作业</a>' % link)))
+                with self.assertRaises(PlatformUnavailable):
+                    CxApi(session=session).homeworks(COURSE)
+                self.assertEqual({call[1] for call in session.calls}, {HOME_URL})
+
+    def test_script_tokens_and_non_official_links_are_ignored(self, _sleep):
+        homepage = (
+            '<html><body><script>var workEnc = "script-enc";</script>'
+            '<a href="https://evil.example/mooc-ans/mooc2/work/list?courseId=101">外链</a>'
+            '<a href="http://mooc1.chaoxing.com/mooc-ans/mooc2/work/list?courseId=101">http</a>'
+            '<a href="https://mooc1.chaoxing.com/mooc-ans/mooc2/work/dowork?courseId=101">作业</a>'
+            '</body></html>'
+        )
+        session = Session(Response(homepage))
+        with self.assertRaises(PlatformUnavailable):
+            CxApi(session=session).homeworks(COURSE)
+        self.assertEqual({call[1] for call in session.calls}, {HOME_URL})
+
+    def test_course_cpi_cannot_fall_back_to_user_id(self, _sleep):
+        session = Session(Response(home()), Response(page(item("9001", "一", "未交"))))
+        session.cookies.set("_uid", "303")
+        with self.assertRaises(PlatformUnavailable):
+            CxApi(session=session).homeworks({"courseId": "101", "clazzId": "202"})
+        self.assertEqual(session.calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

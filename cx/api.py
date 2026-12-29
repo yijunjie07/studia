@@ -11,6 +11,7 @@ from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.exam_errors import PlatformRefusal
 from core.log import Logger
 from cx.decode import decode_cards, decode_chapters, decode_course_list
+from cx.homework import LIST_URL as HOMEWORK_LIST_URL, MAX_PAGES, decode_homework_entry, decode_homework_page
 
 
 # A write refused this way needs the person, not another attempt: picture code, face check,
@@ -257,6 +258,35 @@ class CxApi(BaseAPIClient):
         return self._read(
             "GET", COURSES + "/mycourse/studentcourse", decode_chapters, "课程章节", params=params,
         )
+
+    def homeworks(self, course):
+        """Read standalone homework summaries without opening an individual assignment."""
+        course_id = str(course.get("courseId") or "").strip()
+        clazz_id = str(course.get("clazzId") or "").strip()
+        cpi = str(course.get("cpi") or "").strip()
+        if not all(value.isdigit() for value in (course_id, clazz_id, cpi)):
+            raise PlatformUnavailable("课程缺少有效的课程、班级或选课信息")
+        if course.get("classId") and str(course["classId"]) != clazz_id:
+            raise PlatformUnavailable("课程班级参数不一致")
+        home_params = {"courseid": course_id, "clazzid": clazz_id, "cpi": cpi, "ut": "s"}
+        entry = self._read(
+            "GET", COURSES + "/mycourse/studentcourse",
+            lambda text: decode_homework_entry(text, course_id, clazz_id, cpi),
+            "作业入口", params=home_params,
+        )
+        items = {}
+        total_pages = 1
+        for page in range(1, MAX_PAGES + 1):
+            params = dict(entry, pageNum=page)
+            data = self._read("GET", HOMEWORK_LIST_URL, decode_homework_page, "作业列表", params=params)
+            total_pages = max(total_pages, data["total_pages"])
+            if total_pages > MAX_PAGES:
+                raise PlatformUnavailable("作业超过 %d 页，请在学习通查看" % MAX_PAGES)
+            for row in data["items"]:
+                items.setdefault(row["id"], row)
+            if not data["items"] or page >= total_pages:
+                break
+        return list(items.values())
 
     def cards_for(self, course, chapter):
         defaults, cards = {}, []

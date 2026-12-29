@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 import core.log
 from mooc.exam_api import ExamError, ExamServiceError, TaskUnavailableError
 from cx.exam_api import CxExamAPI
+from cx.main import CxHandler
 from mooc.paper import paper_display_name
 from ai.client import AIClient, AIError, AIServiceError
 from mooc.answer import AnswerRunner
@@ -42,7 +43,7 @@ from web.courses import Courses, _course, _task_id
 from web.errors import HttpError, NeedsRetry
 from web.exam_entry import ExamEntry
 from web.login import PASSPORT_LAPSED, Login
-from web.platforms import OLD_IDS, PLATFORMS, Platform, course_features
+from web.platforms import OLD_IDS, PLATFORMS, Platform, course_features, read_only_course
 from web.preferences import Preferences
 from web.qa import Qa, answer_options, ask_texts
 from web import icve, sandbox
@@ -252,8 +253,8 @@ class Studia:
                 platform.client, platform.rows, platform.entries, platform.cache = None, [], {}, {}
                 platform.unread = []
                 platform.score_reads = {}
-                if platform.id == "cx":
-                    platform.epoch += 1
+                platform.catalog_versions.clear()
+                platform.epoch += 1
                 platform.lapsed = False
 
     def passport(self, platform):
@@ -393,6 +394,8 @@ class Studia:
         if kind not in allowed:
             raise HttpError(400, "这个平台暂不支持该操作")
         row = self.courses.find_row(platform, course_id)
+        if read_only_course(platform.id, row):
+            raise HttpError(400, "翻转课请在智慧树学习")
         room = self.qa.room(platform, row) if kind in ("qa", "ask") else None  # reads the score: before the lock
         shares = (platform.cache.get(("shares", (row.get("zhs") or {}).get("courseId"))) or (0, None))[1]
         if kind == "study" and not course_features(platform.id, row)["study"]:
@@ -1083,6 +1086,8 @@ class Studia:
             blocked = getattr(handler, "blocked", None)
             if blocked is not None:
                 raise blocked
+            if isinstance(handler, CxHandler) and handler.locked_count and not handler.cancel_event.is_set():
+                raise NeedsRetry("还有 %d 个章节未解锁，请在学习通确认开放后继续" % handler.locked_count)
         finally:
             findings = getattr(handler, "findings", None)
             if isinstance(findings, (list, tuple)) and findings:

@@ -88,6 +88,16 @@ function pageClick(event) {
     const [pid, ...rest] = papersFresh.dataset.papersFresh.split(":"), p = platformOf(pid), c = courseOf(pid, rest.join(":"));
     if (p && c) { loadPapers(p, c, true, true); if (c.shares) loadEarned(p, c, true); }
   }
+  const unitsFresh = t.closest("[data-units-fresh]");
+  if (unitsFresh) {
+    const [pid, ...rest] = unitsFresh.dataset.unitsFresh.split(":");
+    const cid = rest.join(":");
+    loadUnits(pid, cid, true).then((updated) => {
+      if (!updated || pid !== "cx") return;
+      const p = platformOf(pid), c = courseOf(pid, cid);
+      if (p?.features.answer && c && c.features?.answer !== false) loadPapers(p, c, true);
+    });
+  }
   const retry = t.closest("[data-units-retry]");
   if (retry) { const [pid, ...rest] = retry.dataset.unitsRetry.split(":"); delete state.units[retry.dataset.unitsRetry]; loadUnits(pid, rest.join(":")); repaint(); }
 }

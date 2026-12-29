@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from core.settings import SettingsStore
 from core.auth import PlatformUnavailable
@@ -83,6 +83,18 @@ class CxStudyEndToEndTest(unittest.TestCase):
         self.assertEqual(job["state"], "done")
         self.assertEqual(len(client.writes), 1)
 
+    def test_locked_course_shows_waiting_in_history_and_no_estimated_percentage(self):
+        chapters = [{"name": "目录", "chapters": [{"id": "2", "name": "第二章", "locked": True,
+                                                      "available": False, "lock_reason": "前置任务未完成"}]}]
+        with patch.object(Client, "chapters", return_value=chapters):
+            job, client = self.start([])
+            units = self.app.courses.units("cx", "101:202")
+        self.assertEqual(job["state"], "waiting")
+        self.assertIn("未解锁", job["summary"])
+        self.assertIsNone(units["progress"])
+        self.assertEqual(units["chapters"][0]["units"][0]["note"], "前置任务未完成")
+        self.assertEqual(client.writes, [])
+
     def test_already_done_unit_is_reported_done_without_a_write(self):
         job, client = self.start([{"type": "document", "jobid": "d1", "job": True,
                                    "property": {"name": "已学文档"}, "isPassed": True}])
@@ -137,7 +149,7 @@ class CxCourseFrontendTest(unittest.TestCase):
             "api.js": 'export const ago=String, api=async()=>({}), blocker=()=>"", key=(...x)=>x.join(":"), runOf=()=>[], selectedOf=()=>new Set(), session={}, state={history:[],papers:{},paperErrors:{},jobs:[],earned:{}}, toast=()=>{};',
             "sidebar.js": 'export const hoursLeft=String, qaClock=()=>"", qaLeft=()=>0, qaSoon=()=>false, rescanLink=()=>"";',
             "motion.js": 'export const LABEL={}, page={style:{setProperty(){}},querySelectorAll:()=>[]}, setPage=()=>{}, setQuiet=()=>{};',
-            "units.js": 'export const gridHtml=()=>"", loadUnits=()=>{}, unitsOf=()=>[];',
+            "units.js": 'export const forgetUnits=()=>{}, refreshingUnits=()=>false, gridHtml=()=>"", loadUnits=()=>{}, unitsOf=()=>[];',
             "player.js": 'export const PAPER_TONE={}, answerRows=()=>[], cellsHtml=()=>"", isAnswer=()=>false, paperWord=String, questionStates=()=>[];',
             "jobs.js": 'export const examCode=async()=>true, repaint=()=>{}, startJob=async()=>true;',
         }

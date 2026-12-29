@@ -1,5 +1,6 @@
 """职教云自动学习：读目录、上报课件进度，每个课件写完都回查平台上的进度。"""
 import random
+import re
 import threading
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from typing import Any, Dict, Iterator, List
@@ -21,6 +22,18 @@ MAX_LEVEL = 5  # 父节点 1、子节点 2、课件 3; deeper than any course se
 # One report adds at most five seconds of study time, however much it claims (seen 2026-12-25).
 REPORT_SECONDS = 5
 FIELDS = ("id", "name", "fileType", "courseId", "courseInfoId", "speed")
+_UNLEARNABLE = re.compile(r"该?(?:资源|课件|文件)类型(?:无法学习|不支持学习)(?:[，,]请核对数据)?[。.!！]?")
+
+
+class _UnlearnableResource(RuntimeError):
+    """The platform refused this courseware type as not learnable."""
+
+
+def _unlearnable_message(payload) -> str:
+    if not isinstance(payload, dict) or str(payload.get("code")) != "500":
+        return ""
+    message = str(payload.get("msg") or payload.get("message") or "").strip()
+    return message if _UNLEARNABLE.fullmatch("".join(message.split())) else ""
 
 
 def is_fast(course: Dict[str, Any]) -> bool:
@@ -175,8 +188,7 @@ class ZjyHandler:
         try:
             cell = self.client.cell_info(node["id"], course["classId"])
             if not is_done(cell.get("studentStudyRecord") or {}):
-                self.report(cell, rule, node, course)
-                record = self.client.cell_info(node["id"], course["classId"]).get("studentStudyRecord") or {}
+                record = self.report(cell, rule, node, course)
                 if not is_done(record):
                     self._course_failed = True
                     self.logging.warning("职教云 · 课程「%s」· 资源「%s」（类型：%s）上报后回查进度是 %s%%",
@@ -188,6 +200,9 @@ class ZjyHandler:
             self.logging.info("职教云 · 课程「%s」· 已完成「%s」（%s）", self._current_course_name, name, kind or "资源")
             self.cancel_event.wait(random.uniform(1.0, 2.0))
             return "success"
+        except _UnlearnableResource as exc:
+            self.logging.warning("职教云 · 课程「%s」· 跳过「%s」· %s", self._current_course_name, name, exc)
+            return "skipped"
         except CancelledError:
             return "cancelled"
         except (AuthenticationExpired, RequestRateLimited):
@@ -201,24 +216,33 @@ class ZjyHandler:
             self._record_finding("resource_error", name, kind, str(exc), node)
             return "error"
 
-    def report(self, cell, rule, node, course) -> None:
-        """Report one courseware the way its page does: opened, then learned to the end."""
+    def report(self, cell, rule, node, course) -> Dict[str, Any]:
+        """Return the platform's last progress check, including a completion observed during backoff."""
         for record in self._records(cell, rule, node, course):
             with self._pace.turn(self.cancel_event):
                 delay = self._send(record)
-            if delay:
+            if delay is not None:
                 self.logging.warning("职教云 · 操作过于频繁，等待 %s 秒后核对「%s」进度", delay, node.get("name"))
                 with self._pace.turn(self.cancel_event):
-                    current = self.client.cell_info(node["id"], course["classId"]).get("studentStudyRecord")
-                    if is_done(current or {}):
-                        return
+                    check = self.client.cell_info(node["id"], course["classId"])
+                    current = check.get("studentStudyRecord")
+                    # An explicit null means unopened. A missing or malformed record proves nothing.
+                    if "studentStudyRecord" not in check:
+                        raise RequestRateLimited("职教云限流后未查到课件进度，请稍后核对")
+                    if current is not None:
+                        speed = str(current.get("speed")) if isinstance(current, dict) else ""
+                        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", speed):
+                            raise RequestRateLimited("职教云限流后课件进度不明确，请稍后核对")
+                        if is_done(current):
+                            return current
                     # A record now exists: never start an already opened document or video over.
                     if current and record["studyTime"] == 1 and record["totalNum"] > 1:
                         continue
-                    if self._send(record):
+                    if self._send(record) is not None:
                         raise RequestRateLimited("职教云操作仍过于频繁，请稍后继续学习")
             if self.cancel_event.wait(random.uniform(0.5, 1.0)):
                 raise CancelledError()
+        return self.client.cell_info(node["id"], course["classId"]).get("studentStudyRecord") or {}
 
     def _records(self, cell, rule, node, course) -> Iterator[Dict[str, Any]]:
         base = {"courseInfoId": course["courseInfoId"], "classId": course["classId"], "sourceId": node["id"]}
@@ -259,8 +283,11 @@ class ZjyHandler:
         finally:
             self._pace.defer(random.uniform(2.0, 3.0))
         delay = study_retry_after(response)
-        if delay:
+        if delay is not None:
             self._pace.defer(delay)
         else:
+            reason = _unlearnable_message(response)
+            if reason:
+                raise _UnlearnableResource(reason)
             check_study_response(response)
         return delay

@@ -38,7 +38,7 @@ async function api(path, { method = "GET", body } = {}) {
 }
 
 const state = {
-  platforms: [], courses: {}, papers: {}, paperErrors: {}, units: {}, selected: {}, earned: {}, qaDraft: {}, qaPosts: {}, qaRoom: {}, qaPeers: null, qaOpen: new Set(),
+  platforms: [], courses: {}, papers: {}, paperErrors: {}, paperNotices: {}, units: {}, selected: {}, earned: {}, qaDraft: {}, qaPosts: {}, qaRoom: {}, qaPeers: null, qaOpen: new Set(),
   jobs: [], siteJobs: 0, openReports: 0, runs: {}, focus: null, jobLimit: 4, zhsParallel: false, issueReport: true, history: [], view: "", loginToken: { cancelled: true }, returnTo: "", lastDone: null,
   current: store.get("studia-platform", ""), meOpen: false, adminTab: "people", logFilter: "all", accountEdit: null, passwordSent: null, adminEdit: null, pausedOpen: new Set(),
   adminLists: {}, adminOpen: null, reportOpen: null, timelineRange: 7, myReports: null, myReportsSeen: 0, adaptOn: true, shownIssueJobs: new Set(), pendingIssues: [],

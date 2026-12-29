@@ -1,6 +1,6 @@
 // A course's unit grid and the tips over its cells.
 import { $, esc } from "./base.js";
-import { api, key, runOf, state } from "./api.js";
+import { api, key, runOf, session, state, toast } from "./api.js";
 import { repaint } from "./jobs.js";
 
 /* ---------------------------------------------------------------- units (course grid) */
@@ -30,19 +30,42 @@ function tally(chapters) {
   for (const ch of chapters) for (const u of ch.units) { t.all += 1; t[u.state] = (t[u.state] || 0) + 1; }
   return t;
 }
-const unitsOf = (k) => state.units[k]?.chapters || null;
+
+// The last request for each course owns the result. Removing it also retires in-flight reads.
+const unitReads = new Map();
+let unitsOwner;
+function syncUnitsOwner() {
+  const owner = `${session.mode}:${session.user?.id || "local"}`;
+  if (unitsOwner !== undefined && owner !== unitsOwner) {
+    state.units = {};
+    unitReads.clear();
+  }
+  unitsOwner = owner;
+}
+
+function forgetUnits(pid, cid) {
+  const matches = (k) => cid ? k === key(pid, cid) : k.startsWith(`${pid}:`);
+  for (const k of Object.keys(state.units)) if (matches(k)) delete state.units[k];
+  for (const k of unitReads.keys()) if (matches(k)) unitReads.delete(k);
+}
+
+const refreshingUnits = (k) => unitReads.get(k)?.force;
+const unitsOf = (k) => { syncUnitsOwner(); return state.units[k]?.chapters || null; };
 function findUnit(k, id) {
   for (const ch of unitsOf(k) || []) for (const u of ch.units) if (u.id === id) return u;
   return null;
 }
 
-function gridHtml(k) {
+function gridHtml(k, readOnly = false) {
+  syncUnitsOwner();
   const data = state.units[k];
   if (!data) return `<div class="grid loading">正在读取学习单元…</div>`;
   if (data.error) return `<div class="grid loading">${esc(data.error)} · <button class="link" data-units-retry="${esc(k)}">重试</button></div>`;
   if (!data.chapters.length) return `<div class="empty">${state.units[k].bare ? "老师没有在这门课放课件" : "这门课没有可学习的单元"}</div>`;
   const t = tally(data.chapters);
-  const legend = [["done", "完成"], ["running", "进行中"], ["queued", "待学"], ["waiting", "等你操作"], ["failed", "失败"], ["skipped", "跳过"]]
+  const locked = t.waiting && data.chapters.some((ch) => ch.units.some((u) => u.state === "waiting" && u.kind === "章节"));
+  const legend = readOnly ? [["done", "完成"], ["skipped", "待确认"]] :
+    [["done", "完成"], ["running", "进行中"], ["queued", "待学"], ["waiting", locked ? "未解锁" : "等你操作"], ["failed", "失败"], ["skipped", "跳过"]]
     .filter(([s]) => t[s] || s === "done" || s === "queued");
   const fresh = state.stamped && Date.now() - state.stamped.at < 900 ? state.stamped.id : null;
   // The chapter being studied; between two units nothing runs, so fall back to the next unfinished one.
@@ -64,22 +87,34 @@ function markLive(k) {
   }
 }
 
-const loadingUnits = new Set();
 async function loadUnits(pid, cid, force = false) {
+  syncUnitsOwner();
   const k = key(pid, cid);
-  if (loadingUnits.has(k) || (state.units[k] && !force)) return;
-  loadingUnits.add(k);
+  if (!force && (state.units[k] || unitReads.has(k))) return;
+  const request = { force };
+  unitReads.set(k, request);
+  if (force) repaint();
   try {
     const read = await api(`/api/platforms/${pid}/units?course=${encodeURIComponent(cid)}${force ? "&fresh=1" : ""}`);
-    state.units[k] = { chapters: read.chapters, bare: (state.courses[pid] || []).find((c) => c.id === cid)?.kind === "zjy" };
+    syncUnitsOwner();
+    if (unitReads.get(k) !== request) return;
+    const course = (state.courses[pid] || []).find((c) => c.id === cid);
+    state.units[k] = { chapters: read.chapters, bare: course?.kind === "zjy" };
     markLive(k);
-    // 学习通 has no progress in its course list; the server works it out from these task points.
-    const course = read.progress != null && (state.courses[pid] || []).find((c) => c.id === cid);
-    if (course) course.progress = read.progress;
+    // A locked chapter has an unknown number of task points. Clear an older percentage too.
+    if (course && "progress" in read) course.progress = read.progress;
+    return true;
+  } catch (error) {
+    syncUnitsOwner();
+    if (unitReads.get(k) !== request) return;
+    if (!state.units[k]?.chapters) state.units[k] = { error: error.message };
+    else if (force) toast(error.message || "刷新目录失败，请重试");
+  } finally {
+    if (unitReads.get(k) === request) {
+      unitReads.delete(k);
+      repaint();
+    }
   }
-  catch (error) { if (!state.units[k]?.chapters) state.units[k] = { error: error.message }; }
-  finally { loadingUnits.delete(k); }
-  repaint();
 }
 
 const TOUCH = matchMedia("(hover: none)").matches;
@@ -100,4 +135,4 @@ document.addEventListener("mouseover", (event) => {
   tip.classList.add("show");
 });
 
-export { TOUCH, findUnit, gridHtml, loadUnits, markLive, tally, unitsOf };
+export { TOUCH, findUnit, forgetUnits, gridHtml, loadUnits, markLive, refreshingUnits, tally, unitsOf };

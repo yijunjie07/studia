@@ -5,13 +5,16 @@ import base64
 import hashlib
 import io
 import json
+import math
 import re
 import threading
 import time
 import zipfile
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
-from typing import Any, Dict, List, Optional
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+from typing import Any, Dict, List, NamedTuple, Optional
 from urllib.parse import urlsplit
 
 import requests
@@ -46,24 +49,74 @@ def platform_message(payload) -> str:
     return str(msg).strip()[:60] if msg else ""
 
 
-def study_retry_after(payload) -> int:
+MAX_RETRY_AFTER = 300  # longer or unstated 429 cooldowns stop the task instead of sleeping blindly
+
+
+class _StudyHttpLimit(NamedTuple):
+    """Keep the HTTP header distinct from any fields supplied by a JSON payload."""
+    seconds: int
+
+
+def _checked_delay(seconds: int) -> int:
+    # RFC 9110 permits Retry-After: 0. The handler still applies its normal
+    # account-wide write spacing in the finally block, so this cannot create a
+    # tight retry loop.
+    if not 0 <= seconds <= MAX_RETRY_AFTER:
+        raise RequestRateLimited("职教云限流等待时间无效或超过 5 分钟，请稍后继续学习")
+    return seconds
+
+
+def _header_delay(value: str) -> int:
+    text = value.strip() if isinstance(value, str) else ""
+    if re.fullmatch(r"[0-9]{1,10}", text):
+        return _checked_delay(int(text))
+    # RFC HTTP-date, including the older asctime form where UTC is implicit.
+    legacy = re.fullmatch(r"[A-Za-z]{3} [A-Za-z]{3} [ 0-9]\d \d\d:\d\d:\d\d \d{4}", text)
+    if len(text) <= 64 and (text.endswith(" GMT") or legacy):
+        try:
+            when = parsedate_to_datetime(text)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            return _checked_delay(math.ceil(when.timestamp() - time.time()))
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+    raise RequestRateLimited("职教云限流（HTTP 429）的 Retry-After 格式不正确，请稍后重试")
+
+
+def _message_delay(payload) -> int:
+    # Require one unambiguous duration. Do not pick a suffix of a negative or fractional number.
+    message = str(payload.get("msg") or payload.get("message") or "") if isinstance(payload, dict) else ""
+    compact = "".join(message.split())
+    hint = re.search(r"(?:稍等|等待|请在|^|[，,。:：])([0-9]{1,6})(分钟|秒)(?:后(?:再试|重试))?", compact)
+    if not hint or len(re.findall(r"[0-9]+(?:小时|分钟|秒)", compact)) != 1:
+        raise RequestRateLimited("职教云操作过于频繁，未给出明确等待时间，请稍后重试")
+    return _checked_delay(int(hint[1]) * (60 if hint[2] == "分钟" else 1))
+
+
+def study_retry_after(payload) -> Optional[int]:
     """Only an explicit refusal with a wait time allows another study write."""
-    if not isinstance(payload, dict) or str(payload.get("code")) != "500":
-        return 0
+    if isinstance(payload, _StudyHttpLimit):
+        return payload.seconds
+    if not isinstance(payload, dict):
+        return None
+    code = str(payload.get("code"))
+    if code == "429":
+        return _message_delay(payload)
     message = str(payload.get("msg") or payload.get("message") or "")
-    if "操作过于频繁" not in message:
-        return 0
-    match = re.search(r"请稍等\s*([1-9]\d{0,2})\s*(分钟|秒)\s*后再试", message)
+    if code != "500" or "操作过于频繁" not in message:
+        return None
+    match = re.search(r"请稍等\s*([0-9]{1,6})\s*(分钟|秒)\s*后再试", message)
     if not match:
         raise RequestRateLimited("职教云操作过于频繁，请稍后重试")
-    return int(match[1]) * (60 if match[2] == "分钟" else 1)
+    return _checked_delay(int(match[1]) * (60 if match[2] == "分钟" else 1))
 
 
 class StudyPace:
     """All courses and worker clones of one login share the same study-write budget."""
 
     def __init__(self):
-        self.lock = threading.Lock()
+        # Reentrant: turn() holds the lock across the write, which defers the next slot.
+        self.lock = threading.RLock()
         self.next_write = 0.0
 
     @contextmanager
@@ -83,7 +136,9 @@ class StudyPace:
         raise CancelledError()
 
     def defer(self, seconds):
-        self.next_write = time.monotonic() + seconds
+        # Never shorten a cooldown another course already set.
+        with self.lock:
+            self.next_write = max(self.next_write, time.monotonic() + seconds)
 
 
 class ZjyApi(BaseAPIClient):
@@ -226,14 +281,17 @@ class ZjyApi(BaseAPIClient):
                                      json={"param": encrypt_param(record, self.access_token)},
                                      timeout=(10, 30), allow_redirects=False)
         try:
-            if response.status_code == 429:
-                raise RequestRateLimited("平台请求过于频繁，请稍后重试")
             if response.status_code in (401, 403):
                 raise AuthenticationExpired("平台登录已过期或无权访问")
             try:
                 data = response.json()
             except ValueError:
                 data = None
+            if response.status_code == 429:
+                header = response.headers.get("Retry-After")
+                if header is not None:
+                    return _StudyHttpLimit(_header_delay(header))
+                return _StudyHttpLimit(_message_delay(data))
             if response.status_code != 200:
                 message = platform_message(data)
                 raise RuntimeError("职教云返回 HTTP %s%s" % (response.status_code, "（%s）" % message if message else ""))

@@ -16,6 +16,7 @@ from core.auth import AuthenticationExpired
 from core.exam_errors import ExamError, ExamServiceError, PlatformRefusal, TaskUnavailableError
 from core.issue_check import make_finding
 from core.text import clean_html_text
+from cx.catalog import load_catalog, shared_cache
 from cx.questions import FONT_ERROR, answer_record, decode_work_page, runner_questions
 from cx.rules import card_passed
 
@@ -139,14 +140,7 @@ class CxExamAPI:
     def __init__(self, client, catalog_cache=None):
         self.client = client
         self.session = client.session
-        # Chapters/cards read once per client (shared with the study handler, cleared by Courses.forget):
-        # "courseId:clazzId" -> (("name", [(chapter, defaults, cards), ...]),).
-        if catalog_cache is None:
-            catalog_cache = getattr(client, "_catalog_cache", None)
-            if catalog_cache is None:
-                catalog_cache = {}
-                setattr(client, "_catalog_cache", catalog_cache)
-        self._catalog_cache = catalog_cache
+        self._catalog_cache = shared_cache(client, catalog_cache)
         self._papers = {}
         self._last_records = {}
 
@@ -156,28 +150,14 @@ class CxExamAPI:
 
     def _discover(self, course):
         """Chapters and their cards, read once per client until Courses.forget clears it."""
-        key = "%s:%s" % (_value(course, "courseId", "id"), _value(course, "clazzId", "classId"))
-        cached = self._catalog_cache.get(key)
-        if cached is None:
-            groups = []
-            for group in self.client.chapters(course):
-                chapters = []
-                for chapter in group.get("chapters", ()):
-                    if not chapter.get("id"):
-                        continue
-                    defaults, cards = self.client.cards_for(course, chapter)
-                    chapters.append((chapter, defaults, cards))
-                groups.append({"name": group.get("name") or "章节", "chapters": chapters})
-            cached = (groups,)
-            self._catalog_cache[key] = cached
-        return cached[0]
+        return load_catalog(self.client, course, self._catalog_cache)
 
     def catalog(self, course, category=None):
         """Only chapter task-point work cards; homework and exam entrances stay out of M2."""
         items = []
         for group in self._discover(course):
             for chapter, defaults, cards in group["chapters"]:
-                if not chapter.get("available", True):
+                if chapter.get("locked") or not chapter.get("available", True):
                     continue
                 for card in cards:
                     item = work_item(course, card, defaults=defaults)
