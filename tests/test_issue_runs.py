@@ -194,7 +194,54 @@ class StudiaRunTest(unittest.TestCase):
             check, filed = got[0]
             self.assertEqual(check["items"][0]["name"], "互动实验")
             self.assertEqual(filed["story"]["problems"][0]["name"], "互动实验")
+            self.assertEqual((check["job_state"], filed["state"]), ("partial", "partial"))
             self.assertTrue(data["issue_check"]["filed"])
+
+    def test_unknown_file_handled_by_fallback_keeps_its_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            got = []
+            app = self._studia(directory, got)
+            for parser in ("mooc.unit", "zjy.unit"):
+                finding = make_finding("unknown_type", name="附件", kind="file",
+                                       evidence={"unit": {"parser": parser, "data": {"id": 42}}})
+                data = self._job(app, [finding])
+                app.publish({"type": "progress", "kind": "unit", "name": "附件", "key": "42",
+                             "status": "done", "job": data["id"]})
+                app._run_job(data, lambda: "学习完成", None)
+                self.assertEqual((data["state"], data["summary"]), ("done", "学习完成"))
+                self.assertEqual(got[-1][0]["items"][0]["code"], "unknown_type")
+
+    def test_same_named_files_have_independent_completion_states(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self._studia(directory, [])
+            data = self._job(app, [make_finding("unknown_type", name="附件", kind="file",
+                                               evidence={"unit": {"parser": "zjy.unit", "data": {"id": uid}}})
+                                   for uid in (42, 43)])
+            for uid, status in (("42", "done"), ("43", "skipped")):
+                app.publish({"type": "progress", "kind": "unit", "name": "附件", "key": uid,
+                             "status": status, "job": data["id"]})
+            app._run_job(data, lambda: "学习完成", None)
+            self.assertEqual(data["state"], "partial")
+            self.assertIn("1 项需人工处理", data["summary"])
+
+    def test_resumed_study_only_counts_problems_still_present(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self._studia(directory, [])
+            data = self._job(app)
+            attempts = iter(["旧资源", "新资源"])
+
+            def target():
+                name = next(attempts)
+                data["findings"].append(make_finding("skipped_unit", name=name))
+                if name == "旧资源":
+                    data["hold"] = "queue"
+                    data["cancel"].set()
+                return "学习完成"
+
+            app._run_job(data, target, None)
+            self.assertEqual(data["state"], "partial")
+            self.assertIn("1 项需人工处理", data["summary"])
+            self.assertIn("新资源", data["summary"])
 
     def test_answer_captures_only_the_papers_that_reach_a_report(self):
         from core.ai_config import AIConfig

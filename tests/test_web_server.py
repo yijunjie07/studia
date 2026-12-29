@@ -805,6 +805,47 @@ class WebServerTest(unittest.TestCase):
         self.assertIn("请先选择试卷", json.loads(body)["error"])
         self.assertEqual(self.app.jobs_state()["jobs"], [])
 
+    def test_cx_draft_preview_is_on_demand_and_never_becomes_an_answer_task(self):
+        client = _CxCatalogClient(lambda row: [
+            {"id": "101", "name": "练习", "status": "暂存", "preview": True},
+            {"id": "102", "name": "测验", "status": "已提交", "preview": True},
+        ])
+        draft = {"questions": [{"title": "题目", "options": [], "answer": "草稿内容", "note": ""}]}
+        client.homework_preview = Mock(return_value=draft)
+        platform = self._cx_platform(client)
+        _, page = self.request("GET", "/api/platforms/cx/tasks?course=101:202")
+        rows = json.loads(page)["tasks"]
+        self.assertTrue(rows[1]["preview"])
+        self.assertFalse(rows[1]["available"])
+        self.assertFalse(rows[2].get("preview"))
+        client.homework_preview.assert_not_called()
+        route = "/api/platforms/cx/homework-preview"
+        params = {"course": "101:202", "task": "homework-101"}
+        for request, expected in ((dict(params, course="101:203"), 404), (dict(params, course=[]), 400),
+                                  (dict(params, task="work-9"), 400), (dict(params, task="homework-102"), 409),
+                                  (dict(params, task=101), 400), (dict(params, url="other"), 400)):
+            self.assertEqual(self.request("POST", route, body=request)[0], expected)
+        client.homework_preview.assert_not_called()
+        status, body = self.request("POST", route, body=params)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), draft)
+        client.homework_preview.assert_called_once_with(platform.rows[0], "101")
+        self.assertNotIn("草稿内容", repr(platform.cache))
+        self.assertNotIn("homework-101", platform.entries["101:202"])
+        for error, expected in ((CxCaptchaRequired("验证"), 409), (RequestRateLimited("限流"), 503),
+                                (PlatformUnavailable("读取失败"), 502), (AuthenticationExpired("登录过期"), 503)):
+            client.signed_in = Mock(return_value=None)
+            client.homework_preview.side_effect = error
+            self.assertEqual(self.request("POST", route, body=params)[0], expected)
+
+        def switched(*args):
+            platform.client = Mock()
+            return draft
+        client.homework_preview.side_effect = switched
+        status, body = self.request("POST", route, body=params)
+        self.assertEqual(status, 409)
+        self.assertNotIn("草稿内容", str(json.loads(body)))
+
     def test_cx_client_without_homeworks_still_lists_chapter_quizzes(self):
         platform = self._cx_platform(_CxOldClient())
         status, body = self.request("GET", "/api/platforms/cx/tasks?course=101:202")

@@ -3,7 +3,7 @@ import random
 import re
 import threading
 from concurrent.futures import CancelledError, ThreadPoolExecutor
-from typing import Any, Dict, Iterator, List
+from typing import Any, Dict, Iterator, List, Optional
 
 from core.api_client import RequestRateLimited
 from core.auth import AuthenticationExpired
@@ -274,20 +274,21 @@ class ZjyHandler:
         if total > 1 or cell.get("studentStudyRecord"):
             yield dict(base, actualNum=total, lastNum=total, totalNum=total, studyTime=REPORT_SECONDS)
 
-    def _send(self, record) -> int:
+    def _send(self, record) -> Optional[int]:
         """Send once under the account lock; return the server's requested pause on a refusal."""
         if self.cancel_event.is_set():
             raise CancelledError()
         try:
             response = self.client.study_record(record)
         finally:
-            self._pace.defer(random.uniform(2.0, 3.0))
+            self._pace.defer(self._pace.spacing(random.uniform(2.0, 3.0)))
         delay = study_retry_after(response)
         if delay is not None:
-            self._pace.defer(delay)
-        else:
-            reason = _unlearnable_message(response)
-            if reason:
-                raise _UnlearnableResource(reason)
-            check_study_response(response)
-        return delay
+            self._pace.note_limit(delay)
+            return delay
+        reason = _unlearnable_message(response)
+        if reason:
+            raise _UnlearnableResource(reason)
+        check_study_response(response)
+        self._pace.note_success()
+        return None

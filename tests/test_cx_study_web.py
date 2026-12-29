@@ -72,10 +72,39 @@ class CxStudyEndToEndTest(unittest.TestCase):
     def test_unknown_card_reaches_real_issue_check(self):
         job, _ = self.start([{"type": "experiment", "jobid": "x1",
                               "property": {"name": "实验室任务"}, "job": True}])
-        self.assertEqual(job["state"], "done")
+        self.assertEqual(job["state"], "partial")
+        self.assertIn("1 项需人工处理", job["summary"])
+        self.assertIn("实验室任务", job["summary"])
+        self.assertEqual(job["issue_check"]["job_state"], "partial")
         codes = [item["code"] for item in job["issue_check"]["items"]]
         self.assertIn("unknown_type", codes)
         self.assertEqual(job["issue_check"]["items"][0]["evidence"]["unit"]["parser"], "cx.unit")
+
+    def test_skipped_task_is_visible_even_with_reports_off(self):
+        self.app.preferences.save_issue_report({"enabled": False})
+        job, client = self.start([
+            {"type": "document", "jobid": "d1", "job": True, "name": "文档"},
+            {"type": "live", "jobid": "l1", "job": True, "name": "直播"},
+            {"type": "experiment", "jobid": "x1", "job": True, "name": "实验", "isPassed": "false"},
+            {"type": "workid", "jobid": "w1", "job": True, "name": "测验"},
+            {"type": "vote", "jobid": "v1", "job": False, "name": "仅展示"},
+        ])
+        self.assertEqual(job["state"], "partial")
+        self.assertIn("2 项需人工处理", job["summary"])
+        self.assertIn("直播", job["summary"])
+        self.assertEqual(len(client.writes), 1)
+        self.assertNotIn("issue_check", job)
+        with self.app.lock:  # the job is remembered and saved under the same lock
+            self.assertEqual(self.app._saved()["history"][0]["state"], "partial")
+
+    def test_explicitly_passed_unsupported_tasks_need_no_action(self):
+        job, client = self.start([
+            {"type": "live", "jobid": "l1", "job": True, "isPassed": True},
+            {"type": "experiment", "jobid": "x1", "job": True, "isPassed": True},
+        ])
+        self.assertEqual((job["state"], job["summary"]), ("done", "学习完成"))
+        self.assertEqual(client.writes, [])
+        self.assertNotIn("issue_check", job)
 
     def test_document_write_is_learned_through_real_runner(self):
         job, client = self.start([{"type": "document", "jobid": "d1", "job": True,
@@ -127,7 +156,8 @@ class CxStudyEndToEndTest(unittest.TestCase):
         self.assertIn("unverified_unit", [item["code"] for item in job["issue_check"]["items"]])
 
     def test_verification_stops_task_and_does_not_resend(self):
-        client = Client([{"type": "video", "jobid": "v1", "objectId": "o", "job": True,
+        client = Client([{"type": "experiment", "jobid": "x1", "job": True},
+                         {"type": "video", "jobid": "v1", "objectId": "o", "job": True,
                           "duration": 1, "property": {"name": "视频"}}])
         client.video_progress = Mock(side_effect=CxCaptchaRequired("请完成验证码"))
         self.app.platforms["cx"].client = client

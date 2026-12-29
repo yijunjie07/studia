@@ -532,10 +532,13 @@ class ZHSApi:
         result = self._request("GET", url, params=params, allow_redirects=False, origin=HIKE_PAGE)
         if 300 <= result.http_status < 400:
             raise PlatformResponseError("智慧树翻转课接口发生跳转，请稍后重试")
+        message = str(result.get("message") or result.get("msg") or "")
+        if str(result.get("code")) == "-12" or any(hint in message for hint in ("滑块验证", "验证码", "请完成安全验证")):
+            raise CaptchaRequired("请到智慧树网页完成验证，再刷新翻转课目录")
         for field in ("code", "status"):
             code = result.get(field)
             if code is not None and str(code) not in ("0", "200"):
-                raise ZHSApiError(code, clean_message(result.get("message") or result.get("msg") or ""))
+                raise ZHSApiError(code, clean_message(message))
         return result
 
     def hike_courses(self):

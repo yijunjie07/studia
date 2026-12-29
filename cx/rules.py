@@ -47,6 +47,9 @@ def card_state(card):
     kind = card_kind(card)
     if kind == "discussion" and card.get("job") is not True and prop.get("isJob") is not True:
         return "excluded"  # a topic to read, not to reply to
+    # Even an unfamiliar task can be explicitly marked complete by the platform.
+    if card.get("isPassed") is True:
+        return "done"
     if card.get("type") in SKIPPED or kind == "skipped":
         return "skipped"
     if kind == "unknown":

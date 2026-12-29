@@ -78,6 +78,7 @@ def _cx_homeworks(read, row):
         "status": item["status"], "deadline": item.get("deadline", ""), "score": None,
         "available": False, "done": item["status"] in ("已提交", "已批阅", "待批阅"),
         "reason": "请在学习通处理",
+        "preview": item["status"] == "暂存" and item.get("preview") is True,
     } for item in read(row)]
 
 
@@ -279,6 +280,29 @@ class Courses:
             if pid != "cx" or (cached and cached[1][0] is listed):
                 platform.entries[course_id] = listed
         return out
+
+    def homework_preview(self, body):
+        course, task = body.get("course"), body.get("task")
+        if (set(body) != {"course", "task"} or not isinstance(course, str)
+                or not re.fullmatch(r"[0-9]+:[0-9]+", course) or not isinstance(task, str)
+                or not re.fullmatch(r"homework-[0-9]+", task)):
+            raise HttpError(400, "请选择要预览的独立作业")
+        platform = self.app.platform("cx")
+        client = self.app.client(platform)
+        row = self.find_row(platform, course)
+        with platform.cache_lock:
+            items = platform.cache.get(("homeworks", course), (0, []))[1]
+            if platform.client is not client or not any(it["id"] == task and it.get("preview") for it in items):
+                raise HttpError(409, "请刷新作业列表后查看草稿")
+        try:
+            result = client.homework_preview(row, task.removeprefix("homework-"))
+        except AuthenticationExpired:
+            if platform.client is not client:
+                raise HttpError(409, "登录已更新，请刷新作业列表")
+            raise self.app.expire(platform)
+        if platform.client is not client:
+            raise HttpError(409, "登录已更新，请刷新作业列表")
+        return result
 
     def _read_tasks(self, platform, row):
         pid = platform.id

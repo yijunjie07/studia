@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import time
+from urllib.parse import parse_qsl, urlsplit
 
 import requests
 
@@ -11,7 +12,8 @@ from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.exam_errors import PlatformRefusal
 from core.log import Logger
 from cx.decode import decode_cards, decode_chapters, decode_course_list
-from cx.homework import LIST_URL as HOMEWORK_LIST_URL, MAX_PAGES, decode_homework_entry, decode_homework_page
+from cx.homework import (DRAFT_URL, LIST_URL as HOMEWORK_LIST_URL, MAX_PAGES, add_homework, decode_homework_draft,
+                         decode_homework_entry, decode_homework_page)
 
 
 # A write refused this way needs the person, not another attempt: picture code, face check,
@@ -24,6 +26,8 @@ logger = Logger(__name__).get_log()
 PASSPORT = "https://passport2.chaoxing.com"
 COURSES = "https://mooc2-ans.chaoxing.com/mooc2-ans"
 VISIT = "https://mooc1.chaoxing.com"
+COURSE_MIDDLE = VISIT + "/visit/stucoursemiddle"
+COURSE_SHELL = COURSES + "/mycourse/stu"
 UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148"
 # The QR sign-in lives on passport2's desktop page: with the phone UA, /login redirects to /mlogin, which has
 # no QR code (seen live 2026-12-10).
@@ -120,6 +124,8 @@ class CxApi(BaseAPIClient):
                     # A 403 on a write is the study rate guard; resending would dig deeper.
                     raise CxCaptchaRequired("学习通拒绝了这次学习写入，请到学习通 App 处理验证后再试")
                 raise AuthenticationExpired("学习通登录已过期或无权访问")
+            if method == "GET" and url == COURSE_MIDDLE and response.status_code == 302:
+                return response  # _homework_entry checks the one allowed destination.
             if response.status_code != 200:
                 raise PlatformUnavailable("学习通返回 HTTP %s" % response.status_code)
             final_path = getattr(response, "url", "") or ""
@@ -261,6 +267,49 @@ class CxApi(BaseAPIClient):
 
     def homeworks(self, course):
         """Read standalone homework summaries without opening an individual assignment."""
+        rows = self._homework_items(course)
+        for row in rows.values():
+            if row.pop("_draft", None):
+                row["preview"] = True
+        return list(rows.values())
+
+    def homework_preview(self, course, work_id):
+        """Recheck the list on demand. Read an existing draft once and never follow a redirect."""
+        if not re.fullmatch(r"[0-9]+", str(work_id)):
+            raise PlatformUnavailable("作业编号无效，请刷新列表")
+        row = self._homework_items(course).get(str(work_id))
+        params = row.get("_draft") if row else None
+        if not params:
+            raise PlatformUnavailable("没有可预览的暂存作业，请刷新列表")
+        text = self._text(self._request("GET", DRAFT_URL, params=params, headers={"Referer": HOMEWORK_LIST_URL}))
+        if _needs_person(text):
+            raise CxCaptchaRequired("学习通要求验证，请先在学习通处理")
+        try:
+            return decode_homework_draft(text, params)
+        except ValueError as exc:
+            raise PlatformUnavailable(str(exc)) from exc
+
+    def _homework_entry(self, course_id, clazz_id, cpi):
+        # studentcourse only contains chapters. The desktop homework tab gets its own workEnc.
+        enrollment = {"courseid": course_id, "clazzid": clazz_id, "cpi": cpi}
+        params = dict(enrollment, vc="1", ismooc2="1", v="2", pageHeader="8")
+        response = self._request("GET", COURSE_MIDDLE, params=params, headers={"User-Agent": DESKTOP_UA})
+        if response.status_code == 302:
+            target = response.headers.get("Location") or ""
+            response.close()
+            if not target.startswith(COURSE_SHELL + "?") or "#" in target:
+                raise PlatformUnavailable("学习通作业入口跳转异常")
+            fields = parse_qsl(urlsplit(target).query, keep_blank_values=True)
+            values = dict(fields)
+            if len(fields) != len(values) or any(values.get(k) != v for k, v in enrollment.items()):
+                raise PlatformUnavailable("学习通作业入口与当前课程不符")
+            response = self._request("GET", target, headers={"User-Agent": DESKTOP_UA})
+        try:
+            return decode_homework_entry(self._text(response), course_id, clazz_id, cpi)
+        except ValueError as exc:
+            raise PlatformUnavailable(str(exc)) from exc
+
+    def _homework_items(self, course):
         course_id = str(course.get("courseId") or "").strip()
         clazz_id = str(course.get("clazzId") or "").strip()
         cpi = str(course.get("cpi") or "").strip()
@@ -268,25 +317,22 @@ class CxApi(BaseAPIClient):
             raise PlatformUnavailable("课程缺少有效的课程、班级或选课信息")
         if course.get("classId") and str(course["classId"]) != clazz_id:
             raise PlatformUnavailable("课程班级参数不一致")
-        home_params = {"courseid": course_id, "clazzid": clazz_id, "cpi": cpi, "ut": "s"}
-        entry = self._read(
-            "GET", COURSES + "/mycourse/studentcourse",
-            lambda text: decode_homework_entry(text, course_id, clazz_id, cpi),
-            "作业入口", params=home_params,
-        )
+        entry = self._homework_entry(course_id, clazz_id, cpi)
+        enrollment = {"courseId": course_id, "classId": clazz_id, "cpi": cpi}
         items = {}
         total_pages = 1
         for page in range(1, MAX_PAGES + 1):
             params = dict(entry, pageNum=page)
-            data = self._read("GET", HOMEWORK_LIST_URL, decode_homework_page, "作业列表", params=params)
+            data = self._read("GET", HOMEWORK_LIST_URL, lambda text: decode_homework_page(text, enrollment=enrollment),
+                              "作业列表", params=params, headers={"User-Agent": DESKTOP_UA, "Referer": COURSE_SHELL})
             total_pages = max(total_pages, data["total_pages"])
             if total_pages > MAX_PAGES:
                 raise PlatformUnavailable("作业超过 %d 页，请在学习通查看" % MAX_PAGES)
             for row in data["items"]:
-                items.setdefault(row["id"], row)
+                add_homework(items, row)
             if not data["items"] or page >= total_pages:
                 break
-        return list(items.values())
+        return items
 
     def cards_for(self, course, chapter):
         defaults, cards = {}, []

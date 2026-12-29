@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import requests
 
 from core.auth import AuthenticationExpired, PlatformResponseError, PlatformUnavailable
-from zhs.api import ZHSApi, ZHSError
+from zhs.api import CaptchaRequired, ZHSApi, ZHSError
 from zhs.main import ZHSHandler, course_units
 
 
@@ -81,6 +81,19 @@ class HikeApiTest(unittest.TestCase):
         client.session.request.return_value = json_response({"code": 200, "rt": {"not": "a list"}})
         with self.assertRaises(PlatformResponseError):
             client.hike_resources(1)
+
+    def test_verification_interrupts_catalog_read_without_retry_or_redirect(self):
+        for payload in (
+            {"status": 200, "code": "-12", "rt": []},
+            {"status": 500, "msg": "请完成滑块验证"},
+            {"message": "请完成安全验证", "rt": []},
+        ):
+            with self.subTest(payload=payload):
+                client = make_api()
+                client.session.request.return_value = json_response(payload)
+                with self.assertRaisesRegex(CaptchaRequired, "智慧树.*验证"):
+                    client.hike_resources(1)
+                client.session.request.assert_called_once()
 
     def test_my_course_list_reads_hike_only_with_uuid_and_dedupes_rows(self):
         client = make_api()
@@ -179,6 +192,35 @@ class HikeApiTest(unittest.TestCase):
 
 
 class HikeUnitsTest(unittest.TestCase):
+    def test_resource_kind_requires_file_metadata_for_non_video_nodes(self):
+        client = Mock()
+        client.hike_resources.return_value = [{"name": "第一章", "childList": [
+            {"id": 1, "dataType": "3"},
+            {"id": 2, "dataType": None, "fileId": "888"},
+            {"id": 3, "dataType": 1, "fileId": 777, "fileName": "doc.pdf"},
+            {"id": 4, "dataType": 1, "fileId": 777, "fileName": " "},
+            {"id": 5, "dataType": 5, "totalTime": 20, "studyTime": 20},
+            {"id": 6, "fileId": True},
+            {"id": 7, "dataType": 3.5},
+        ]}]
+        units = course_units(client, {"zhs": {"kind": "hike", "courseId": 42}})[0]["units"]
+        self.assertEqual([u["kind"] for u in units], ["video", "doc", "doc", "其他", "其他", "其他", "其他"])
+        self.assertTrue(all(u["state"] == "skipped" for u in units))
+
+    def test_progress_is_reread_and_requires_valid_whole_seconds(self):
+        client = make_api()
+        row = {"zhs": {"kind": "hike", "courseId": 42}}
+        video = {"id": "1", "dataType": 3, "totalTime": "1"}
+        client.session.request.side_effect = [
+            json_response({"status": 200, "rt": [dict(video, studyTime=value)]})
+            for value in (True, 1.5, "1")
+        ]
+        states = [course_units(client, row)[0]["units"][0]["state"] for _ in range(3)]
+        self.assertEqual(states, ["skipped", "skipped", "done"])
+        for call in client.session.request.call_args_list:
+            self.assertEqual(call.args[0], "GET")
+            self.assertTrue(call.args[1].endswith("/queryResourceMenuTree"))
+
     def test_empty_folders_are_not_documents_and_short_videos_keep_second_precision(self):
         client = Mock()
         client.hike_resources.return_value = [
@@ -205,7 +247,7 @@ class HikeUnitsTest(unittest.TestCase):
                          "totalTime": 600, "studyTime": 600},
                         {"id": 12, "name": "看一半的视频", "dataType": 3,
                          "totalTime": 600, "studyTime": 300},
-                        {"id": 13, "name": "文档", "dataType": 1,
+                        {"id": 13, "name": "文档", "dataType": 1, "fileId": 1313, "fileName": "doc.pdf",
                          "totalTime": 0, "studyTime": 0},
                         {"id": 14, "name": "嵌套章节", "childList": [
                             {"id": 15, "name": "嵌套视频", "dataType": 3,

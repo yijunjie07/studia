@@ -76,6 +76,7 @@ const ICON = {
 };
 ICON.queued = ICON.running;
 ICON.paused = ICON.stopped;
+ICON.partial = ICON.waiting;
 const repoTag = () => `<a class="repo_tag" href="${GITHUB_URL}" target="_blank" rel="noopener noreferrer">${ICON.github}<span>GitHub</span><span class="repo_ext" aria-hidden="true">${ICON.external}</span></a>`;
 
 export { $, BUILD, COLOR, ICON, MOCK, OAUTH_NOTICE, RESET, SCAN_APP, TOKEN, esc, inkOf, params, repoTag, ring, sleep, store };

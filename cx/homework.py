@@ -1,12 +1,15 @@
-"""Read-only Chaoxing standalone homework list helpers."""
+"""Read-only Chaoxing standalone homework list and existing draft previews."""
 import re
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from core.text import clean_html_text
 from cx.decode import _tree
 
 
 LIST_URL = "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/list"
 LIST_PATH = urlsplit(LIST_URL).path
+DRAFT_URL = "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/dowork"
+DRAFT_PATH = urlsplit(DRAFT_URL).path
 MAX_PAGES = 10
 
 # Hidden fields and official links have used URL-safe base64 as well as the
@@ -138,6 +141,42 @@ def _work_id(node, children):
     return ""
 
 
+def _draft_params(node, children, work_id, enrollment):
+    """Only an existing draft with the exact list-page identity may be read."""
+    expected = dict(enrollment, workId=work_id)
+    for current in [node] + children:
+        for key in ("data", "data-url", "href"):
+            raw = current.attrs.get(key) or ""
+            if DRAFT_PATH not in raw:
+                continue
+            try:
+                url = urlsplit(raw.strip())
+            except ValueError:
+                continue
+            if url.path != DRAFT_PATH or url.fragment:
+                continue
+            if (url.scheme, url.netloc.lower()) not in (("", ""), ("https", "mooc1.chaoxing.com"),
+                                                       ("https", "mooc1.chaoxing.com:443")):
+                continue
+            fields = parse_qsl(url.query, keep_blank_values=True)
+            params = dict(fields)
+            # No duplicate fields or extra instructions such as redo/start.
+            if len(fields) != len(params) or params.keys() != expected.keys() | {"answerId", "enc"}:
+                continue
+            if any(params.get(k) != v for k, v in expected.items()):
+                continue
+            if re.fullmatch(r"[1-9][0-9]{0,19}", params["answerId"]) and _TOKEN.fullmatch(params["enc"]):
+                return params
+    return None
+
+
+def add_homework(items, row):
+    """A work may repeat on adjacent pages. A conflicting draft is unsafe to open."""
+    first = items.setdefault(row["id"], row)
+    if first.get("_draft") != row.get("_draft"):
+        first.pop("_draft", None)
+
+
 def _candidates(root):
     items = []
     for node in root.find_all():
@@ -207,25 +246,31 @@ def _total_pages(root, text):
     return max((int(a or b) for a, b in _PAGER_LINK.findall(text)), default=1)
 
 
-def decode_homework_page(text):
+def decode_homework_page(text, *, enrollment=None):
     """Recognize an empty list separately from an error or an unfamiliar page."""
     root = _tree(text)
-    items, seen = [], set()
+    items = {}
     for node in _candidates(root):
         children = list(node.find_all())
         work_id = _work_id(node, children)
-        if not work_id or work_id in seen:
+        if not work_id:
             continue
-        seen.add(work_id)
-        items.append({
+        status = _status_text(node, children)
+        item = {
             "id": work_id,
             "name": _title(node, children) or "作业 %s" % work_id,
-            "status": normalize_status(_status_text(node, children)),
+            "status": normalize_status(status),
             "deadline": _deadline(node, children),
-        })
+        }
+        # Even a never-opened work can have an answerId. Only a saved one is eligible.
+        if enrollment and status in ("已保存", "已暂存", "暂存", "草稿"):
+            deadline = _find_class(children, ("time", "deadline", "endTime", "workTime"))
+            if deadline is None or normalize_status(deadline.text()) == "状态未知":
+                item["_draft"] = _draft_params(node, children, work_id, enrollment)
+        add_homework(items, item)
     total_pages = _total_pages(root, text)
     if items:
-        return {"items": items, "total_pages": total_pages}
+        return {"items": list(items.values()), "total_pages": total_pages}
     compact = re.sub(r"\s+", "", root.text())
     if any(marker in compact for marker in _FORBIDDEN_MARKERS):
         raise ValueError("作业列表访问受限或参数错误")
@@ -239,3 +284,78 @@ def decode_homework_page(text):
     if empty_container:
         return {"items": [], "total_pages": total_pages}
     raise ValueError("页面不是可识别的作业列表")
+
+
+def _draft_question(node, qid, index):
+    heading = node.find(class_name="mark_name")
+    question = {"title": "第 %d 题" % index, "options": [], "answer": "", "note": "请在学习通查看此题"}
+    if heading is None or not heading.text():
+        return question
+    if any(child.tag in ("script", "style", "iframe", "video", "audio", "img", "svg")
+           for child in node.find_all()):
+        question["note"] = "此题含图片或其他内容，请在学习通查看"
+        return question
+    question["title"] = heading.text()
+    fields = {field.attrs.get("name"): field.attrs.get("value") or "" for field in node.find_all("input")
+              if field.attrs.get("type") == "hidden"}
+    kind = fields.get("answertype" + qid)
+    answer = fields.get("answer" + qid)
+    if kind in ("0", "1"):
+        options = {}
+        for block in node.find_all(class_name="answerBg"):
+            choice = block.find(class_name="num_option") or block.find(class_name="num_option_dx")
+            label = choice.attrs.get("data") if choice else ""
+            text = block.find(class_name="answer_p")
+            if not re.fullmatch("[A-Z]", label or "") or label in options or not text or not text.text():
+                return question
+            options[label] = text.text()
+        if len(options) < 2 or answer is None or set(answer) - options.keys() or (kind == "0" and len(answer) > 1):
+            return question
+        question["options"] = ["%s. %s" % pair for pair in options.items()]
+    elif kind == "3":
+        answer = {"true": "对", "false": "错", "": ""}.get(answer)
+    elif kind == "2":
+        count = fields.get("tiankongsize" + qid, "")
+        blanks = {field.attrs.get("name"): clean_html_text(field.text()) for field in node.find_all("textarea")}
+        names = ["answerEditor%s%d" % (qid, n) for n in range(1, len(blanks) + 1)]
+        if not blanks or count != str(len(blanks)) or set(names) != blanks.keys():
+            return question
+        answer = "；".join(blanks[name] or "未填" for name in names)
+    elif kind == "4":
+        editor = next((field for field in node.find_all("textarea") if field.attrs.get("name") == "answer" + qid), None)
+        answer = clean_html_text(editor.text()) if editor else None
+    else:
+        # Compound questions need their shared material and subquestions together.
+        return question
+    if answer is not None:
+        question.update(answer=answer, note="" if answer else "未作答")
+    return question
+
+
+def decode_homework_draft(text, params):
+    """Project plain text only. Ignore action URLs, tokens and all submit metadata."""
+    root = _tree(text)
+    forms = [form for form in root.find_all("form") if form.attrs.get("id") == "submitForm"]
+    if len(forms) != 1:
+        raise ValueError("没有读到暂存作业，请刷新列表")
+    form = forms[0]
+    expected = {"courseId": params["courseId"], "classId": params["classId"], "cpi": params["cpi"],
+                "workRelationId": params["workId"], "workAnswerId": params["answerId"]}
+    hidden = [field.attrs for field in root.find_all("input") if field.attrs.get("type") == "hidden"]
+    for key, value in expected.items():
+        if {f.get("value") for f in hidden if f.get("name") == key} != {value}:
+            raise ValueError("作业或草稿信息已变化，请刷新列表")
+    if "font-cxsecret" in text or "cxSecretStyle" in text:
+        raise ValueError("此份草稿包含加密字体，请在学习通查看")
+    nodes = list(form.find_all("div", "questionLi"))
+    count = dict(parse_qsl(urlsplit(form.attrs.get("action") or "").query)).get("totalQuestionNum")
+    if not nodes or (count is not None and count != str(len(nodes))):
+        raise ValueError("作业题目不完整，请在学习通查看")
+    questions, seen = [], set()
+    for index, node in enumerate(nodes, 1):
+        qid = node.attrs.get("data") or ""
+        if not _DIGITS.fullmatch(qid) or qid in seen:
+            raise ValueError("作业题号不明确，请在学习通查看")
+        seen.add(qid)
+        questions.append(_draft_question(node, qid, index))
+    return {"questions": questions}

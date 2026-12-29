@@ -92,6 +92,24 @@ def shared_context(client, row, log):
     return ctx, videos, lesson_ids, video_ids
 
 
+def _hike_number(value):
+    """Hike ids and seconds may be numeric strings. Never truncate fractions or count True as 1."""
+    if isinstance(value, str) and value.strip().isdecimal():
+        return _to_int(value)
+    return _nonneg_int(value)
+
+
+def _hike_resource_kind(node):
+    if _hike_number(node.get("dataType")) == 3:
+        return "video"
+    # A typed leaf may be a quiz or discussion. Only a named file identifies a document here.
+    filename = node.get("fileName")
+    if _hike_number(node.get("fileId")) and (node.get("dataType") is None or
+                                            isinstance(filename, str) and filename.strip()):
+        return "doc"
+    return "其他"
+
+
 def _hike_units(node):
     children = node.get("childList")
     if children is not None:
@@ -102,13 +120,13 @@ def _hike_units(node):
                 yield from _hike_units(child)
         return
 
-    node_id = _to_int(node.get("id"))
+    node_id = _hike_number(node.get("id"))
     if node_id <= 0:
         return
-    total = _to_int(node.get("totalTime"))
-    studied = max(0, _to_int(node.get("studyTime")))
+    kind = _hike_resource_kind(node)
+    total = _hike_number(node.get("totalTime")) if kind != "其他" else 0
+    studied = _hike_number(node.get("studyTime"))
     done = total > 0 and studied >= total
-    kind = "video" if _to_int(node.get("dataType")) == 3 else "doc" if node.get("fileId") or node.get("dataType") else "其他"
     unit = {
         "id": str(node_id), "name": node.get("name") or node.get("fileName") or "资源",
         "kind": kind, "state": "done" if done else "skipped",

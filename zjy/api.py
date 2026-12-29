@@ -50,6 +50,9 @@ def platform_message(payload) -> str:
 
 
 MAX_RETRY_AFTER = 300  # longer or unstated 429 cooldowns stop the task instead of sleeping blindly
+MAX_PACE_STRETCH = 4.0  # shared write spacing stretches at most 4x after explicit rate limits
+MAX_LIMIT_STREAK = 5  # repeated limits without a clean run stop the task even if retries succeed
+CLEAN_RECOVERY = 5  # clean writes before relaxing the shared spacing by one step
 
 
 class _StudyHttpLimit(NamedTuple):
@@ -87,8 +90,8 @@ def _message_delay(payload) -> int:
     # Require one unambiguous duration. Do not pick a suffix of a negative or fractional number.
     message = str(payload.get("msg") or payload.get("message") or "") if isinstance(payload, dict) else ""
     compact = "".join(message.split())
-    hint = re.search(r"(?:稍等|等待|请在|^|[，,。:：])([0-9]{1,6})(分钟|秒)(?:后(?:再试|重试))?", compact)
-    if not hint or len(re.findall(r"[0-9]+(?:小时|分钟|秒)", compact)) != 1:
+    hint = re.search(r"(?:稍等|等待|请在|^|[，,。:：])([0-9]{1,6})(分钟|秒)(?:后(?:再试|重试))?(?=$|[，,。!！])", compact)
+    if not hint or not int(hint[1]) or len(re.findall(r"[0-9]+(?:小时|分钟|秒)", compact)) != 1:
         raise RequestRateLimited("职教云操作过于频繁，未给出明确等待时间，请稍后重试")
     return _checked_delay(int(hint[1]) * (60 if hint[2] == "分钟" else 1))
 
@@ -106,7 +109,7 @@ def study_retry_after(payload) -> Optional[int]:
     if code != "500" or "操作过于频繁" not in message:
         return None
     match = re.search(r"请稍等\s*([0-9]{1,6})\s*(分钟|秒)\s*后再试", message)
-    if not match:
+    if not match or not int(match[1]) or len(re.findall(r"[0-9]+\s*(?:小时|分钟|秒)", message)) != 1:
         raise RequestRateLimited("职教云操作过于频繁，请稍后重试")
     return _checked_delay(int(match[1]) * (60 if match[2] == "分钟" else 1))
 
@@ -118,6 +121,9 @@ class StudyPace:
         # Reentrant: turn() holds the lock across the write, which defers the next slot.
         self.lock = threading.RLock()
         self.next_write = 0.0
+        self.stretch = 1.0
+        self.clean_writes = 0
+        self.limit_streak = 0
 
     @contextmanager
     def turn(self, cancel):
@@ -139,6 +145,28 @@ class StudyPace:
         # Never shorten a cooldown another course already set.
         with self.lock:
             self.next_write = max(self.next_write, time.monotonic() + seconds)
+
+    def spacing(self, base: float) -> float:
+        with self.lock:
+            return base * self.stretch
+
+    def note_limit(self, seconds: int) -> None:
+        """Apply a server-stated cooldown and slow down future writes on this login."""
+        with self.lock:
+            self.limit_streak += 1
+            self.clean_writes = 0
+            self.stretch = min(MAX_PACE_STRETCH, round(self.stretch * 1.5, 2))
+            self.defer(seconds)  # cooldown stays shared even when we stop below
+            if self.limit_streak >= MAX_LIMIT_STREAK:
+                raise RequestRateLimited("职教云多次限流（操作过于频繁），请稍后继续学习")
+
+    def note_success(self) -> None:
+        with self.lock:
+            self.clean_writes += 1
+            if self.clean_writes >= CLEAN_RECOVERY:
+                self.clean_writes = 0
+                self.limit_streak = 0
+                self.stretch = max(1.0, round(self.stretch - 0.5, 2))
 
 
 class ZjyApi(BaseAPIClient):

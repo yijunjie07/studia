@@ -4,11 +4,13 @@ from unittest.mock import patch
 import requests
 
 from core.auth import AuthenticationExpired, PlatformUnavailable
-from cx.api import CxApi
+from cx.api import CxApi, CxCaptchaRequired
 
 
-HOME_URL = "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse"
+HOME_URL = "https://mooc1.chaoxing.com/visit/stucoursemiddle"
+SHELL_URL = "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu"
 LIST_URL = "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/list"
+DRAFT_URL = "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/dowork"
 COURSE = {"courseId": "101", "clazzId": "202", "cpi": "303"}
 
 
@@ -69,8 +71,163 @@ def page(*items, total_pages=None, pager="", empty_marker=""):
         "".join(items), pager, empty_marker)
 
 
+def draft_item(status="已保存", link=None):
+    target = link or (DRAFT_URL + "?courseId=101&classId=202&cpi=303&workId=9001&answerId=404&enc=private")
+    return item("9001", "实验", status, data_url=target.replace("&", "&amp;"))
+
+
+def draft_form():
+    return """
+    <form id="submitForm" action="/mooc-ans/work/addStudentWorkNewWeb?token=secret&amp;totalQuestionNum=3">
+      <input type="hidden" name="courseId" value="101">
+      <input type="hidden" name="classId" value="202">
+      <input type="hidden" name="cpi" value="303">
+      <input type="hidden" name="workRelationId" value="9001">
+      <input type="hidden" name="workAnswerId" value="404">
+      <input type="hidden" name="enc_work" value="secret">
+      <div class="questionLi singleQuesId" data="10">
+        <h3 class="mark_name">1. <span>(多选题)</span>选出偶数</h3>
+        <div class="stem_answer">
+          <div class="answerBg"><span class="num_option_dx" data="C">C</span><div class="answer_p">4</div></div>
+          <div class="answerBg"><span class="num_option_dx" data="A">A</span><div class="answer_p">2</div></div>
+          <div class="answerBg"><span class="num_option_dx" data="B">B</span><div class="answer_p">1</div></div>
+        </div>
+        <input type="hidden" name="answertype10" value="1">
+        <input type="hidden" name="answer10" value="AC">
+      </div>
+      <div class="questionLi singleQuesId" data="11">
+        <h3 class="mark_name">2. (判断题) 2 是奇数</h3>
+        <input type="hidden" name="answertype11" value="3">
+        <input type="hidden" name="answer11" value="false">
+      </div>
+      <div class="questionLi singleQuesId" data="12">
+        <h3 class="mark_name">3. (文件上传题) 实验报告</h3>
+        <input type="hidden" name="answertype12" value="17">
+        <input type="hidden" name="answer12" value="secret">
+      </div>
+    </form>"""
+
+
 @patch("cx.api.time.sleep")
 class CxHomeworkTest(unittest.TestCase):
+    def test_preview_reads_only_a_current_draft_and_keeps_platform_fields_private(self, _sleep):
+        listing = Response(page(draft_item()))
+        session = Session(Response(home()), listing, Response(home()), listing, Response(draft_form()))
+        client = CxApi(session=session)
+        rows = client.homeworks(COURSE)
+        self.assertEqual(rows, [{"id": "9001", "name": "实验", "status": "暂存", "deadline": "", "preview": True}])
+        self.assertEqual(len(session.calls), 2)
+        preview = client.homework_preview(COURSE, "9001")
+        first, second, last = preview["questions"]
+        self.assertEqual(first["title"], "1. (多选题) 选出偶数")
+        self.assertEqual(first["options"], ["C. 4", "A. 2", "B. 1"])
+        self.assertEqual(first["answer"], "AC")
+        self.assertEqual(second["answer"], "错")
+        self.assertTrue(last["note"])
+        self.assertEqual(last["answer"], "")
+        self.assertNotIn("secret", str(preview))
+        self.assertNotIn("private", str(preview))
+        self.assertEqual([call[1] for call in session.calls], [HOME_URL, LIST_URL, HOME_URL, LIST_URL, DRAFT_URL])
+        self.assertTrue(all(method == "GET" and not kwargs["allow_redirects"] for method, _, kwargs in session.calls))
+        self.assertEqual(session.calls[-1][2]["params"]["answerId"], "404")
+
+    def test_preview_rejects_non_drafts_and_untrusted_or_ambiguous_links(self, _sleep):
+        target = DRAFT_URL + "?courseId=101&classId=202&cpi=303&workId=9001&answerId=404&enc=private"
+        cases = [draft_item(label) for label in ("未交", "已过期", "已完成", "未开始", "已保存，已关闭", "未知状态")]
+        cases.extend(draft_item(link=url) for url in (
+            target.replace("mooc1.chaoxing.com", "evil.example"),
+            target.replace("mooc1.chaoxing.com", "bad@mooc1.chaoxing.com"),
+            target.replace("mooc1.chaoxing.com", "mooc1.chaoxing.com:8888"),
+            target.replace("https:", "http:"), target.replace("/dowork", "/exam/start"),
+            target.replace("101", "999"), target.replace("202", "999"), target.replace("303", "999"),
+            target.replace("404", "0"), target.replace("&answerId=404", ""),
+            target + "&answerId=999", target + "&redo=1", target + "&workId=888",
+        ))
+        for row in cases:
+            with self.subTest(row=row):
+                session = Session(Response(home()), Response(page(row)))
+                with self.assertRaises(PlatformUnavailable):
+                    CxApi(session=session).homework_preview(COURSE, "9001")
+                self.assertEqual([call[1] for call in session.calls], [HOME_URL, LIST_URL])
+
+    def test_preview_rechecks_saved_status_and_does_not_reopen_submitted_work(self, _sleep):
+        session = Session(Response(home()), Response(page(draft_item())),
+                          Response(home()), Response(page(draft_item("已提交"))))
+        client = CxApi(session=session)
+        self.assertTrue(client.homeworks(COURSE)[0]["preview"])
+        with self.assertRaises(PlatformUnavailable):
+            client.homework_preview(COURSE, "9001")
+        self.assertEqual(len(session.calls), 4)
+
+    def test_preview_stops_on_conflicting_rows_even_across_pages(self, _sleep):
+        draft = draft_item()
+        submitted = draft_item("已提交")
+        for replies in ([page(draft, submitted)], [page(draft, total_pages=2), page(submitted)]):
+            session = Session(Response(home()), *map(Response, replies))
+            with self.assertRaises(PlatformUnavailable):
+                CxApi(session=session).homework_preview(COURSE, "9001")
+            self.assertNotIn(DRAFT_URL, [call[1] for call in session.calls])
+
+    def test_text_answers_follow_the_numbered_fields_and_media_needs_the_platform(self, _sleep):
+        form = draft_form().replace("选出偶数", '<img src="https://example.com/?secret">')
+        form = form.replace('name="answertype11" value="3"', 'name="answertype11" value="2"')
+        form = form.replace('<input type="hidden" name="answer11" value="false">', """
+            <input type="hidden" name="tiankongsize11" value="2">
+            <textarea name="answerEditor112">乙</textarea>
+            <textarea name="answerEditor111">&lt;p&gt;甲&lt;/p&gt;</textarea>""")
+        form = form.replace('name="answertype12" value="17"', 'name="answertype12" value="4"')
+        form = form.replace('<input type="hidden" name="answer12" value="secret">',
+                            '<textarea name="answer12">翻译结果</textarea>')
+        session = Session(Response(home()), Response(page(draft_item())), Response(form))
+        first, second, last = CxApi(session=session).homework_preview(COURSE, "9001")["questions"]
+        self.assertTrue(first["note"])
+        self.assertFalse(first["answer"])
+        self.assertNotIn("secret", str(first))
+        self.assertEqual(second["answer"], "甲；乙")
+        self.assertEqual(last["answer"], "翻译结果")
+
+    def test_preview_checks_identity_and_never_retries_the_draft_request(self, _sleep):
+        form = draft_form()
+        replies = [Response(form.replace(value, "999")) for value in ("101", "202", "303", "9001", "404")]
+        replies.extend([
+            Response(form.replace("totalQuestionNum=3", "totalQuestionNum=4")),
+            Response(form.replace('data="11"', 'data="10"')),
+            Response(form.replace("mark_name", "mark_name font-cxsecret")),
+            Response(form.replace('name="workAnswerId"', 'name="missing"')),
+            Response("我的答案"),
+            Response(status=302, headers={"Location": "https://evil.example/"}),
+            requests.Timeout("timeout"),
+        ])
+        for reply in replies:
+            with self.subTest(reply=reply):
+                session = Session(Response(home()), Response(page(draft_item())), reply)
+                with self.assertRaises(PlatformUnavailable):
+                    CxApi(session=session).homework_preview(COURSE, "9001")
+                self.assertEqual(len(session.calls), 3)
+
+    def test_preview_stops_on_authentication_and_captcha(self, _sleep):
+        for page_text, error in (("需要验证码", CxCaptchaRequired), ("fanyalogin", AuthenticationExpired)):
+            session = Session(Response(home()), Response(page(draft_item())), Response(page_text))
+            with self.assertRaises(error):
+                CxApi(session=session).homework_preview(COURSE, "9001")
+            self.assertEqual(len(session.calls), 3)
+
+    def test_course_shell_redirect_only_accepts_current_enrollment(self, _sleep):
+        query = "?courseid=101&clazzid=202&cpi=303&enc=from-course&t=100&pageHeader=8&v=2&hideHead=0"
+        redirect = Response(status=302, headers={"Location": SHELL_URL + query})
+        session = Session(redirect, Response(home()), Response(page(empty_marker="暂无作业")))
+        self.assertEqual(CxApi(session=session).homeworks(COURSE), [])
+        self.assertEqual([call[1] for call in session.calls], [HOME_URL, SHELL_URL + query, LIST_URL])
+        self.assertEqual(session.calls[-1][2]["params"]["enc"], "enc-abc")
+        self.assertTrue(all(not kwargs["allow_redirects"] for _, _, kwargs in session.calls))
+        for target in ("https://evil.example/" + query, SHELL_URL + query.replace("101", "109"),
+                       SHELL_URL + query + "&cpi=303", SHELL_URL + "dentcourse" + query, SHELL_URL):
+            with self.subTest(target=target):
+                session = Session(Response(status=302, headers={"Location": target}))
+                with self.assertRaises(PlatformUnavailable):
+                    CxApi(session=session).homeworks(COURSE)
+                self.assertEqual({call[1] for call in session.calls}, {HOME_URL})
+
     def test_reads_fixed_pages_and_normalizes_items(self, _sleep):
         session = Session(
             Response(home("enc-abc",
@@ -93,7 +250,8 @@ class CxHomeworkTest(unittest.TestCase):
             self.assertEqual(method, "GET")
             self.assertFalse(kwargs.get("allow_redirects", True))
         self.assertEqual(session.calls[0][2]["params"],
-                         {"courseid": "101", "clazzid": "202", "cpi": "303", "ut": "s"})
+                         {"courseid": "101", "clazzid": "202", "cpi": "303", "vc": "1",
+                          "ismooc2": "1", "v": "2", "pageHeader": "8"})
         list_params = session.calls[1][2]["params"]
         self.assertEqual(list_params["courseId"], "101")
         self.assertEqual(list_params["classId"], "202")

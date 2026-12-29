@@ -6,7 +6,7 @@ import { page } from "./motion.js";
 import { TOUCH, forgetUnits, loadUnits, markLive } from "./units.js";
 import { queueIssueModal } from "./issues.js";
 import { adaptVisible, loadMyReports, noticeFixed } from "./adapt.js";
-import { earnedErrors, earnedRetry, loadPapers, stalePapers } from "./course.js";
+import { earnedErrors, earnedRetry, forgetPapers, loadPapers, stalePapers } from "./course.js";
 import { finishUnits, repaint } from "./jobs.js";
 
 /* ---------------------------------------------------------------- login */
@@ -70,9 +70,7 @@ async function browserLogin(pid, resume = false) {
 // Papers, units and picks read under the old login (or while it had expired) are dropped.
 function forgetPlatform(pid) {
   forgetUnits(pid);
-  for (const cache of [state.papers, state.paperErrors, state.paperNotices, state.selected]) {
-    for (const k of Object.keys(cache)) if (k.startsWith(`${pid}:`)) delete cache[k];
-  }
+  forgetPapers(pid);
   for (const k of earnedErrors) if (k.startsWith(`${pid}:`)) earnedErrors.delete(k);
   for (const k of earnedRetry) if (k.startsWith(`${pid}:`)) earnedRetry.delete(k);
 }
@@ -209,4 +207,4 @@ function watchTicket() {
     (soon ? ends - QA_SOON - now : Math.max(ends - now, 30)) * 1000 + 1000);
 }
 
-export { browserLogin, loadCourses, qrLogin, refreshState, unshelveCourses };
+export { browserLogin, forgetPlatform, loadCourses, qrLogin, refreshState, unshelveCourses };
