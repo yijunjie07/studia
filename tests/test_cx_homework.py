@@ -108,8 +108,125 @@ def draft_form():
     </form>"""
 
 
+def choice_draft(answer="AC"):
+    form = draft_form().split('<div class="questionLi singleQuesId" data="12">')[0] + "</form>"
+    form = form.replace('id="submitForm"', 'id="submitForm" method="post"')
+    form = form.replace('token=secret&amp;totalQuestionNum=3',
+                        '_classId=202&amp;courseid=101&amp;token=secret&amp;totalQuestionNum=2')
+    form = form.replace('value="AC"', 'value="%s"' % answer)
+    return form.replace('</form>', """
+        <input type="hidden" name="standardEnc" value="original">
+        <input type="hidden" name="pyFlag" value="">
+        <input type="hidden" name="answerwqbid" value="">
+        <input type="hidden" name="knowledgeid" value="0">
+        <input type="hidden" name="mooc2" value="1"></form>""")
+
+
+def draft_read(form):
+    return [Response(home()), Response(page(draft_item())), Response(form)]
+
+
 @patch("cx.api.time.sleep")
 class CxHomeworkTest(unittest.TestCase):
+    def test_manual_save_then_confirm_the_reread_version(self, _sleep):
+        form = choice_draft()
+        saved = choice_draft("A").replace('value="false"', 'value="true"')
+        accepted = Response('{"status":true}')
+        session = Session(*draft_read(form), *draft_read(form), accepted, *draft_read(saved),
+                          *draft_read(saved), accepted, Response(home()), Response(page(draft_item("已提交"))))
+        api = CxApi(session=session)
+        preview = api.homework_preview(COURSE, "9001")
+        self.assertEqual([q["kind"] for q in preview["questions"]], ["multiple", "judge"])
+        self.assertNotIn("secret", str(preview))
+        updated = api.homework_save(COURSE, "9001", preview["version"], ["A", "对"])
+        self.assertNotEqual(preview["version"], updated["version"])
+        self.assertEqual([q["answer"] for q in updated["questions"]], ["A", "对"])
+        with self.assertRaises(ValueError):
+            api.homework_submit(COURSE, "9001", updated["version"], confirmed=False)
+        self.assertEqual(api.homework_submit(COURSE, "9001", updated["version"], confirmed=True),
+                         {"submitted": True})
+        writes = [(url, kwargs) for method, url, kwargs in session.calls if method == "POST"]
+        self.assertEqual(len(writes), 2)
+        for (url, kwargs), flag in zip(writes, ["1", ""]):
+            self.assertEqual(url, "https://mooc1.chaoxing.com/mooc-ans/work/addStudentWorkNewWeb")
+            self.assertFalse(kwargs["allow_redirects"])
+            for fields in (kwargs["data"], kwargs["params"]):
+                self.assertEqual(fields["pyFlag"], flag)
+                self.assertEqual(fields["saveStatus"], "1")
+            self.assertEqual(kwargs["data"]["answerwqbid"], "10,11,")
+            self.assertEqual(kwargs["data"]["answer11"], "true")
+            self.assertEqual(kwargs["data"]["answer10"], "A")
+            self.assertEqual(kwargs["params"]["token"], "secret")
+
+    def test_ambiguous_or_incomplete_forms_stay_read_only(self, _sleep):
+        form = choice_draft()
+        for changed in (draft_form(), form.replace('action="/', 'action="https://evil.example/'),
+                        form.replace("_classId=202", "_classId=303"), form.replace("post", "get"),
+                        form.replace("token=secret", "token=secret&amp;pyFlag=1"),
+                        form.replace("</form>", '<input type="hidden" name="answer11" value="true"></form>'),
+                        form.replace("</form>", '<input type="hidden" name="extra" value="1"></form>')):
+            session = Session(*draft_read(changed))
+            self.assertNotIn("version", CxApi(session=session).homework_preview(COURSE, "9001"))
+
+    def test_submit_requires_the_same_session_complete_answers_and_a_confirmed_list_row(self, _sleep):
+        form = choice_draft()
+        for incomplete in (choice_draft(""), form.replace('value="false"', 'value=""')):
+            session = Session(*draft_read(incomplete), *draft_read(incomplete))
+            api = CxApi(session=session)
+            version = api.homework_preview(COURSE, "9001")["version"]
+            with self.assertRaisesRegex(ValueError, "未作答"):
+                api.homework_submit(COURSE, "9001", version, confirmed=True)
+            self.assertTrue(all(m == "GET" for m, _, _ in session.calls))
+
+        session = Session(*draft_read(form), *draft_read(form), Response('{"status":true}'),
+                          Response(home()), Response(page(draft_item("已提交"), draft_item())))
+        api = CxApi(session=session)
+        version = api.homework_preview(COURSE, "9001")["version"]
+        with self.assertRaises(ValueError):
+            CxApi(session=session).homework_submit(COURSE, "9001", version, confirmed=True)
+        with self.assertRaises(PlatformUnavailable):
+            api.homework_submit(COURSE, "9001", version, confirmed=True)
+        with self.assertRaises(ValueError):
+            api.homework_submit(COURSE, "9001", version, confirmed=True)
+        self.assertEqual(sum(m == "POST" for m, _, _ in session.calls), 1)
+
+    def test_expired_and_superseded_versions_cannot_trigger_requests(self, _sleep):
+        session = Session(*draft_read(choice_draft()), *draft_read(choice_draft()))
+        api = CxApi(session=session)
+        with patch("cx.api.time.monotonic", return_value=0):
+            old, current = [api.homework_preview(COURSE, "9001")["version"] for _ in range(2)]
+            with self.assertRaises(ValueError):
+                api.homework_save(COURSE, "9001", old, ["A", "对"])
+        with patch("cx.api.time.monotonic", return_value=901), self.assertRaises(ValueError):
+            api.homework_submit(COURSE, "9001", current, confirmed=True)
+        self.assertEqual(len(session.calls), 6)
+
+    def test_save_and_submit_fail_closed_and_consume_version_before_writing(self, _sleep):
+        form = choice_draft()
+        for newer, answers in ((choice_draft("C"), None), (form.replace("偶数", "奇数"), None),
+                               (form, ["AC", "true"]), (form, ["Z", "对"]), (form, ["AC"]),
+                               (form, ["AA", "错"]), (form, ["", "错"]), (choice_draft(""), None)):
+            session = Session(*draft_read(form), *draft_read(newer))
+            api = CxApi(session=session)
+            version = api.homework_preview(COURSE, "9001")["version"]
+            with self.assertRaises(ValueError):
+                if answers is None:
+                    api.homework_submit(COURSE, "9001", version, confirmed=True)
+                else:
+                    api.homework_save(COURSE, "9001", version, answers)
+            self.assertFalse(any(m == "POST" for m, _, _ in session.calls))
+        for reply, error in ((requests.Timeout(), PlatformUnavailable), (Response("验证码"), CxCaptchaRequired),
+                             (Response('{"status":"false"}'), PlatformUnavailable),
+                             (Response('{"status":true}'), PlatformUnavailable)):
+            session = Session(*draft_read(form), *draft_read(form), reply, *draft_read(form))
+            api = CxApi(session=session)
+            version = api.homework_preview(COURSE, "9001")["version"]
+            with self.assertRaises(error):
+                api.homework_save(COURSE, "9001", version, ["A", "对"])
+            with self.assertRaises(ValueError):
+                api.homework_save(COURSE, "9001", version, ["A", "对"])
+            self.assertEqual(sum(m == "POST" for m, _, _ in session.calls), 1)
+
     def test_preview_reads_only_a_current_draft_and_keeps_platform_fields_private(self, _sleep):
         listing = Response(page(draft_item()))
         session = Session(Response(home()), listing, Response(home()), listing, Response(draft_form()))

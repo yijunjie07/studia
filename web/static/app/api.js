@@ -14,7 +14,7 @@ import { loadMe, route, showAuth } from "./router.js";
 // register: who may sign up ({open, invite, email}), from /api/mode; null before it answers or on a local server.
 const session = { mode: "local", user: null, csrf: "", mail: false, emailPrompt: false, register: null, oauth: null };
 let mockModule = null;
-async function api(path, { method = "GET", body } = {}) {
+async function api(path, { method = "GET", body, signal } = {}) {
   if (MOCK) {
     mockModule = mockModule || (await import("../mock.js"));
     return mockModule.request(path, method, body);
@@ -24,8 +24,11 @@ async function api(path, { method = "GET", body } = {}) {
   else headers["X-Studia-Token"] = TOKEN;
   let response;
   // fetch() rejects with the browser's own English ("Failed to fetch", Safari's "Load failed"): say it in Chinese.
-  try { response = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined, credentials: "same-origin" }); }
-  catch { conn.lost(); throw new Error(navigator.onLine === false ? "网络已断开，连上后再试" : "连不上 Studia，请检查网络后再试"); }
+  try { response = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined, credentials: "same-origin", signal }); }
+  catch (error) {
+    if (signal?.aborted || error?.name === "AbortError") throw error;
+    conn.lost(); throw new Error(navigator.onLine === false ? "网络已断开，连上后再试" : "连不上 Studia，请检查网络后再试");
+  }
   const data = await response.json().catch(() => ({}));
   if (response.status === 401 && !path.startsWith("/api/auth/") && path !== "/api/mode") {
     if (session.mode === "hosted") loadMe().then((ok) => { if (!ok) showAuth(); else refreshState(); });

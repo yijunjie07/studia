@@ -1,9 +1,11 @@
-"""Chaoxing passport, read-only course requests and the M1 study writes."""
+"""Chaoxing passport, courses, study requests and manual standalone homework."""
 import hashlib
 import json
 import re
+import secrets
+import threading
 import time
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import requests
 
@@ -12,7 +14,7 @@ from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.exam_errors import PlatformRefusal
 from core.log import Logger
 from cx.decode import decode_cards, decode_chapters, decode_course_list
-from cx.homework import (DRAFT_URL, LIST_URL as HOMEWORK_LIST_URL, MAX_PAGES, add_homework, decode_homework_draft,
+from cx.homework import (DRAFT_URL, LIST_URL as HOMEWORK_LIST_URL, MAX_PAGES, SAVE_URL, add_homework, decode_homework_draft,
                          decode_homework_entry, decode_homework_page)
 
 
@@ -58,6 +60,9 @@ class CxApi(BaseAPIClient):
         super().__init__(VISIT)
         self._qr = {}
         self._qr_result = {}
+        self._draft_lock = threading.Lock()
+        self._draft_versions = {}
+        self._closed = False
         self.user_id = None
         if session is not None:
             self.session.close()
@@ -269,11 +274,12 @@ class CxApi(BaseAPIClient):
         """Read standalone homework summaries without opening an individual assignment."""
         rows = self._homework_items(course)
         for row in rows.values():
+            row.pop("_submitted", None)
             if row.pop("_draft", None):
                 row["preview"] = True
         return list(rows.values())
 
-    def homework_preview(self, course, work_id):
+    def _read_draft(self, course, work_id):
         """Recheck the list on demand. Read an existing draft once and never follow a redirect."""
         if not re.fullmatch(r"[0-9]+", str(work_id)):
             raise PlatformUnavailable("作业编号无效，请刷新列表")
@@ -281,13 +287,73 @@ class CxApi(BaseAPIClient):
         params = row.get("_draft") if row else None
         if not params:
             raise PlatformUnavailable("没有可预览的暂存作业，请刷新列表")
-        text = self._text(self._request("GET", DRAFT_URL, params=params, headers={"Referer": HOMEWORK_LIST_URL}))
+        headers = {"Referer": HOMEWORK_LIST_URL, "User-Agent": DESKTOP_UA}
+        text = self._text(self._request("GET", DRAFT_URL, params=params, headers=headers))
         if _needs_person(text):
             raise CxCaptchaRequired("学习通要求验证，请先在学习通处理")
         try:
-            return decode_homework_draft(text, params)
+            return decode_homework_draft(text, params), params
         except ValueError as exc:
             raise PlatformUnavailable(str(exc)) from exc
+
+    def _preview(self, key, draft):
+        result = {"questions": draft.questions}
+        self._draft_versions.pop(key, None)
+        if draft.form:
+            version = secrets.token_urlsafe(24)
+            self._draft_versions[key] = (version, time.monotonic() + 900, draft.fingerprint())
+            result["version"] = version
+        return result
+
+    def homework_preview(self, course, work_id):
+        with self._draft_lock:
+            draft, params = self._read_draft(course, work_id)
+            key = (params["courseId"], params["classId"], params["cpi"], params["workId"])
+            return self._preview(key, draft)
+
+    def homework_save(self, course, work_id, version, answers):
+        return self._write_draft(course, work_id, version, answers, submit=False)
+
+    def homework_submit(self, course, work_id, version, *, confirmed):
+        if confirmed is not True:
+            raise ValueError("请确认提交已暂存的作业")
+        return self._write_draft(course, work_id, version, None, submit=True)
+
+    def _write_draft(self, course, work_id, version, answers, *, submit):
+        key = (str(course["courseId"]), str(course["clazzId"]), str(course["cpi"]), str(work_id))
+        with self._draft_lock:
+            current = self._draft_versions.get(key)
+            if not current or current[0] != version or self._closed or time.monotonic() >= current[1]:
+                raise ValueError("草稿已过期，请重新预览")
+            # Consume before doing any I/O. A timed-out POST may have reached the platform.
+            _, expires, fingerprint = self._draft_versions.pop(key)
+            draft, params = self._read_draft(course, work_id)
+            if time.monotonic() >= expires or draft.fingerprint() != fingerprint:
+                raise ValueError("草稿已变化或已过期，请重新预览")
+            query, fields = draft.payload(answers, submit=submit)
+            headers = {"User-Agent": DESKTOP_UA, "Origin": VISIT, "X-Requested-With": "XMLHttpRequest",
+                       "Referer": DRAFT_URL + "?" + urlencode(params)}
+            if self._closed:
+                raise ValueError("登录已更新，请重新预览")
+            try:
+                response = self._request("POST", SAVE_URL, write=True, params=query, data=fields, headers=headers)
+                text = self._text(response)
+                if _needs_person(text):
+                    raise CxCaptchaRequired("请先在学习通完成验证并核对作业状态")
+                result = json.loads(text)
+            except (ValueError, PlatformUnavailable) as exc:
+                raise PlatformUnavailable("作业写入结果未知，请到学习通核对") from exc
+            if not isinstance(result, dict) or result.get("status") is not True:
+                raise PlatformUnavailable("学习通未确认本次操作，请到平台核对")
+            if submit:
+                row = self._homework_items(course).get(str(work_id))
+                if not row or not row.get("_submitted"):
+                    raise PlatformUnavailable("未查到交卷记录，请到学习通核对")
+                return {"submitted": True}
+            updated, _ = self._read_draft(course, work_id)
+            if not updated.form or updated.fingerprint() != draft.fingerprint(answers):
+                raise PlatformUnavailable("暂存答案回查不一致，请到学习通核对")
+            return self._preview(key, updated)
 
     def _homework_entry(self, course_id, clazz_id, cpi):
         # studentcourse only contains chapters. The desktop homework tab gets its own workEnc.
@@ -460,4 +526,5 @@ class CxApi(BaseAPIClient):
         return None
 
     def close(self):
+        self._closed = True
         self.session.close()

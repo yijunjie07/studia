@@ -783,6 +783,13 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .draft_opts { margin: 6px 0 0; padding: 0; list-style: none; font-size: 13.5px; line-height: 1.65; color: var(--text-2); overflow-wrap: anywhere; }
 .draft_ans { margin: 6px 0 0; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 .draft_ans.note, .draft_status { color: var(--text-3); }
+.draft_choices { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px 18px; }
+.draft_choice { display: flex; align-items: flex-start; gap: 8px; font-size: 13.5px; line-height: 1.65; color: var(--text-2); cursor: pointer; overflow-wrap: anywhere; }
+.draft_choice input { flex: none; margin: 4px 0 0; accent-color: var(--indigo); }
+.draft_choice:has(input:disabled) { cursor: default; }
+.modal.draft_preview .modal_btns { flex-wrap: wrap; }
+.modal.draft_preview .modal_btns .btn { padding-inline: 10px; }
+.modal.draft_preview [data-hw-submit] { min-width: 86px; }
 .draft_status { margin: 4px 0; font-size: 13px; }
 .issue_card { border-radius: 9px; background: var(--well); box-shadow: inset 0 0 0 1px var(--line); overflow: hidden; margin-bottom: 14px; }
 .issue_course { display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: var(--card); border-bottom: 1px solid var(--line); }

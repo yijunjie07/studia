@@ -1,7 +1,7 @@
 <h1 align="center">Studia</h1>
 
-<p align="center"><strong>智慧职教与智慧树的课程自动化与 AI 答题工具</strong></p>
-<p align="center">Course automation and AI assistance for ICVE and Zhihuishu</p>
+<p align="center"><strong>智慧职教、智慧树与学习通的课程自动化与 AI 答题工具</strong></p>
+<p align="center">Course automation and AI assistance for ICVE, Zhihuishu and Chaoxing</p>
 
 <p align="center">
   <a href="#部署"><img src="https://img.shields.io/static/v1?label=Python&amp;message=3.12&amp;color=3776AB&amp;style=for-the-badge&amp;logo=python&amp;logoColor=white" alt="Python: 3.12"></a>
@@ -28,9 +28,11 @@
 | 智慧职教 · MOOC / AI 优课（`ai.icve.com.cn`） | 学完全部资源，参与主题讨论、提交课程评价 | 作业、考试、测验 | 一次登录，三站的课程在同一个列表里 |
 | 智慧职教 · 资源库（`zyk.icve.com.cn`） | 文档、课件、音频和视频 | 作业、考试、测验 | 同上 |
 | 智慧职教 · 职教云校内课（`zjy2.icve.com.cn`） | 文档、课件、音频和视频 | 题库组卷的作业、测验；考试只列出 | 同上 |
-| 智慧树（`zhihuishu.com`） | 共享课播视频（弹题自动答）、智慧课程完成知识点资源 | 共享课作业和考试、智慧课程作业和考试 | 每日复习、问答区自动回答和提问；校内翻转课只读目录 |
-| 学习通（`chaoxing.com`） | 视频/音频、文档、阅读、图书任务点 | 章节测验 | 独立作业只读摘要；考试、独立作业答题和互动任务仍需在学习通处理 |
+| 智慧树（`zhihuishu.com`） | 共享课播视频（弹题自动答）、智慧课程完成知识点资源 | 共享课作业和考试、智慧课程作业和考试 | 每日复习、问答区自动回答和提问。校内翻转课在智慧树播放，Studia 可同步视频进度 |
+| 学习通（`chaoxing.com`） | 视频/音频、文档、阅读、图书任务点 | 章节测验 | 独立作业可查看列表和已有草稿。整份可识别的纯文字选择、判断题草稿支持手动修改、暂存和确认交卷（实验性） |
 
+- 学习任务显示「部分完成」时，摘要会列出待人工处理的数量和首项名称。
+- 学习通独立作业首次作答、复杂题、考试和互动任务请在学习通处理。独立作业的暂存和交卷已通过离线样本测试，实课写入待验证。
 - AI 答不出、题型不支持时，整份卷子不交，记下是哪题、什么原因。
 - 平台公布过的标准答案会记下来，同一门课的其他卷子、其他人再遇到直接用。不同课程之间不共享。
 - 服务器模式有账号、邀请码和管理后台，可以给任务排队、调顺序、导出日志。平台登录和 API Key 加密存放。

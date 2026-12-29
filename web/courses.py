@@ -281,27 +281,47 @@ class Courses:
                 platform.entries[course_id] = listed
         return out
 
-    def homework_preview(self, body):
+    def homework(self, action, body):
         course, task = body.get("course"), body.get("task")
-        if (set(body) != {"course", "task"} or not isinstance(course, str)
+        version = body.get("version")
+        extra = {"preview": set(), "save": {"version", "answers"}, "submit": {"version", "confirmed"}}
+        if (set(body) != {"course", "task"} | extra[action] or not isinstance(course, str)
                 or not re.fullmatch(r"[0-9]+:[0-9]+", course) or not isinstance(task, str)
                 or not re.fullmatch(r"homework-[0-9]+", task)):
-            raise HttpError(400, "请选择要预览的独立作业")
+            raise HttpError(400, "请选择要处理的独立作业")
+        if action != "preview" and (not isinstance(version, str) or not version.strip()):
+            raise HttpError(400, "请先预览草稿")
+        if action == "submit" and body["confirmed"] is not True:
+            raise HttpError(400, "请确认提交已暂存的作业")
+        if action == "save" and not isinstance(body["answers"], list):
+            raise HttpError(400, "请核对修改后的答案")
         platform = self.app.platform("cx")
         client = self.app.client(platform)
         row = self.find_row(platform, course)
+        work_id = task.removeprefix("homework-")
         with platform.cache_lock:
             items = platform.cache.get(("homeworks", course), (0, []))[1]
             if platform.client is not client or not any(it["id"] == task and it.get("preview") for it in items):
                 raise HttpError(409, "请刷新作业列表后查看草稿")
         try:
-            result = client.homework_preview(row, task.removeprefix("homework-"))
+            if action == "preview":
+                result = client.homework_preview(row, work_id)
+            elif action == "save":
+                result = client.homework_save(row, work_id, version, body["answers"])
+            else:
+                result = client.homework_submit(row, work_id, version, confirmed=True)
+        except ValueError as exc:
+            raise HttpError(409, str(exc))
         except AuthenticationExpired:
             if platform.client is not client:
                 raise HttpError(409, "登录已更新，请刷新作业列表")
             raise self.app.expire(platform)
-        if platform.client is not client:
-            raise HttpError(409, "登录已更新，请刷新作业列表")
+        with platform.cache_lock:
+            if platform.client is not client:
+                raise HttpError(409, "登录已更新，请刷新作业列表")
+            if action == "submit":
+                platform.cache.pop(("homeworks", course), None)
+                platform.epoch += 1  # Prevent a list read started before submission from restoring the draft.
         return result
 
     def _read_tasks(self, platform, row):

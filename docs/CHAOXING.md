@@ -330,10 +330,18 @@ B 的两个细节：取不到 `knowledge_id` ⇒ 章节锁定（`available=False
 | 场景 | 入口 |
 | --- | --- |
 | 章节任务点测验 | 卡片 `type=workid` → `GET https://mooc1.chaoxing.com/mooc-ans/api/work`（A）→ `POST …/mooc-ans/work/addStudentWorkNew`（A `api/base.py:1208`） |
-| 独立作业 | C 的页面路由线索 `work/getAllWork`、`work/doHomeWorkNew`（C `projects/cx.ts:610-611、809`）——当前仅解析课程页里的官方入口并展示只读摘要，题目读取和写入仍不是已验证的服务端协议 |
+| 独立作业 | 从课程的作业页签读取列表。已有草稿可按需预览，符合条件的表单支持人工暂存、确认提交和回查 |
 | 考试 | C 的页面路由线索 `exam-ans/exam/test/reVersionTestStartNew`、`/mooc2/exam/preview`、`/work/view`；D 的自测走 `exm-mayuan-ans…/selftest/start-test` |
 
-开考类请求本身有副作用，不能当「获取题目」预读。首版只做章节任务点测验；独立作业 / 考试需要单独能力，不能因为平台登记了 `answer` 就自动进入考试。
+开考类请求本身有副作用。批量答题只选择章节任务点测验。独立作业通过单独的操作入口处理。
+
+#### 独立作业的列表与已有草稿
+
+桌面端从 `/visit/stucoursemiddle` 打开作业页签，核对课程、班级和选课编号后，允许一次到 `/mooc2-ans/mycourse/stu` 的官方跳转。从该页提取作业入口参数，读取 `/mooc-ans/mooc2/work/list`。章节页 `studentcourse` 可能缺少作业入口。实号已验证课程入口和空列表，以下草稿操作通过离线样本验证。[对照实现](https://github.com/RRRRUDDDD/chaoxing-gui/blob/main/api/homework.py)
+
+1. 仅在用户点击「预览草稿」时重新核对暂存状态和作答编号，并读取 `dowork`。浏览器只收到题目、选项、答案、提示及可编辑草稿的短时版本号。
+2. 只有整份为纯文字单选、多选或判断题、题数和表单字段都能核对时，才允许编辑。每个登录会话为每份作业保留一个有效版本，15 分钟后过期。保存或提交前重新读题，比较作答编号、题号、选项和已存答案。一次操作消费一个版本。
+3. 手动暂存使用原表单的 `addStudentWorkNewWeb` 接口，查询参数和表单都带 `pyFlag=1`。回查答案一致后返回新版本。仅在答案已全部暂存、用户二次确认后才交卷，此时两处 `pyFlag` 都为空。两种操作都带 `saveStatus=1`。交卷成功以作业列表回查为准。超时、跳转或验证码会停止操作，需在平台核对结果。
 
 ### 5.2 章节测验入口【参考，A `api/base.py::study_work`】
 
@@ -811,7 +819,7 @@ C 的补充：作业页非预览模式有多个干扰的 `type` input，取名�
 **M2 章节测验（代码与离线测试已实现，真实账号协议仍待验证）**
 
 - 新增 `cx/exam_api.py`（§7.5 的 `AnswerRunner` 适配）、`cx/questions.py`（题型映射 `0/1/3`、选项原始顺序、字体解密硬失败、判断题多形态归一化）。
-- 修改：`web/platforms.py`（`answer: True`）、`web/courses.py`（发现章节卡片 `type=workid` 并合并独立作业只读摘要）、`web/server.py::_answer()`（`CxExamAPI` 接入共享 `AnswerRunner`；ZHS 仍使用 `ZHSAnswerRunner`）。独立作业题目、考试和自测仍未接入，不能从其他入口打开。
+- `web/platforms.py` 登记答题能力，`web/courses.py` 将章节卡片 `type=workid` 和独立作业合并显示。`web/server.py::_answer()` 通过 `CxExamAPI` 将章节测验接入共享 `AnswerRunner`。独立作业通过 §5.1 的手动入口操作。
 - 接口约定：`paper()` 读 `/mooc-ans/api/work`；保存与提交分别使用 `pyFlag="1"` / `""`，每次只发一个写入 POST；保存成功后自动提交才允许最终交卷；最终写入超时后只读回查，绝不自动重发。
 - `workAnswerId` 是本轮表单身份，必须保留并用于回查匹配；多选按选项提交值去重排序后无分隔拼接，判断题写小写 `true` / `false`。原始题干 HTML 与纯文本同时保留，供媒体检测、上报和回放使用。
 - 保存返回 `saved`，不表示任务点完成；提交须由 `record-list` 中本轮 `workAnswerId` 的已提交状态、新作答次数和 `record-detail` 的「我的答案 / 正确答案」共同确认。回查区分 `submitted` / `draft` / 无法确认；登录页、未知记录页和缺少本轮记录都不能当成已交或空记录，无法确认保持 `submission_unknown`。
@@ -822,7 +830,7 @@ C 的补充：作业页非预览模式有多个干扰的 `type` input，取名�
 - 非自动交卷也会把 AI 答案保存为学习通草稿；检测到 `.font-cxsecret` 时先按 §5.5 还原，认不出字的题 finding 为 `font_decrypt_failed`，这份卷不交（2026-12-13 起；之前整卷直接停）。
 - 原始整卷捕获 parser 为 `cx.work`；`web/replay.py` 和 `core/observability/findings.py::FIXTURE_PARSERS` 已接入，未知题型、选项结构异常只上报，不猜答。首期不启用 MOOC 答案记忆。
 - 离线测试：`tests/test_cx_questions.py`、`tests/test_cx_exam_api.py`、`tests/test_cx_font_replay.py`、`tests/test_cx_answer_web.py`、`tests/test_cx_m2_fixes.py`；脱敏 fixture 位于 `tests/fixtures/adaptation/cx-work-*.json`。假客户端与假 AI 经真实 `Studia._answer` 验证保存 / 自动交卷路径，全程不联网。
-- **未验证假设**：当前真实页面的题型编号、选项值 / 字母、隐藏表单字段、保存与提交响应、记录页文案、草稿回查和可重做语义均须真实账号核对；离线通过不代表平台已确认这些协议。独立作业只读摘要已属于本期目录展示，独立作业题目、考试、自测和答案记忆仍不属于本期交付；字体还原见 §5.5。
+- **待实课验证**　题型编号、选项值及字母、隐藏表单字段、保存与提交响应、记录页文案、草稿回查和可重做语义。字体还原见 §5.5。
 
 **M3 回放（已落地）**
 

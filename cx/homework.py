@@ -1,5 +1,9 @@
-"""Read-only Chaoxing standalone homework list and existing draft previews."""
+"""Standalone homework list and the plain-text subset of existing Chaoxing drafts."""
+import hashlib
+import json
 import re
+from dataclasses import dataclass
+from typing import Optional, Tuple
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from core.text import clean_html_text
@@ -10,6 +14,8 @@ LIST_URL = "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/list"
 LIST_PATH = urlsplit(LIST_URL).path
 DRAFT_URL = "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/dowork"
 DRAFT_PATH = urlsplit(DRAFT_URL).path
+SAVE_PATH = "/mooc-ans/work/addStudentWorkNewWeb"
+SAVE_URL = "https://mooc1.chaoxing.com" + SAVE_PATH
 MAX_PAGES = 10
 
 # Hidden fields and official links have used URL-safe base64 as well as the
@@ -144,6 +150,7 @@ def _work_id(node, children):
 def _draft_params(node, children, work_id, enrollment):
     """Only an existing draft with the exact list-page identity may be read."""
     expected = dict(enrollment, workId=work_id)
+    found = None
     for current in [node] + children:
         for key in ("data", "data-url", "href"):
             raw = current.attrs.get(key) or ""
@@ -165,9 +172,12 @@ def _draft_params(node, children, work_id, enrollment):
                 continue
             if any(params.get(k) != v for k, v in expected.items()):
                 continue
-            if re.fullmatch(r"[1-9][0-9]{0,19}", params["answerId"]) and _TOKEN.fullmatch(params["enc"]):
-                return params
-    return None
+            if not re.fullmatch(r"[1-9][0-9]{0,19}", params["answerId"]) or not _TOKEN.fullmatch(params["enc"]):
+                continue
+            if found and found != params:
+                return None
+            found = params
+    return found
 
 
 def add_homework(items, row):
@@ -175,6 +185,8 @@ def add_homework(items, row):
     first = items.setdefault(row["id"], row)
     if first.get("_draft") != row.get("_draft"):
         first.pop("_draft", None)
+    if first.get("_submitted") != row.get("_submitted"):
+        first.pop("_submitted", None)
 
 
 def _candidates(root):
@@ -267,6 +279,8 @@ def decode_homework_page(text, *, enrollment=None):
             deadline = _find_class(children, ("time", "deadline", "endTime", "workTime"))
             if deadline is None or normalize_status(deadline.text()) == "状态未知":
                 item["_draft"] = _draft_params(node, children, work_id, enrollment)
+        elif enrollment and status in ("已提交", "已交", "已完成", "提交成功", "已批阅", "待批阅", "批阅中", "已打分", "批阅完成"):
+            item["_submitted"] = True
         add_homework(items, item)
     total_pages = _total_pages(root, text)
     if items:
@@ -309,8 +323,10 @@ def _draft_question(node, qid, index):
             if not re.fullmatch("[A-Z]", label or "") or label in options or not text or not text.text():
                 return question
             options[label] = text.text()
-        if len(options) < 2 or answer is None or set(answer) - options.keys() or (kind == "0" and len(answer) > 1):
+        if (len(options) < 2 or answer is None or set(answer) - options.keys()
+                or len(set(answer)) != len(answer) or (kind == "0" and len(answer) > 1)):
             return question
+        answer = "".join(sorted(answer))
         question["options"] = ["%s. %s" % pair for pair in options.items()]
     elif kind == "3":
         answer = {"true": "对", "false": "错", "": ""}.get(answer)
@@ -329,11 +345,92 @@ def _draft_question(node, qid, index):
         return question
     if answer is not None:
         question.update(answer=answer, note="" if answer else "未作答")
+        if kind in ("0", "1", "3"):
+            question["kind"] = {"0": "single", "1": "multiple", "3": "judge"}[kind]
     return question
 
 
+def _editable_form(form, expected, ids, questions):
+    """Only accept the complete desktop form. A different form can still be previewed."""
+    if ((form.attrs.get("method") or "").lower() != "post" or any("kind" not in q for q in questions)
+            or form.find("textarea") or form.find("select")):
+        return None
+    action, _, query = (form.attrs.get("action") or "").partition("?")
+    if action not in (SAVE_PATH, SAVE_URL) or "#" in query:
+        return None
+    pairs = parse_qsl(query, keep_blank_values=True)
+    params = dict(pairs)
+    if (len(pairs) != len(params) or set(params) != {"_classId", "courseid", "token", "totalQuestionNum"}
+            or params["_classId"] != expected["classId"] or params["courseid"] != expected["courseId"]
+            or params["totalQuestionNum"] != str(len(ids)) or not _TOKEN.fullmatch(params["token"])):
+        return None
+    fields = {}
+    for field in form.find_all("input"):
+        attrs = field.attrs
+        name = attrs.get("name")
+        if attrs.get("type") != "hidden" or not name or name in fields or "disabled" in attrs:
+            return None
+        fields[name] = attrs.get("value") or ""
+    required = set(expected) | {"knowledgeid", "enc_work", "standardEnc", "pyFlag", "answerwqbid", "mooc2"}
+    for qid in ids:
+        required.update(("answer" + qid, "answertype" + qid))
+    if (fields.keys() != required or any(fields[k] != v for k, v in expected.items())
+            or fields["knowledgeid"] != "0" or fields["mooc2"] != "1" or fields["pyFlag"] not in ("", "1")
+            or fields["answerwqbid"] not in ("", ",".join(ids) + ",")
+            or not all(_TOKEN.fullmatch(fields[k]) for k in ("enc_work", "standardEnc"))):
+        return None
+    fields["answerwqbid"] = ",".join(ids) + ","
+    params.update(standardEnc=fields["standardEnc"], ua="pc", formType="post", version="1")
+    return params, fields
+
+
+@dataclass(repr=False)
+class HomeworkDraft:
+    """Form fields live only for the current request. Keep a digest for comparing later reads."""
+    questions: list
+    ids: list
+    answer_id: str
+    form: Optional[Tuple[dict, dict]]
+
+    def fingerprint(self, answers=None):
+        questions = self.questions
+        if answers is not None:
+            questions = [dict(q, answer=a, note="" if a else "未作答") for q, a in zip(questions, answers)]
+        data = json.dumps([self.answer_id, self.ids, questions], sort_keys=True)
+        return hashlib.sha256(data.encode()).digest()
+
+    def payload(self, answers, *, submit):
+        if not self.form:
+            raise ValueError("此作业只能在学习通处理")
+        params, original = self.form
+        fields = original.copy()
+        saved = [q["answer"] for q in self.questions]
+        if submit:
+            if not all(saved):
+                raise ValueError("仍有未作答的题目，请先暂存完整答案")
+            answers = saved
+        elif not isinstance(answers, list) or len(answers) != len(saved) or answers == saved:
+            raise ValueError("请核对修改后的答案")
+        for qid, q, answer in zip(self.ids, self.questions, answers):
+            if not isinstance(answer, str) or (not answer and q["answer"]):
+                raise ValueError("请核对答案，已有答案不能清空")
+            if q["kind"] == "judge":
+                if answer not in ("对", "错", ""):
+                    raise ValueError("判断题答案无效")
+                value = {"对": "true", "错": "false", "": ""}[answer]
+            else:
+                labels = {option[0] for option in q["options"]}
+                if (len(answer) > len(labels) or set(answer) - labels or answer != "".join(sorted(set(answer)))
+                        or (q["kind"] == "single" and len(answer) > 1)):
+                    raise ValueError("选择题答案无效")
+                value = answer
+            fields["answer" + qid] = value
+        mode = {"pyFlag": "" if submit else "1", "saveStatus": "1"}
+        return dict(params, **mode), dict(fields, **mode)
+
+
 def decode_homework_draft(text, params):
-    """Project plain text only. Ignore action URLs, tokens and all submit metadata."""
+    """Extract display text and check independently if the form is safe to edit."""
     root = _tree(text)
     forms = [form for form in root.find_all("form") if form.attrs.get("id") == "submitForm"]
     if len(forms) != 1:
@@ -351,11 +448,11 @@ def decode_homework_draft(text, params):
     count = dict(parse_qsl(urlsplit(form.attrs.get("action") or "").query)).get("totalQuestionNum")
     if not nodes or (count is not None and count != str(len(nodes))):
         raise ValueError("作业题目不完整，请在学习通查看")
-    questions, seen = [], set()
+    questions, ids = [], []
     for index, node in enumerate(nodes, 1):
         qid = node.attrs.get("data") or ""
-        if not _DIGITS.fullmatch(qid) or qid in seen:
+        if not _DIGITS.fullmatch(qid) or qid in ids:
             raise ValueError("作业题号不明确，请在学习通查看")
-        seen.add(qid)
+        ids.append(qid)
         questions.append(_draft_question(node, qid, index))
-    return {"questions": questions}
+    return HomeworkDraft(questions, ids, params["answerId"], _editable_form(form, expected, ids, questions))

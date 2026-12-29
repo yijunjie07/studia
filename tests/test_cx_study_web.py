@@ -179,7 +179,7 @@ class CxCourseFrontendTest(unittest.TestCase):
             "api.js": 'export const ago=String, api=async()=>({}), blocker=()=>"", key=(...x)=>x.join(":"), runOf=()=>[], selectedOf=()=>new Set(), session={}, state={history:[],papers:{},paperErrors:{},jobs:[],earned:{}}, toast=()=>{};',
             "sidebar.js": 'export const hoursLeft=String, qaClock=()=>"", qaLeft=()=>0, qaSoon=()=>false, rescanLink=()=>"";',
             "motion.js": 'export const LABEL={}, page={style:{setProperty(){}},querySelectorAll:()=>[]}, setPage=()=>{}, setQuiet=()=>{};',
-            "units.js": 'export const forgetUnits=()=>{}, refreshingUnits=()=>false, gridHtml=()=>"", loadUnits=()=>{}, unitsOf=()=>[];',
+            "units.js": 'export const forgetUnits=()=>{}, refreshingUnits=()=>false, hasUnfinishedVideos=()=>false, unitsSyncState=()=>({}), gridHtml=()=>"", loadUnits=()=>{}, unitsOf=()=>[];',
             "player.js": 'export const PAPER_TONE={}, answerRows=()=>[], cellsHtml=()=>"", isAnswer=()=>false, paperWord=String, questionStates=()=>[];',
             "jobs.js": 'export const examCode=async()=>true, repaint=()=>{}, startJob=async()=>true;',
         }

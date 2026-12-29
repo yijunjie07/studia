@@ -1472,7 +1472,7 @@ ROUTES = [
     ("GET", r"/api/platforms/(\w+)/exam-location", lambda app, m, q, b: app.exam_entry.location_status(m[1], (q.get("course") or [""])[0], (q.get("task") or [""])[0])),
     ("POST", r"/api/platforms/(\w+)/exam-location", lambda app, m, q, b: app.exam_entry.location_qr(m[1], b)),
     ("GET", r"/api/platforms/(\w+)/tasks", lambda app, m, q, b: app.courses.tasks(m[1], (q.get("course") or [""])[0], (q.get("fresh") or [""])[0] == "1")),
-    ("POST", r"/api/platforms/cx/homework-preview", lambda app, m, q, b: app.courses.homework_preview(b)),
+    ("POST", r"/api/platforms/cx/homework-(preview|save|submit)", lambda app, m, q, b: app.courses.homework(m[1], b)),
     ("GET", r"/api/jobs", lambda app, m, q, b: app.jobs_state()),
     ("POST", r"/api/jobs", lambda app, m, q, b: app.start_job(b)),
     ("POST", r"/api/jobs/stop", lambda app, m, q, b: app.stop_job((b or {}).get("id"))),
