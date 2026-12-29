@@ -534,7 +534,6 @@ class ApiTest(unittest.TestCase):
         past = formatdate(990, usegmt=True)
         cases = [
             (None, {"code": 429}),
-            ("0", {"code": 429}),
             ("-3", {"code": 429}),
             ("abc", {"code": 429}),
             ("1.5", {"code": 429}),
@@ -558,6 +557,30 @@ class ApiTest(unittest.TestCase):
                     with self.assertRaises(RequestRateLimited):
                         ZjyHandler(client=api, course_rows=[COURSE], cancel_event=clock)
                 self.assertEqual(api.session.post.call_count, 1)
+
+    def test_http_429_zero_retry_after_and_trailing_message_are_honoured(self):
+        for limited in (
+            reply({"code": 429}, status=429, headers={"Retry-After": "0"}),
+            reply({"code": 429, "msg": "操作过于频繁，请等待5秒后重试，系统繁忙"}, status=429),
+        ):
+            with self.subTest(limited=limited):
+                node = leaf(1, "img")
+                api, clock = self.http_study(node)
+                api.session.post.side_effect = [limited, reply({"code": 200})]
+                api.cell_info = Mock(side_effect=[
+                    dict(node, studentStudyRecord=None),
+                    {"studentStudyRecord": {"speed": 0}},
+                    {"studentStudyRecord": {"speed": 100}},
+                ])
+                with patch("zjy.api.time.monotonic", side_effect=lambda: clock.now), \
+                        patch("zjy.main.random.uniform", return_value=0):
+                    handler = ZjyHandler(client=api, course_rows=[COURSE], cancel_event=clock)
+                self.assertTrue(handler._course_processed)
+                self.assertEqual(api.session.post.call_count, 2)
+                if limited.headers:
+                    self.assertEqual(clock.now, 0)
+                else:
+                    self.assertEqual(clock.now, 5)
 
     def test_throttled_write_requires_a_known_progress_state_to_retry(self):
         node = leaf(1, "img")
@@ -609,7 +632,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(api.session.post.call_count, 2)
         self.assertTrue(handler._course_processed)
 
-        for message in ("操作过于频繁", "操作过于频繁，请稍等 0 秒后再试", "请稍等 99 分钟后再试",
+        for message in ("操作过于频繁", "请稍等 99 分钟后再试",
                         "请稍等 -5 秒后再试", "请稍等 1.5 秒后再试", "请稍等 1 分钟 30 秒后再试"):
             with self.subTest(message=message):
                 api, clock = self.http_study(node)

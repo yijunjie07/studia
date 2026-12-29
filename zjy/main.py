@@ -221,7 +221,7 @@ class ZjyHandler:
         for record in self._records(cell, rule, node, course):
             with self._pace.turn(self.cancel_event):
                 delay = self._send(record)
-            if delay:
+            if delay is not None:
                 self.logging.warning("职教云 · 操作过于频繁，等待 %s 秒后核对「%s」进度", delay, node.get("name"))
                 with self._pace.turn(self.cancel_event):
                     check = self.client.cell_info(node["id"], course["classId"])
@@ -238,7 +238,7 @@ class ZjyHandler:
                     # A record now exists: never start an already opened document or video over.
                     if current and record["studyTime"] == 1 and record["totalNum"] > 1:
                         continue
-                    if self._send(record):
+                    if self._send(record) is not None:
                         raise RequestRateLimited("职教云操作仍过于频繁，请稍后继续学习")
             if self.cancel_event.wait(random.uniform(0.5, 1.0)):
                 raise CancelledError()
@@ -283,7 +283,7 @@ class ZjyHandler:
         finally:
             self._pace.defer(random.uniform(2.0, 3.0))
         delay = study_retry_after(response)
-        if delay:
+        if delay is not None:
             self._pace.defer(delay)
         else:
             reason = _unlearnable_message(response)

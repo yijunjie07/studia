@@ -71,7 +71,7 @@ def newly_opened(client, course, cache, cancel):
     previous, = cache[key]
     available = {str(chapter["id"]): chapter for group in client.chapters(course)
                  for chapter in group.get("chapters", ())
-                 if chapter.get("id") and chapter.get("available") and not chapter.get("locked")}
+                 if chapter.get("id") and chapter.get("available", True) and not chapter.get("locked")}
     updated, opened = [], []
     for group in previous:
         entries = []

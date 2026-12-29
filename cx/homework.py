@@ -9,7 +9,10 @@ LIST_URL = "https://mooc1.chaoxing.com/mooc-ans/mooc2/work/list"
 LIST_PATH = urlsplit(LIST_URL).path
 MAX_PAGES = 10
 
-_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,256}")
+# Hidden fields and official links have used URL-safe base64 as well as the
+# shorter alphanumeric form. Reject delimiters and whitespace while keeping
+# padding and escaped characters that requests can safely encode again.
+_TOKEN = re.compile(r"[^\s\"'<>#&?]{1,512}")
 _DIGITS = re.compile(r"[0-9]+")
 _WORK_ID = re.compile(r"[?&](?:workId|workRelationId)=([^&#\"'\s]+)", re.I)
 _PAGER_FIELD = re.compile(r"\b(?:totalPages?|pageCount)\s*[:=]\s*['\"]?(\d+)", re.I)
@@ -33,11 +36,16 @@ _LINK_ATTRS = ("href", "src", "data-url", "data", "action")
 _QUERY_ATTRS = ("data", "data-url", "href", "onclick")
 
 
+def _token(value):
+    text = unquote(str(value or "").strip())
+    return text if _TOKEN.fullmatch(text) else ""
+
+
 def _input_values(root):
     values = {}
     for node in root.find_all("input"):
-        value = (node.attrs.get("value") or "").strip()
-        if not _TOKEN.fullmatch(value):
+        value = _token(node.attrs.get("value"))
+        if not value:
             continue
         for attr in ("id", "name"):
             key = node.attrs.get(attr)
@@ -86,7 +94,8 @@ def decode_homework_entry(text, course_id, clazz_id, cpi):
         # The generic hidden enc on the course page belongs to a different view.
         field = "workenc" if key == "enc" else key
         value = link.get(key) or link.get(field) or inputs.get(field)
-        if value and _TOKEN.fullmatch(value):
+        value = _token(value)
+        if value:
             params[key] = value
     return params
 

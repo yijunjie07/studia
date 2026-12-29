@@ -58,7 +58,10 @@ class _StudyHttpLimit(NamedTuple):
 
 
 def _checked_delay(seconds: int) -> int:
-    if not 0 < seconds <= MAX_RETRY_AFTER:
+    # RFC 9110 permits Retry-After: 0. The handler still applies its normal
+    # account-wide write spacing in the finally block, so this cannot create a
+    # tight retry loop.
+    if not 0 <= seconds <= MAX_RETRY_AFTER:
         raise RequestRateLimited("职教云限流等待时间无效或超过 5 分钟，请稍后继续学习")
     return seconds
 
@@ -84,28 +87,28 @@ def _message_delay(payload) -> int:
     # Require one unambiguous duration. Do not pick a suffix of a negative or fractional number.
     message = str(payload.get("msg") or payload.get("message") or "") if isinstance(payload, dict) else ""
     compact = "".join(message.split())
-    hint = re.search(r"(?:稍等|等待|请在|^|[，,。:：])([0-9]{1,6})(分钟|秒)(?:后(?:再试|重试))?[。.!！]?$", compact)
+    hint = re.search(r"(?:稍等|等待|请在|^|[，,。:：])([0-9]{1,6})(分钟|秒)(?:后(?:再试|重试))?", compact)
     if not hint or len(re.findall(r"[0-9]+(?:小时|分钟|秒)", compact)) != 1:
         raise RequestRateLimited("职教云操作过于频繁，未给出明确等待时间，请稍后重试")
     return _checked_delay(int(hint[1]) * (60 if hint[2] == "分钟" else 1))
 
 
-def study_retry_after(payload) -> int:
+def study_retry_after(payload) -> Optional[int]:
     """Only an explicit refusal with a wait time allows another study write."""
     if isinstance(payload, _StudyHttpLimit):
         return payload.seconds
     if not isinstance(payload, dict):
-        return 0
+        return None
     code = str(payload.get("code"))
     if code == "429":
         return _message_delay(payload)
     message = str(payload.get("msg") or payload.get("message") or "")
     if code != "500" or "操作过于频繁" not in message:
-        return 0
-    match = re.search(r"请稍等\s*([1-9]\d{0,2})\s*(分钟|秒)\s*后再试", message)
+        return None
+    match = re.search(r"请稍等\s*([0-9]{1,6})\s*(分钟|秒)\s*后再试", message)
     if not match:
         raise RequestRateLimited("职教云操作过于频繁，请稍后重试")
-    return int(match[1]) * (60 if match[2] == "分钟" else 1)
+    return _checked_delay(int(match[1]) * (60 if match[2] == "分钟" else 1))
 
 
 class StudyPace:

@@ -152,6 +152,14 @@ class LockRespectTest(unittest.TestCase):
 
 
 class SequentialUnlockTest(unittest.TestCase):
+    def test_refresh_without_available_field_still_opens_a_chapter(self):
+        client = SequentialClient([
+            stage_groups([chap(1), chap(2, locked=True)]),
+            stage_groups([chap(1), {"id": "2", "name": "第2章", "jobCount": 1}]),
+        ], {"1": [doc_card("j1")], "2": [doc_card("j2")]})
+        handler = CxHandler(client, course_rows=[COURSE], on_progress=lambda *a: None)
+        self.assertEqual(client.writes, ["j1", "j2"])
+
     def test_three_consecutive_unlocks_in_order(self):
         client = SequentialClient([
             stage_groups([chap(1), chap(2, locked=True), chap(3, locked=True), chap(4, locked=True)]),

@@ -102,6 +102,16 @@ class CxHomeworkTest(unittest.TestCase):
         self.assertEqual(list_params["enc"], "enc-abc")
         self.assertEqual(list_params["pageNum"], 1)
 
+    def test_preserves_padded_and_escaped_homework_tokens(self, _sleep):
+        token = "a+b/c=="
+        session = Session(
+            Response(home(token)),
+            Response(page(item("9001", "作业", "未交"))),
+        )
+        rows = CxApi(session=session).homeworks(COURSE)
+        self.assertEqual([row["id"] for row in rows], ["9001"])
+        self.assertEqual(session.calls[1][2]["params"]["enc"], token)
+
     def test_multi_page_deduplicates_by_work_id(self, _sleep):
         session = Session(
             Response(home()),

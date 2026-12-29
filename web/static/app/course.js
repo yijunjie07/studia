@@ -3,7 +3,7 @@ import { $, ICON, esc, inkOf, store } from "./base.js";
 import { ago, api, blocker, key, runOf, selectedOf, session, state, toast } from "./api.js";
 import { hoursLeft, qaClock, qaLeft, qaSoon, rescanLink } from "./sidebar.js";
 import { LABEL, page, setPage, setQuiet } from "./motion.js";
-import { forgetUnits, gridHtml, loadUnits, refreshingUnits, unitsOf } from "./units.js";
+import { gridHtml, loadUnits, refreshingUnits, unitsOf } from "./units.js";
 import { PAPER_TONE, answerRows, cellsHtml, isAnswer, paperWord, questionStates } from "./player.js";
 import { examCode, repaint, startJob } from "./jobs.js";
 
@@ -351,7 +351,6 @@ async function loadPapers(p, c, again = false, fresh = false) {
     const result = await api(`/api/platforms/${p.id}/tasks?course=${encodeURIComponent(c.id)}${fresh ? "&fresh=1" : ""}`);
     const papers = result.tasks;
     state.papers[k] = papers;
-    if (fresh && p.id === "cx") forgetUnits(p.id, c.id);
     if (result.notices?.length) state.paperNotices[k] = result.notices;
     else delete state.paperNotices[k];
     delete state.paperErrors[k];
