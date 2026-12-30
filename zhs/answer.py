@@ -1,6 +1,7 @@
 """智慧课程 AI 答题：知识点作业与考试。"""
 from __future__ import annotations
 
+import math
 import random
 import re
 import threading
@@ -25,6 +26,8 @@ from zhs.api import CaptchaRequired, StudyTimeLimit, ZHSApiError
 from core.answer_memory import Scoped
 
 logger = Logger(__name__).get_log()
+
+FORMULA_RETRY_RULE = "请再次检查题目中的公式图片并返回最可能的选项标签。图片仍无法辨认时可以返回 null。"
 
 JOIN = "#@#"
 FILL_HOMEWORK = "#@#"
@@ -123,6 +126,34 @@ def _complete_formula_png(mime, data):
             and data.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82"))
 
 
+def _enlarge_formula_png(name, mime, data):
+    """Make tiny imported equation glyphs large enough for a vision model to inspect."""
+    if not _complete_formula_png(mime, data):
+        return name, mime, data
+    try:
+        import cv2
+        import numpy as np
+
+        image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        if image is None or image.ndim < 2:
+            return name, mime, data
+        height, width = image.shape[:2]
+        longest = max(width, height)
+        if longest >= 96:
+            return name, mime, data
+        scale = min(8, max(2, int(math.ceil(512 / float(longest)))))
+        enlarged = cv2.resize(image, (width * scale, height * scale), interpolation=cv2.INTER_CUBIC)
+        encoded_ok, encoded = cv2.imencode(".png", enlarged, [cv2.IMWRITE_PNG_COMPRESSION, 9])
+        if not encoded_ok:
+            return name, mime, data
+        logger.info("公式图片已增强 %s：%sx%s → %sx%s", name, width, height,
+                    width * scale, height * scale)
+        return name, mime, encoded.tobytes()
+    except Exception as exc:
+        logger.warning("公式图片增强失败 %s（%s）", name, type(exc).__name__)
+        return name, mime, data
+
+
 def download_images(images, get=requests.get):
     """[(name, mime, bytes)] for a question's pictures, or None if any is unusable."""
     pictures = []
@@ -142,7 +173,8 @@ def replay_formula_images(images):
     # Reuse the connection for a question's small images, isolated from platform and AI credentials.
     with requests.Session() as session:
         session.trust_env = False
-        return download_images(images, get=session.get)
+        pictures = download_images(images, get=session.get)
+        return [_enlarge_formula_png(name, mime, data) for name, mime, data in pictures] if pictures else None
 
 
 def _fetch_image(name, url, get):
@@ -1283,7 +1315,7 @@ class ZHSAnswerRunner:
                                  if public.get("context") else hint)
         if images is None and prepared.get("images"):
             images = (self.fetch_images or download_images)(prepared["images"])
-        attempts = 1 if prepared.get("require_images") else 3
+        attempts = 2 if prepared.get("require_images") else 3
         for attempt in range(attempts):
             if self.cancel_event.is_set():
                 raise KeyboardInterrupt
@@ -1294,8 +1326,11 @@ class ZHSAnswerRunner:
                     self.ai_retries += 1
             # 第一次没给出可用答案（没把握答了 null，或格式不对），后两次要它必须给出最可能的答案。
             if attempt == 1:
-                public = dict(public, context="\n".join(filter(None, [public.get("context"), GUESS_RULE])))
+                retry_rule = FORMULA_RETRY_RULE if prepared.get("require_images") else GUESS_RULE
+                public = dict(public, context="\n".join(filter(None, [public.get("context"), retry_rule])))
             answer = self._ask(public, images).get("answer")
+            if prepared.get("require_images") and answer is None:
+                logger.warning("公式题 AI 返回空答案（第 %s 次）", attempt + 1)
             try:
                 encoded = encode(prepared, answer, fill_sep=fill_sep)
             except ValueError:

@@ -6,8 +6,8 @@ import unittest
 
 from ai.client import AIError, AIResponseError, AITransientServiceError
 from core.auth import PlatformUnavailable
-from unittest.mock import Mock
-from zhs.answer import ZHSAnswerRunner, catalog, download_images, encode, prepare
+from unittest.mock import Mock, patch
+from zhs.answer import ZHSAnswerRunner, catalog, download_images, encode, prepare, replay_formula_images
 from zhs.api import CaptchaRequired
 
 
@@ -255,6 +255,7 @@ class ConcurrencyTest(unittest.TestCase):
         saved = client.call("exam_save_answer")
         self.assertEqual([item["questionId"] for item in saved], [1, 2, 3, 4, 5, 6])
 
+
     def test_one_failure_saves_nothing(self):
         questions, sheet = numbered_questions(4)
         client = FakeClient(questions, sheet=sheet)
@@ -274,6 +275,7 @@ class ConcurrencyTest(unittest.TestCase):
         self.assertIn("第 2 题", result["message"])
         self.assertEqual(client.call("exam_save_answer"), [])
 
+
     def test_cancel_event_raises_keyboard_interrupt(self):
         questions, sheet = numbered_questions(4)
         client = FakeClient(questions, sheet=sheet)
@@ -288,6 +290,37 @@ class ConcurrencyTest(unittest.TestCase):
             runner(client, CancellingAI(), max_workers=2,
                    cancel_event=cancel).run_paper(COURSE, homework_item(), 1)
         self.assertNotIn("exam_submit", client.names())
+
+
+class FormulaReplayTest(unittest.TestCase):
+    FORMULA = "https://image.zhihuishu.com/zhs/question-import/formula/202612/" + "a" * 32 + ".png"
+    PNG = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8A"
+        "AQUBAScY42YAAAAASUVORK5CYII="
+    )
+
+    def test_replay_formula_images_upscales_tiny_pngs(self):
+        response = Mock(status_code=200, headers={"Content-Type": "image/png"})
+        response.iter_content.return_value = [self.PNG]
+        with patch("requests.Session.request", return_value=response):
+            pictures = replay_formula_images({self.FORMULA.rsplit("/", 1)[-1]: self.FORMULA})
+        width = int.from_bytes(pictures[0][2][16:20], "big")
+        height = int.from_bytes(pictures[0][2][20:24], "big")
+        self.assertGreaterEqual(width, 8)
+        self.assertGreaterEqual(height, 8)
+
+    def test_formula_question_retries_a_null_answer_without_random_fallback(self):
+        raw = raw_question(1, content='<img src="%s">' % self.FORMULA)
+        client = FakeClient({1: raw})
+        replies = [None, "B"]
+        ai = Mock()
+        ai.answer.side_effect = lambda question, images=None: {
+            "answer": replies.pop(0), "explanation": ""
+        }
+        result = runner(client, ai, fetch_images=lambda images: [(next(iter(images)), "image/png", self.PNG)]).run_paper(
+            COURSE, exam_item(), 1)
+        self.assertEqual(result["status"], "submitted")
+        self.assertEqual(ai.answer.call_count, 2)
 
 
 class PacingTest(unittest.TestCase):
