@@ -45,7 +45,7 @@ const TL_RANGES = [[1, "今天"], [7, "7 天"], [30, "30 天"]];
 // What an event comes to, as a colour (the legend and the 结果 filter use the same words).
 const TONE_WORD = { ok: "正常", warn: "有问题", err: "失败", pass: "通过", status: "状态变化" };
 const REPORT_EVENT = { found: ["warn", "发现问题"], regressed: ["err", "又出现"], replay_passed: ["pass", "回放通过"],
-  replay_ok: ["pass", "回放跑完了"], replay_failed: ["err", "回放没跑完"] };
+  replay_ok: ["pass", "回放跑完了"], replay_failed: ["err", "回放没跑完"], replay_wait: ["warn", "等待重新采集"] };
 function toneOf(e) {
   if (e.type === "action") return "ok";
   if (e.type === "report") return REPORT_EVENT[e.event]?.[0] || "status";
@@ -149,7 +149,7 @@ function fsmHtml(status) {
    现在 while it is still going), with how long it took in the middle. Nodes are evenly spaced, so a bracket is as wide
    as the nodes it spans; its x is read off the page once the nodes are laid out (layoutBands). */
 const BAND_ROWS = 6;
-const REPLAY_END = ["replay_ok", "replay_failed"];
+const REPLAY_END = ["replay_ok", "replay_failed", "replay_wait"];
 const jobOf = (e) => (e?.job_id ? String(e.job_id) : "");
 // Only a task's own moments carry its id: what a person did to it, its run, and a replay's end.
 const nodeJob = (e) => (e.type === "action" || e.type === "run" || (e.type === "report" && REPLAY_END.includes(e.event)) ? jobOf(e) : "");
@@ -447,11 +447,12 @@ function runMarkdown(runs) {
   return `\n\n#### 最近一次运行（${head}）\n${lines(run)}${history}`;
 }
 function lastReplay(report) {
-  return [...(report.timeline || [])].reverse().find((e) => e.event === "replay_ok" || e.event === "replay_failed");
+  return [...(report.timeline || [])].reverse().find((e) => ["replay_ok", "replay_failed", "replay_wait"].includes(e.event));
 }
 function replayMarkdown(report) {
   const last = lastReplay(report);
-  const result = last ? [shortTime(last.at), last.job_id, last.event === "replay_ok" ? "已完成" : "未完成"].filter(Boolean).join(" · ") : "";
+  const result = last ? [shortTime(last.at), last.job_id,
+    last.event === "replay_ok" ? "已完成" : last.event === "replay_wait" ? "等待重新采集" : "未完成"].filter(Boolean).join(" · ") : "";
   const task = last ? `\n\n#### 最近一次管理员回放（${result}）${last.note ? `\n- ${last.note}` : ""}` : "";
   const papers = report.replay?.papers;
   if (!papers?.length) return task;
@@ -715,7 +716,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
           ${kept ? `<button class="btn small" data-report-questions="${esc(r.id)}">下载题目</button>` : ""}</div>
         <div class="report_people"><div class="report_person"><span class="sub">${esc(what || "存下的题目还不能回放")}</span>
           ${last ? `<span class="grow"></span><span class="when">${ago(last.at)}</span>
-            <span class="pill ${last.event === "replay_ok" ? "blue" : "wait"}">${last.event === "replay_ok" ? "跑完了" : "没跑完"}</span>
+            <span class="pill ${last.event === "replay_ok" ? "blue" : last.event === "replay_wait" ? "" : "wait"}">${last.event === "replay_ok" ? "跑完了" : last.event === "replay_wait" ? "等重新采集" : "没跑完"}</span>
             ${last.note ? `<span class="report_fail">${esc(last.note)}</span>` : ""}` : ""}</div></div>` : "";
       const memberNote = r.status === "ignored" ? [...(r.timeline || [])].reverse().find((e) => e.status === "ignored")?.note || "" : "";
       const noteForm = state.reportNote === r.id ? `<form class="report_note" data-report-note="${esc(r.id)}">

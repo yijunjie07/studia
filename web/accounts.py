@@ -35,7 +35,7 @@ RESET_TTL = 30 * 60
 ISSUE_REPORT_STATUSES = ("open", "fixing", "resolved", "ignored")
 MAX_REPORT_TIMELINE = 30
 # Timeline lines only administrators see: a deploy's replay now reads a report's data, and how a 回放 task went.
-ADMIN_EVENTS = ("replay_passed", "replay_ok", "replay_failed")
+ADMIN_EVENTS = ("replay_passed", "replay_ok", "replay_failed", "replay_wait")
 MAX_MEMBER_NOTE = 120
 ISSUE_REPORT_SOURCES = ("auto", "manual")
 MAX_REPORT_REPORTERS = 50
@@ -570,7 +570,7 @@ class Accounts:
             entry["note"] = note
         if by:
             entry["by"] = str(by)[:64]
-        if job_id and event in ("replay_ok", "replay_failed"):
+        if job_id and event in ("replay_ok", "replay_failed", "replay_wait"):
             entry["job_id"] = str(job_id)[:32]
         return json.dumps((cls._timeline(row) + [entry])[-MAX_REPORT_TIMELINE:], ensure_ascii=False)
 

@@ -856,7 +856,8 @@ class Hub:
     def record_replay(self, uid, report_id, ok, note, job_id):
         """How an administrator's 回放 went, as a line in the report's timeline that members don't see."""
         username = (self.accounts.user(uid) or {}).get("username") or uid
-        self.accounts.add_report_event(report_id, "replay_ok" if ok else "replay_failed", note=note, by=username,
+        event = "replay_ok" if ok is True else "replay_wait" if ok is None else "replay_failed"
+        self.accounts.add_report_event(report_id, event, note=note, by=username,
                                        job_id=job_id)
 
     def timeline(self):
@@ -879,7 +880,7 @@ class Hub:
                     "by": entry.get("by", ""), "report_id": report["id"], "platform": report["platform"],
                     "course_id": report["course_id"], "course_name": report["course_name"],
                 }
-                if event["event"] in ("replay_ok", "replay_failed") and entry.get("job_id"):
+                if event["event"] in ("replay_ok", "replay_failed", "replay_wait") and entry.get("job_id"):
                     event["job_id"] = entry["job_id"]
                 events.append(event)
         events.sort(key=lambda e: e["at"], reverse=True)

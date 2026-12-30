@@ -898,8 +898,11 @@ class Studia:
                 outcome = _replay_outcome(job, state, summary, findings)
                 if outcome is not None:
                     summary = outcome[1]
-                    if state == "done" and not outcome[0]:
-                        state = "error"
+                    if state == "done":
+                        if outcome[0] is False:
+                            state = "error"
+                        elif outcome[0] is None:
+                            state = "waiting"
             else:
                 if check_enabled and state not in ("stopped", "waiting"):
                     issue_check = build_issue_check(
@@ -1264,6 +1267,8 @@ class Studia:
             except TaskUnavailableError as exc:
                 result = {"status": "skipped", "message": str(exc),
                           "failure_class": getattr(exc, "failure_class", "") or "eligibility"}
+                if job.get("replay_of") and "需重新采集" in str(exc):
+                    job.setdefault("replay_gaps", []).append((name, " ".join(str(exc).split())))
             except AIServiceError as exc:
                 result = {"status": "ai_error", "message": str(exc), "stop_queue": True, "failure_class": "ai"}
             except ExamError as exc:
@@ -1522,7 +1527,7 @@ def _replay_answer_note(tally, unfinished, unstarted):
 
 
 def _replay_outcome(job, state, summary, findings):
-    """How a finished 回放 went, for its report: (ok, one plain sentence), or None when it was stopped. It got
+    """How a finished 回放 went, for its report: (True/False/None, one plain sentence), or None when it was stopped. It got
     through when every kept paper was handed in (every kept unit handled) and the code found nothing it couldn't
     read on the way: a stand-in platform takes anything, so a finding is what tells."""
     if state == "stopped":
@@ -1542,6 +1547,10 @@ def _replay_outcome(job, state, summary, findings):
         tally = "%d/%d 个资源处理完" % (done, total) + ("（%d 个不是任务点）" % ignored if ignored else "")
     if state == "done" and not findings and not failed and total and done >= total:
         return True, tally
+    gaps = job.get("replay_gaps") or []
+    if gaps and not findings and len(gaps) + done >= total:
+        note = _replay_answer_note(tally, gaps, 0) if job.get("kind") == "answer" else tally
+        return None, (note + "，等待重新采集")[:120]
     found = [f for f in findings if isinstance(f, dict) and f.get("code") != "job_error"]
     if state != "done":
         note = summary or tally

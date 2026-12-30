@@ -150,7 +150,7 @@ class ReplayTaskTest(unittest.TestCase):
         self.assertEqual(len(self.hub.accounts.issue_reports()), 1)
         self.assertEqual(len(self.hub.accounts.timeline_runs(0)), 1)
 
-    def test_a_truncated_capture_skips_only_that_paper_without_calling_the_model(self):
+    def test_a_truncated_capture_waits_for_recollection_without_calling_the_model(self):
         missing = dict(GOOD_TOO, typeId=9, dataJson='[[{"Content":"word"…')
         finding = make_finding("paper_error", name="旧卷", detail="旧题型", evidence={"stage": "parse_question"})
         report_id = self.file([finding], [paper([GOOD, missing], name="旧卷"), paper([GOOD_TOO])])
@@ -160,19 +160,19 @@ class ReplayTaskTest(unittest.TestCase):
         job = self.replay(report_id, "answer")
         self.assertEqual([r["status"] for r in job["progress"]["overall"]["results"]], ["skipped", "submitted"])
         self.assertEqual(self.ai.answer.call_count, 1)
-        self.assertEqual(job["state"], "error")
+        self.assertEqual(job["state"], "waiting")
         self.assertIn("1/2 份试卷答完", job["summary"])
         self.assertIn("旧卷", job["summary"])
         self.assertIn("第 2 题", job["summary"])
         self.assertIn("截断", job["summary"])
-        self.assertEqual(self.lines(report_id)[-1]["event"], "replay_failed")
+        self.assertEqual(self.lines(report_id)[-1]["event"], "replay_wait")
         self.assertEqual(self.hub.accounts.issue_report(report_id)["report_count"], 1)
 
     def test_no_model_check_when_no_complete_paper_was_kept(self):
         report_id = self.file_paper([GOOD, None])
         job = self.replay(report_id, "answer")
         self.app._ai.assert_not_called()
-        self.assertEqual(job["state"], "error")
+        self.assertEqual(job["state"], "waiting")
         self.assertIn("第 2 题", job["summary"])
         self.assertIn("未保留", job["summary"])
 
