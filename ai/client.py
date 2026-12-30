@@ -141,11 +141,12 @@ class AIClient:
             getattr(self.config, "model", "") or "unknown",
         )
         t0 = time.monotonic()
+        timeout = (10, self.config.timeout)
         try:
             response = self.session.post(
                 self.config.endpoint, json=body,
                 headers={"Authorization": "Bearer " + self.config.api_key},
-                timeout=(10, self.config.timeout), allow_redirects=False,
+                timeout=timeout, allow_redirects=False,
             )
         except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -154,9 +155,13 @@ class AIClient:
                 platform=platform,
                 method="POST",
                 url=self.config.endpoint,
-                message=type(exc).__name__,
+                message="%s（连接 %ss，读取 %ss）" % (type(exc).__name__, *timeout),
                 elapsed_ms=elapsed_ms,
             )
+            if isinstance(exc, requests.ReadTimeout):
+                raise AITransientServiceError("AI 读取超时（耗时 %.1fs）" % (elapsed_ms / 1000)) from None
+            if isinstance(exc, requests.ConnectTimeout):
+                raise AITransientServiceError("AI 连接超时，请检查服务地址和网络") from None
             raise AITransientServiceError("AI 连接失败或超时；请检查服务地址和网络") from None
         except requests.RequestException as exc:
             elapsed_ms = int((time.monotonic() - t0) * 1000)

@@ -1106,6 +1106,18 @@ class IssueMarkdownParityTest(unittest.TestCase):
         self.assertIn("未保留", md)
         self.assertEqual(self._js_markdown(incomplete), md)
 
+    def test_copy_includes_the_latest_admin_replay_separately_from_static_parsing(self):
+        code = _studia_js_functions("lastReplay", "replayMarkdown")
+        report = {"replay": {"papers": [{"name": "试卷", "ok": 3, "total": 3}]},
+                  "timeline": [{"event": "replay_ok", "at": 100, "note": "旧结果"},
+                               {"event": "replay_failed", "at": 200, "note": "AI 读取超时", "job_id": "ab123456"},
+                               {"event": "replay_passed", "at": 300, "note": "静态检查"}]}
+        script = "const shortTime = String;\n" + code + "\nprocess.stdout.write(replayMarkdown(" + json.dumps(report) + "));"
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=10, check=True)
+        for value in ("3/3 题能解析", "管理员回放", "200", "ab123456", "AI 读取超时"):
+            self.assertIn(value, out.stdout)
+        self.assertNotIn("旧结果", out.stdout)
+
     def test_copy_includes_previous_submission_separately_from_the_retry(self):
         code = _studia_js_functions("trailRows", "runMarkdown")
         script = "const STATE_WORD = {}, shortTime = String, clock = String;\n" + code

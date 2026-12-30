@@ -37,7 +37,7 @@ from core.observability.runs import PAPER_DONE, build_run, trail_add, unit_add
 from mooc.oauth_login import oauth_login
 from core.settings import SettingsStore
 from core.task_capabilities import task_availability, task_type_label
-from zhs.answer import ZHSAnswerRunner
+from zhs.answer import ZHSAnswerRunner, replay_formula_images
 from zhs.api import CaptchaRequired, StudyTimeLimit, ZHSError
 from zhs.memory import ZhsAnswerMemory
 from web.courses import Courses, _course, _task_id
@@ -47,6 +47,7 @@ from web.login import PASSPORT_LAPSED, Login
 from web.platforms import OLD_IDS, PLATFORMS, Platform, course_features, read_only_course
 from web.preferences import Preferences
 from web.qa import Qa, answer_options, ask_texts
+from web.replay import paper_gap
 from web import icve, sandbox
 from mooc.memory import MoocAnswerMemory
 
@@ -461,8 +462,11 @@ class Studia:
                 exams = (sandbox.ZhsExams if platform.id == "zhs"
                          else sandbox.CxExams if platform.id == "cx"
                          else sandbox.MoocExams)(replay["papers"], course_name)
-                job["papers"] = [item["name"] for _, item, _ in exams.entries()]
-                target = lambda: self._answer_replay(platform, exams, job)
+                entries = exams.entries()
+                for (_, item, _), paper in zip(entries, replay["papers"]):
+                    item["_replay_gap"] = paper_gap(paper)
+                job["papers"] = [item["name"] for _, item, _ in entries]
+                target = lambda: self._answer_replay(platform, exams, entries, job)
             else:
                 course = (sandbox.CxCourse if platform.id == "cx" else sandbox.icve_course(replay["nodes"]))(
                     replay["nodes"], course_name)
@@ -1151,25 +1155,30 @@ class Studia:
             "mp3_duration": sandbox.no_download}, job)
         return "学习完成"
 
-    def _answer_replay(self, platform, exams, job):
+    def _answer_replay(self, platform, exams, entries, job):
         """An answering 回放: the real runner hands in every kept paper on the stand-in platform, answered by this
         person's own model. Its reports and answer memory live in a scratch folder that goes with the task."""
         cancel, on_progress = job["cancel"], self.progress_of(job)
-        ai = self._ai("请先在设置里添加 AI 模型")
+        # Do not spend a connection test or any model calls on a wholly incomplete capture.
+        ai = None
+        if any(not item["_replay_gap"] for _, item, _ in entries):
+            ai = self._ai("请先在设置里添加 AI 模型", timeout=120)
         scratch = Path(tempfile.mkdtemp(prefix="studia-replay-"))
         try:
             workers = self.store.concurrency()["ai"]
             if platform.id == "zhs":
                 runner = ZHSAnswerRunner(exams, ai, auto_submit=True, on_progress=on_progress, cancel_event=cancel,
                                          max_workers=workers, fast=True, sleep=sandbox.no_wait,
-                                         fetch_images=sandbox.no_images, memory=ZhsAnswerMemory(scratch / "zhs-answers.json"))
+                                         fetch_images=replay_formula_images, allow_homework_images=False,
+                                         memory=ZhsAnswerMemory(scratch / "zhs-answers.json"))
             else:
                 runner = AnswerRunner(exams, ai, output_dir=scratch / "reports", auto_submit=True,
                                       on_progress=on_progress, max_workers=workers, cancel_event=cancel,
                                       memory=None if platform.id == "cx" else MoocAnswerMemory(scratch / "mooc-answers.json"))
-            return self._answer_papers(platform, runner, exams.entries(), ai, job)
+            return self._answer_papers(platform, runner, entries, ai, job)
         finally:
-            ai.session.close()
+            if ai is not None:
+                ai.session.close()
             shutil.rmtree(scratch, ignore_errors=True)
 
     def _answer(self, platform, selected, auto_submit, job):
@@ -1205,6 +1214,8 @@ class Studia:
                             papers=[{"id": _task_id(platform.id, item, category), "name": name}
                                     for (_, item, category), name in zip(selected, names)])
         done = 0
+        if job.get("replay_of"):
+            job["unfinished"] = []
         pname = platform.spec["name"]
         course_name = job.get("course_name") or "未知课程"
         for (course, item, category), name in zip(selected, names):
@@ -1217,6 +1228,8 @@ class Studia:
                 course = dict(course, id=identity)
             runner.capture = None
             try:
+                if job.get("replay_of") and item.get("_replay_gap"):
+                    raise TaskUnavailableError(item["_replay_gap"])
                 if platform.id == "cx" or icve.site_of(course) == "zjy":
                     runner.api.register(item)
                 result = runner.run_paper(course, item, category)
@@ -1325,7 +1338,10 @@ class Studia:
                 self.store.save_ai_health(ai.config, "error", result.get("message", "AI 服务失败"))
             if job.get("replay_of"):
                 if status not in PAPER_DONE:  # why it didn't get through, for the 回放's note
-                    job.setdefault("unfinished", []).append("「%s」%s" % (name, result.get("message") or status))
+                    details = [f["detail"] for f in result.get("findings") or ()
+                               if isinstance(f, dict) and f.get("detail")]
+                    reason = "；".join(details) or result.get("message") or status
+                    job["unfinished"].append((name, " ".join(reason.split())))
             else:
                 # Before the event: the page reads the papers again on a handed-in one, and must get its new score.
                 self.courses.forget(platform, job["course"])
@@ -1486,6 +1502,25 @@ def _manual_study_units(findings, marks):
     return pending
 
 
+def _replay_answer_note(tally, unfinished, unstarted):
+    """Fit the paper failures in a 120-character timeline note, including the one that stopped the queue."""
+    if unstarted:
+        tally += "，未开始 %d 份" % unstarted
+    full = tally + "".join("；「%s」%s" % row for row in unfinished)
+    if len(full) <= 120:
+        return full
+    if len(unfinished) > 2:
+        tally += "，另有 %d 份未完成" % (len(unfinished) - 2)
+        unfinished = [unfinished[0], unfinished[-1]]
+    limit = (120 - len(tally)) // len(unfinished) - 1
+    parts = [tally]
+    for name, reason in unfinished:
+        title = name if len(name) <= 14 else name[:13] + "…"
+        detail = "「%s」%s" % (title, reason)
+        parts.append(detail if len(detail) <= limit else detail[:limit - 1] + "…")
+    return "；".join(parts)
+
+
 def _replay_outcome(job, state, summary, findings):
     """How a finished 回放 went, for its report: (ok, one plain sentence), or None when it was stopped. It got
     through when every kept paper was handed in (every kept unit handled) and the code found nothing it couldn't
@@ -1510,6 +1545,9 @@ def _replay_outcome(job, state, summary, findings):
     found = [f for f in findings if isinstance(f, dict) and f.get("code") != "job_error"]
     if state != "done":
         note = summary or tally
+    elif job.get("kind") == "answer" and job.get("unfinished"):
+        unfinished = job["unfinished"]
+        note = unfinished[0][1] if total == 1 else _replay_answer_note(tally, unfinished, total - len(results))
     elif found:
         first = found[0]
         # One paper: its finding already says which question; a unit or one of several papers needs its name.
@@ -1518,7 +1556,7 @@ def _replay_outcome(job, state, summary, findings):
         if len(found) > 1:
             note += " 等 %d 个问题" % len(found)
     else:
-        note = next(iter(job.get("unfinished") or ()), "") or tally
+        note = tally
     return False, " ".join(str(note).split())[:120]
 
 

@@ -54,11 +54,6 @@ def no_wait(_seconds):
     """The pauses a runner keeps between platform requests: a stand-in needs none."""
 
 
-def no_images(_images):
-    """A question's pictures, which a replay doesn't fetch: the model answers without them, as when they won't load."""
-    return None
-
-
 class MoocExams:
     """Stands in for mooc.exam_api.ExamAPI (and zyk's and zjy's) under AnswerRunner. Each kept paper is one exam
     with one open attempt and no time limit; handing it in closes that attempt."""

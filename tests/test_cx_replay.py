@@ -141,6 +141,24 @@ class CxReplayTest(unittest.TestCase):
         self.assertEqual(line["event"], "replay_failed")
         self.assertIn("暂不支持题型", line["note"])
 
+    def test_old_encrypted_sample_and_service_failure_both_appear_in_the_replay_note(self):
+        from ai.client import AIServiceError
+        encrypted = dict(GOOD, error="字体加密，暂无法读题", cxFont={"unreadable": "巈"})
+        papers = [paper([GOOD], "第一卷"), paper([encrypted, GOOD_TOO], "第二卷"),
+                  paper([GOOD_TOO], "第三卷"), paper([GOOD], "第四卷"), paper([GOOD], "第五卷")]
+        report_id = self.file([make_finding("paper_error", name="第二卷", detail="字体加密，暂无法读题")], papers)
+        self.ai.answer.side_effect = [{"answer": "A", "explanation": ""}, AIServiceError("单题重试 2 次后仍失败：AI 读取超时")]
+        job = self.replay(report_id, "answer")
+        self.assertEqual([r["status"] for r in job["progress"]["overall"]["results"]],
+                         ["submitted", "skipped", "ai_error"])
+        self.assertEqual(self.ai.answer.call_count, 2)
+        self.assertEqual(job["state"], "error")
+        line = self.lines(report_id)[-1]
+        self.assertEqual(line["event"], "replay_failed")
+        self.assertEqual(line["note"], job["summary"])
+        for text in ("1/5 份试卷答完", "第二卷", "第 1 题", "缺少字形", "第三卷", "AI 读取超时", "未开始 2 份"):
+            self.assertIn(text, line["note"])
+
     def test_kept_cx_units_are_studied_without_network_or_real_waits(self):
         report_id = self.file_units([VIDEO, DOCUMENT])
         with patch("requests.Session.request") as request:

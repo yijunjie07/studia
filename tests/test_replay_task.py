@@ -3,6 +3,7 @@
 The real runners answer the kept papers and study the kept units on a stand-in platform (web/sandbox.py) that
 never sends a request; how it went becomes a line in the report's timeline (replay_ok / replay_failed) that
 members don't see. A replay files no report and is no member's run in the 时间线."""
+import base64
 import json
 import os
 import secrets
@@ -13,6 +14,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from ai.client import AIServiceError
 from core.ai_config import AIConfig
 from core.issue_check import build_issue_check, make_finding
 from core.observability.runs import build_run
@@ -148,6 +150,51 @@ class ReplayTaskTest(unittest.TestCase):
         self.assertEqual(len(self.hub.accounts.issue_reports()), 1)
         self.assertEqual(len(self.hub.accounts.timeline_runs(0)), 1)
 
+    def test_a_truncated_capture_skips_only_that_paper_without_calling_the_model(self):
+        missing = dict(GOOD_TOO, typeId=9, dataJson='[[{"Content":"word"…')
+        finding = make_finding("paper_error", name="旧卷", detail="旧题型", evidence={"stage": "parse_question"})
+        report_id = self.file([finding], [paper([GOOD, missing], name="旧卷"), paper([GOOD_TOO])])
+        report = self.hub.reports()[0]
+        self.assertEqual(report["payload"]["items"][0]["check"], {"how": "rerun", "state": "wait"})
+        self.assertIn("截断", report["replay"]["papers"][0]["failed"][0]["error"])
+        job = self.replay(report_id, "answer")
+        self.assertEqual([r["status"] for r in job["progress"]["overall"]["results"]], ["skipped", "submitted"])
+        self.assertEqual(self.ai.answer.call_count, 1)
+        self.assertEqual(job["state"], "error")
+        self.assertIn("1/2 份试卷答完", job["summary"])
+        self.assertIn("旧卷", job["summary"])
+        self.assertIn("第 2 题", job["summary"])
+        self.assertIn("截断", job["summary"])
+        self.assertEqual(self.lines(report_id)[-1]["event"], "replay_failed")
+        self.assertEqual(self.hub.accounts.issue_report(report_id)["report_count"], 1)
+
+    def test_no_model_check_when_no_complete_paper_was_kept(self):
+        report_id = self.file_paper([GOOD, None])
+        job = self.replay(report_id, "answer")
+        self.app._ai.assert_not_called()
+        self.assertEqual(job["state"], "error")
+        self.assertIn("第 2 题", job["summary"])
+        self.assertIn("未保留", job["summary"])
+
+    def test_a_parse_failure_does_not_hide_a_later_model_failure(self):
+        finding = make_finding("paper_error", name="旧题型", evidence={"stage": "parse_question"})
+        report_id = self.file([finding], [paper([UNKNOWN], "旧题型"), paper([GOOD], "第二卷"),
+                                          paper([GOOD_TOO], "第三卷")])
+        self.ai.answer.side_effect = AIServiceError("AI 读取超时")
+        job = self.replay(report_id, "answer")
+        self.assertEqual(job["state"], "error")
+        for text in ("旧题型", "暂不支持题型", "第二卷」第 1 题", "AI 读取超时", "未开始 1 份"):
+            self.assertIn(text, job["summary"])
+        self.assertEqual(self.lines(report_id)[-1]["note"], job["summary"])
+
+    def test_all_short_failure_reasons_fit_in_the_timeline(self):
+        finding = make_finding("paper_error", name="卷一", evidence={"stage": "parse_question"})
+        report_id = self.file([finding], [paper([GOOD, None], name) for name in ("卷一", "卷二", "卷三")])
+        job = self.replay(report_id, "answer")
+        for name in ("卷一", "卷二", "卷三"):
+            self.assertIn(name, job["summary"])
+        self.assertEqual(self.lines(report_id)[-1]["note"], job["summary"])
+
     def test_a_kept_unit_is_studied_and_the_task_page_draws_it(self):
         report_id = self.file_unit()
         with patch.dict("mooc.rules.MOOC_UNIT_RULES", STUDY_RULES):
@@ -248,6 +295,58 @@ class ReplayTaskTest(unittest.TestCase):
         self.assertEqual([r["status"] for r in job["progress"]["overall"]["results"]], ["submitted"] * 3)
         (line,) = self.lines(report_id)
         self.assertEqual((line["event"], line["note"]), ("replay_ok", "3/3 份试卷答完"))
+
+    def test_zhs_replay_sends_both_imported_formula_formats_to_the_model(self):
+        questions = [fixture("zhs.exam--qtype1-152b61.json"), fixture("zhs.exam--qtype1-d48996.json")]
+        exam = paper(questions, parser="zhs.exam", kind="考试")
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8A"
+                               "AQUBAScY42YAAAAASUVORK5CYII=")
+        response = Mock(status_code=200, headers={"Content-Type": "image/png"})
+        response.iter_content.return_value = [png]
+        with patch("requests.Session.request", return_value=response) as request:
+            report_id = self.file([make_finding("paper_error", name=exam["name"], detail="公式")], [exam], "zhs")
+            self.assertEqual(self.hub.reports()[0]["replay"]["ok"], 2)
+            request.assert_not_called()
+            job = self.replay(report_id, "answer")
+        self.assertEqual((job["state"], job["summary"]), ("done", "1/1 份试卷答完"))
+        self.assertEqual([len(c.kwargs["images"]) for c in self.ai.answer.call_args_list], [8, 10])
+        self.assertEqual(request.call_count, 18)
+        for call in request.call_args_list:
+            self.assertEqual(call.args[0].upper(), "GET")
+            self.assertFalse(call.kwargs["allow_redirects"])
+        self.assertEqual(response.close.call_count, 18)
+
+    def test_zhs_replay_aborts_on_unavailable_formula_and_never_follows_a_redirect(self):
+        exam = paper([fixture("zhs.exam--qtype1-d48996.json")], parser="zhs.exam", kind="考试")
+        report_id = self.file([make_finding("paper_error", name=exam["name"], detail="公式")], [exam], "zhs")
+        with patch("requests.Session.request", return_value=Mock(status_code=302, headers={})) as request:
+            job = self.replay(report_id, "answer")
+        request.assert_called_once()
+        self.assertFalse(request.call_args.kwargs["allow_redirects"])
+        self.assertEqual(job["state"], "error")
+        self.assertIn("公式图片", job["summary"])
+        self.ai.answer.assert_not_called()
+
+    def test_zhs_replay_never_fetches_arbitrary_homework_images(self):
+        raw = fixture("zhs.exam--qtype1-d48996.json")
+        raw["content"] = '<img src="https://example.invalid/other.png">'
+        work = paper([raw], parser="zhs.exam", kind="作业", allow_images=True)
+        report_id = self.file([make_finding("paper_error", name=work["name"], detail="图片")], [work], "zhs")
+        with patch("requests.Session.request") as request:
+            job = self.replay(report_id, "answer")
+        request.assert_not_called()
+        self.assertEqual(job["state"], "error")
+        self.ai.answer.assert_not_called()
+
+    def test_known_model_format_goes_straight_to_the_first_replay_question(self):
+        report_id = self.file_paper([GOOD])
+        del self.app._ai
+        with patch.object(self.app.store, "ai_config", return_value=self.ai.config), \
+                patch("web.server.AIClient", return_value=self.ai):
+            job = self.replay(report_id, "answer")
+        self.ai.check_connection.assert_not_called()
+        self.assertEqual(job["state"], "done")
+        self.assertEqual(self.ai.answer.call_count, 1)
 
     def test_without_a_model_it_fails_like_any_answering_task(self):
         report_id = self.file_paper([GOOD])

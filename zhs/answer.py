@@ -34,11 +34,14 @@ CLOZE_TYPE = 9
 CLOZE_CHILD_TYPES = {1, 2}
 MEDIA = re.compile(r"<(img|audio|video|iframe|svg|canvas|object|embed|picture|source)\b", re.I)
 IMAGE = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*['\"]?([^'\" >]+)[^>]*>", re.I)
-# AI exams embed imported equations as bare PNG tags from this CDN.
-FORMULA_IMAGE = re.compile(
-    r"""<img\s+src\s*=\s*["'](https://image\.zhihuishu\.com/zhs/question-import/formula/"""
-    r"""[0-9]{6}/[0-9a-f]{32}\.png)["']\s*/?>"""
+# Imported equations use two public PNG paths. Keep both the tag and the URL strict:
+# the same URL check gates image requests made for an administrator's AI replay.
+FORMULA_URL = re.compile(
+    r"https://(?:image\.zhihuishu\.com/zhs/question-import/formula/[0-9]{6}/[0-9a-f]{32}"
+    r"|hike-export\.oss-cn-hangzhou\.aliyuncs\.com/paper/dev/[0-9]{8}/"
+    r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.png"
 )
+FORMULA_IMAGE = re.compile(r"""<img\s+src\s*=\s*["'](""" + FORMULA_URL.pattern + r""")["']\s*/?>""")
 
 
 def _kind(raw):
@@ -129,6 +132,17 @@ def download_images(images, get=requests.get):
             return None
         pictures.append(picture)
     return pictures
+
+
+def replay_formula_images(images):
+    """Only public formula assets may accompany a replay. Never fetch general homework URLs."""
+    if len(images) > 16 or not all(FORMULA_URL.fullmatch(url) and url.rsplit("/", 1)[-1] == name
+                                   for name, url in images.items()):
+        raise ValueError("回放只支持每题最多 16 张公开公式图片")
+    # Reuse the connection for a question's small images, isolated from platform and AI credentials.
+    with requests.Session() as session:
+        session.trust_env = False
+        return download_images(images, get=session.get)
 
 
 def _fetch_image(name, url, get):
@@ -555,7 +569,7 @@ FAST_GAP = 0.25
 class ZHSAnswerRunner:
     def __init__(self, client, ai_client, *, auto_submit, on_progress=None, sleep=time.sleep,
                  rng=None, heartbeat_interval=10, batch_size=5, max_workers=8,
-                 cancel_event=None, memory=None, fast=False, fetch_images=None):
+                 cancel_event=None, memory=None, fast=False, fetch_images=None, allow_homework_images=True):
         self.client = client
         self.ai_client = ai_client
         self.auto_submit = auto_submit
@@ -570,7 +584,8 @@ class ZHSAnswerRunner:
         self._stats_lock = threading.Lock()
         self.reporter = Reporter(on_progress)
         self.sleep = sleep
-        # How a question's pictures are fetched for the model; a 回放 (web/sandbox.py) passes one that fetches none.
+        # Replay restricts even homework to the exam parser's public formula tags.
+        self.allow_homework_images = allow_homework_images
         self.fetch_images = fetch_images
         self.rng = rng or random.Random()
         self.gap = FAST_GAP if fast else 1  # scales the pauses between platform requests
@@ -666,7 +681,7 @@ class ZHSAnswerRunner:
         # submission, so image questions are attempted here and learned for next time.
         return self._run(name, test_id, paper_id, sheet, fill_sep=FILL_HOMEWORK,
                          save_one=save_one, submit=submit, after_submit=after_submit,
-                         allow_images=True, paper_kind="作业")
+                         allow_images=self.allow_homework_images, paper_kind="作业")
 
     def _exam(self, z, cz, name):
         course_id = z.get("courseId", cz.get("courseId"))

@@ -1,0 +1,46 @@
+{
+  "parser": "zhs.exam",
+  "question": {
+    "analysisVo": null,
+    "childQuestionVos": null,
+    "codeQuestionDetailDto": null,
+    "content": "<p>字字字字字字字字字字字<img src=\"https://hike-export.oss-cn-hangzhou.aliyuncs.com/paper/dev/20260905/1c248caa-c2fc-4135-bad7-8395fc4ee7ee.png\"> 字<img src=\"https://hike-export.oss-cn-hangzhou.aliyuncs.com/paper/dev/20260905/a76511cb-ce29-4795-bd2b-cc9115fbec5f.png\"> ，字<img src=\"https://hike-export.oss-cn-hangzhou.aliyuncs.com/paper/dev/20260905/0caed6ae-2381-4e09-9974-a7a7b4b2482a.png\">，字字字字字字字字字字字，字字字字字字字字字字字字字字字字字字字字字字字<img src=\"https://hike-export.oss-cn-hangzhou.aliyuncs.com/paper/dev/20260905/dd00385e-ae0d-4e3d-b6fb-b9dbc79dc262.png\"> 字<img src=\"https://hike-export.oss-cn-hangzhou.aliyuncs.com/paper/dev/20260905/5abe43e1-d626-40a8-ac59-dc1d5d1c6e0b.png\">，字（    ）</p>",
+    "dataFileVos": null,
+    "examDesc": null,
+    "examTitle": null,
+    "id": 941109275,
+    "optionVos": [
+      {
+        "content": "<p><img src=\"https://hike-export.oss-cn-hangzhou.aliyuncs.com/paper/dev/20260905/931af79f-4ae7-4010-baeb-9a26208dcdae.png\"></p>",
+        "id": 678051857,
+        "isCorrect": null,
+        "sort": 1
+      },
+      {
+        "content": "<p><img src=\"https://hike-export.oss-cn-hangzhou.aliyuncs.com/paper/dev/20260905/70accf81-557d-42a8-97b5-ea8326d1b8d1.png\">字<img src=\"https://hike-export.oss-cn-hangzhou.aliyuncs.com/paper/dev/20260905/e0c26b76-d58d-4c56-9a14-c761984968e0.png\">字字字字字字</p>",
+        "id": 678051860,
+        "isCorrect": null,
+        "sort": 4
+      },
+      {
+        "content": "<p><img src=\"https://hike-export.oss-cn-hangzhou.aliyuncs.com/paper/dev/20260905/d4195cfa-d324-4ebe-983f-4bbc5c18c14f.png\"></p>",
+        "id": 678051859,
+        "isCorrect": null,
+        "sort": 3
+      },
+      {
+        "content": "<p><img src=\"https://hike-export.oss-cn-hangzhou.aliyuncs.com/paper/dev/20260905/fc40a34a-0f03-45d7-8192-3da0868189ee.png\"></p>",
+        "id": 678051858,
+        "isCorrect": null,
+        "sort": 2
+      }
+    ],
+    "questionType": 1,
+    "questionTypeName": "单选题",
+    "readOverFileVos": null,
+    "result": null,
+    "studentRemarkList": null,
+    "teacherRemarkList": null,
+    "userAnswerVo": null
+  }
+}

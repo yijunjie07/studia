@@ -145,6 +145,10 @@ class ReplayTest(unittest.TestCase):
         result = replay_paper(normalize_paper(dict(paper(), questions=[GOOD, None, UNKNOWN])))
         self.assertEqual((result["total"], result["ok"]), (3, 1))
         self.assertEqual([row["no"] for row in result["failed"]], [2, 3])
+        self.assertEqual(result["missing"], 1)
+        # Missing evidence on one question cannot hide a real parser failure on another.
+        replayed = dict(result, name="单元测验1", failed_then=2)
+        self.assertIs(replay_item(answer_check()["items"][0], papers=[replayed]), False)
 
     def test_unit_and_course_types_replay_with_the_rules_running_now(self):
         self.assertFalse(replay_unit({"parser": "mooc.unit", "data": VR_NODE})[0])

@@ -302,6 +302,15 @@ def _numbered_questions(paper):
             yield question
 
 
+def truncated_options(question):
+    """Old captures could cut an encoded option array in the middle of a value."""
+    children = question.get("questionSubList")
+    rows = [question] + (children if isinstance(children, list) else [])
+    return any(isinstance(value, str) and value.lstrip().startswith("[") and value.rstrip().endswith("…")
+               for row in rows if isinstance(row, dict)
+               for value in (row.get("dataJson"), row.get("optionAnswer")))
+
+
 def complete_question_evidence(items, load_papers):
     """Fill grouped errors from the same job. Most archived checks need no extra paper read."""
     papers = None
@@ -312,9 +321,7 @@ def complete_question_evidence(items, load_papers):
         first = ev.get("fixture")
         if ev.get("stage") != "parse_question" or not first or ev.get("related_fixtures") or ev.get("fixture_note"):
             continue
-        # Old copies sometimes kept the first 1000 characters of an encoded array.
-        if any(isinstance(value, str) and value.lstrip().startswith("[") and value.rstrip().endswith("…")
-               for value in (first["question"].get("dataJson"), first["question"].get("optionAnswer"))):
+        if truncated_options(first["question"]):
             del ev["fixture"]
             ev["fixture_note"] = "旧样本的选项数据已截断，无法完整回放"
             remaining += 1
