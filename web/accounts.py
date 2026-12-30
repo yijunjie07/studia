@@ -1043,6 +1043,13 @@ class Accounts:
         row = self._one("SELECT papers_json FROM runs WHERE id = ?", str(run_id or ""))
         return self._parse_json(row["papers_json"], []) if row is not None else []
 
+    def issue_job_papers(self, report_id, job_id):
+        """A legacy grouped finding can only be expanded from the job that reported it."""
+        if not report_id or not job_id:
+            return []
+        row = self._one("SELECT papers_json FROM runs WHERE report_id = ? AND job_id = ?", report_id, job_id)
+        return self._parse_json(row["papers_json"], []) if row is not None else []
+
     def timeline_runs(self, since, limit=MAX_TIMELINE):
         """The site's runs since a time, newest first: who ran what, how it went, in words (story)."""
         with self.lock:

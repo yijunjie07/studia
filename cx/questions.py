@@ -127,12 +127,16 @@ def decode_work_page(page: str):
                     + "".join(clean_html_text(unescape(li.attrs.get("aria-label", "")) or li.text())
                               for li, secret in zip(items, opt_secrets) if secret))
             unreadable = font.unreadable(sent) if font is not None else ""
+            # An unknown glyph in an option still leaves a readable stem for the report.
+            if font is not None and title_secret:
+                question["title"] = font.decode(title)
             if font is None or unreadable:
                 question["error"] = FONT_ERROR
                 question["cxFont"] = {"unreadable": unreadable}
+                if unreadable:
+                    question["cxFont"]["diagnostics"] = [font.diagnostics[ch] for ch in unreadable[:3]]
+                    question["cxFont"]["glyphs"] = {ch: font.glyphs[ch].tolist() for ch in unreadable[:3]}
             else:
-                if title_secret:
-                    question["title"] = font.decode(title)
                 question["cxFont"] = {"decoded": sum(ch in font.chars for ch in sent)}
         questions.append(question)
     return fields, questions

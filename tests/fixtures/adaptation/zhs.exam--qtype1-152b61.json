@@ -1,0 +1,46 @@
+{
+  "parser": "zhs.exam",
+  "question": {
+    "analysisVo": null,
+    "childQuestionVos": null,
+    "codeQuestionDetailDto": null,
+    "content": "<p>字字字字字字字字字字字字字字字，字字字字字字字，字字字字字字字字字<img src=\"https://image.zhihuishu.com/zhs/question-import/formula/202502/57b7d78dd5864889834710d213eff086.png\">，字字字字字<img src=\"https://image.zhihuishu.com/zhs/question-import/formula/202502/6a593925efb74401818f0b420170ced6.png\">。字字字字字字字字，字字字字字字字字字字字字字字字字2字，字（ ）</p>",
+    "dataFileVos": null,
+    "examDesc": null,
+    "examTitle": null,
+    "id": 941109933,
+    "optionVos": [
+      {
+        "content": "<p>字字字字字字字字字字<img src=\"https://image.zhihuishu.com/zhs/question-import/formula/202502/dcb0d44ffa304d2aa1a7cdc71f44243a.png\">，字字字字字字</p>",
+        "id": 678054184,
+        "isCorrect": null,
+        "sort": 2
+      },
+      {
+        "content": "<p>字字字字字字字字字字<img src=\"https://image.zhihuishu.com/zhs/question-import/formula/202502/1a132d8383af42849890cfbca4b7720c.png\">，字字字字字字<img src=\"https://image.zhihuishu.com/zhs/question-import/formula/202502/d4738ccaf36f408d82f71a551f91c0bf.png\"></p>",
+        "id": 678054186,
+        "isCorrect": null,
+        "sort": 4
+      },
+      {
+        "content": "<p>字字字字字字字字字字<img src=\"https://image.zhihuishu.com/zhs/question-import/formula/202502/9b9267a5d8dc41fba03326fd34cf99ca.png\">，字字字字字字<img src=\"https://image.zhihuishu.com/zhs/question-import/formula/202502/8e8334591aa2407c9ee22d5b0cabf533.png\"></p>",
+        "id": 678054183,
+        "isCorrect": null,
+        "sort": 1
+      },
+      {
+        "content": "<p>字字字字字字字字字字，字字字字字字<img src=\"https://image.zhihuishu.com/zhs/question-import/formula/202502/d50cde02c6ab46fa831ef26578e562e0.png\"></p>",
+        "id": 678054185,
+        "isCorrect": null,
+        "sort": 3
+      }
+    ],
+    "questionType": 1,
+    "questionTypeName": "单选题",
+    "readOverFileVos": null,
+    "result": null,
+    "studentRemarkList": null,
+    "teacherRemarkList": null,
+    "userAnswerVo": null
+  }
+}

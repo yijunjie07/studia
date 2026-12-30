@@ -1086,6 +1086,26 @@ def _studia_js_functions(*names):
 class IssueMarkdownParityTest(unittest.TestCase):
     """「复制诊断」is built in the browser; it must say what the Python formatter says."""
 
+    def test_grouped_errors_copy_each_failed_question_and_explain_missing_samples(self):
+        from tools.save_fixture import extract
+        questions = [{"id": n, "content": "题目 %d" % n, "token": "private-key"} for n in range(1, 11)]
+        capture = {"name": "力学", "kind": "考试", "parser": "zhs.exam", "questions": questions}
+        finding = make_finding("paper_error", name="力学", kind="考试", reason_key="media",
+                               evidence={"stage": "parse_question", "question_no": "7、10",
+                                         "fixture": {"parser": "zhs.exam", "question": questions[6]}})
+        job = {"platform": "zhs", "captures": [capture]}
+        check = build_issue_check(job, findings=[finding])
+        md = format_issue_markdown(check)
+        self.assertEqual([fx["question"]["id"] for fx in extract(md)], [7, 10])
+        self.assertNotIn("private-key", md)
+        self.assertEqual(self._js_markdown(check), md)
+        questions[9] = None
+        incomplete = build_issue_check(job, findings=[finding])
+        md = format_issue_markdown(incomplete)
+        self.assertIn("第 10 题", md)
+        self.assertIn("未保留", md)
+        self.assertEqual(self._js_markdown(incomplete), md)
+
     def test_copy_includes_previous_submission_separately_from_the_retry(self):
         code = _studia_js_functions("trailRows", "runMarkdown")
         script = "const STATE_WORD = {}, shortTime = String, clock = String;\n" + code
@@ -1096,6 +1116,27 @@ class IssueMarkdownParityTest(unittest.TestCase):
         self.assertIn("本次未交卷", out.stdout)
         self.assertIn("上次交卷", out.stdout)
         self.assertIn("本次交卷回查 score=0", out.stdout)
+
+    def test_a_failed_run_fetch_is_explicit_in_the_copy_and_can_be_retried(self):
+        code = _studia_js_functions("loadRuns", "trailRows", "runMarkdown")
+        script = """
+const reportRuns = new Map(), runsKey = r => r.id, STATE_WORD = {}, shortTime = String, clock = String;
+const report = { id: "one", runs: [{ id: "job" }] };
+let calls = 0;
+const api = async () => {
+  if (!calls++) throw new Error("private error");
+  return { runs: [{ trail: [{ text: "补齐日志" }] }] };
+};
+""" + code + """
+(async () => {
+  console.log(runMarkdown(await loadRuns(report)));
+  console.log(runMarkdown(await loadRuns(report)));
+})();
+"""
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=10, check=True)
+        self.assertIn("运行日志读取失败", out.stdout)
+        self.assertNotIn("private error", out.stdout)
+        self.assertIn("补齐日志", out.stdout)
 
     def _js_markdown(self, check):
         code = _studia_js_functions("issueEvidenceLine", "snapshotJson", "formatIssueMarkdown")

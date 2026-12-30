@@ -91,17 +91,23 @@ def _cap_text(value: Any, limit: int, *, strip_html: bool = False) -> str:
         return ""
 
 
+def replay_options(raw: dict) -> dict:
+    """Keep the same parser constraints when a question or a whole paper is replayed."""
+    if raw.get("parser") == "zhs.exam" and raw.get("allow_images") is True:
+        return {"allow_images": True}
+    if raw.get("parser") == "mooc" and raw.get("site") in ("zyk", "zjy"):
+        return {"site": raw["site"]}
+    return {}
+
+
 def normalize_fixture(raw: Any) -> Optional[dict]:
-    """{"parser", "question"[, "allow_images"]} with the question redacted by fixture(); None when unusable."""
+    """Redact one question while retaining the parser and its options."""
     if not isinstance(raw, dict) or raw.get("parser") not in FIXTURE_PARSERS or not isinstance(raw.get("question"), dict):
         return None
-    question = fixture(raw["question"])
+    question = fixture(raw["question"], require_complete=True)
     if not isinstance(question, dict) or not question:
         return None
-    clean = {"parser": raw["parser"], "question": question}
-    if raw["parser"] == "zhs.exam" and raw.get("allow_images") is True:
-        clean["allow_images"] = True
-    return clean
+    return {"parser": raw["parser"], "question": question, **replay_options(raw)}
 
 
 def normalize_evidence(raw: Any) -> Optional[dict]:
@@ -255,27 +261,100 @@ def _headline(job_kind: str, counts: dict, items: list) -> str:
 def _sanitize_logs(lines: Any) -> list:
     if not isinstance(lines, list):
         return []
+    diagnostics = []
     important = []
     normal = []
+    seen = set()
     for entry in lines:
         if not isinstance(entry, dict):
             continue
         text = _clean_text(entry.get("text", ""), 260)
         if not text:
             continue
+        stamp = entry.get("time", "")
+        if not stamp and isinstance(entry.get("t"), (int, float)):
+            try:
+                stamp = time.strftime("%H:%M", time.localtime(entry["t"]))
+            except (ValueError, OverflowError, OSError):
+                stamp = ""
         row = {
-            "time": _clean_text(entry.get("time", ""), 16),
+            "time": _clean_text(stamp, 16),
             "level": _clean_text(entry.get("level", ""), 16),
             "text": text,
         }
-        if row["level"] in ("error", "warn"):
+        if text in seen:
+            continue
+        seen.add(text)
+        if entry.get("paper_diagnostic"):
+            diagnostics.append(row)
+        elif row["level"] in ("error", "warn"):
             important.append(row)
         else:
             normal.append(row)
-    picked = important[:MAX_LOGS]
-    if len(picked) < MAX_LOGS:
-        picked.extend(normal[: MAX_LOGS - len(picked)])
-    return picked
+    return (diagnostics + important + normal)[:MAX_LOGS]
+
+
+def _numbered_questions(paper):
+    """MOOC numbers flattened subquestions, while shared courses use e.g. 2.1 for the first child."""
+    for question in paper["questions"]:
+        children = question.get("questionSubList") if paper["parser"] == "mooc" and isinstance(question, dict) else None
+        for _ in range(len(children) if isinstance(children, list) and children else 1):
+            yield question
+
+
+def complete_question_evidence(items, load_papers):
+    """Fill grouped errors from the same job. Most archived checks need no extra paper read."""
+    papers = None
+    remaining = MAX_FIXTURES - sum(bool(ev.get("fixture")) + len(ev.get("related_fixtures", {}))
+                                   for ev in (item.get("evidence") or {} for item in items))
+    for item in items:
+        ev = item.get("evidence") or {}
+        first = ev.get("fixture")
+        if ev.get("stage") != "parse_question" or not first or ev.get("related_fixtures") or ev.get("fixture_note"):
+            continue
+        # Old copies sometimes kept the first 1000 characters of an encoded array.
+        if any(isinstance(value, str) and value.lstrip().startswith("[") and value.rstrip().endswith("…")
+               for value in (first["question"].get("dataJson"), first["question"].get("optionAnswer"))):
+            del ev["fixture"]
+            ev["fixture_note"] = "旧样本的选项数据已截断，无法完整回放"
+            remaining += 1
+            continue
+        numbers = str(ev.get("question_no") or "").split("、")
+        if len(numbers) < 2:
+            continue
+        if papers is None:
+            papers = load_papers() or ()
+        candidates = [p for p in papers if isinstance(p, dict) and isinstance(p.get("questions"), list)
+                      and p.get("parser") == first.get("parser") and p.get("kind") == item.get("kind")
+                      and p.get("name") == item.get("name") and replay_options(p) == replay_options(first)]
+        questions = list(_numbered_questions(candidates[0])) if len(candidates) == 1 else []
+
+        def sample(number):
+            if not re.fullmatch(r"[1-9]\d{0,4}(?:\.[1-9]\d{0,4})?", number):
+                return None
+            pos = int(number.split(".")[0]) - 1
+            if pos >= len(questions):
+                return None
+            return normalize_fixture(dict(first, question=questions[pos]))
+
+        if sample(numbers[0]) != first:
+            ev["fixture_note"] = "其余题目未保留可核对的同次试卷样本"
+            continue
+        related, missing = {}, []
+        for number in numbers[1:]:
+            fx = sample(number)
+            if fx and (fx == first or fx in related.values()):
+                continue  # several failed children can share one whole parent
+            if not fx or remaining <= 0:
+                missing.append(number)
+                continue
+            related[number] = fx
+            remaining -= 1
+        if related:
+            ev["related_fixtures"] = related
+        if missing:
+            ev["fixture_note"] = "第 %s 题未保留完整样本%s" % (
+                "、".join(missing), "（已达样本数量上限）" if remaining <= 0 else "")
 
 
 def _sanitize_shares(shares: Any) -> Optional[dict]:
@@ -297,9 +376,12 @@ def build_issue_check(job: Any, *, findings: Any, course_meta: Optional[dict] = 
         kept = {"fixture": 0, "unit": set()}
         for item in items:
             evidence = item.get("evidence")
+            if isinstance(evidence, dict) and evidence.get("stage") == "parse_question" and not evidence.get("fixture"):
+                evidence["fixture_note"] = "未保留完整样本（原始结构缺失或超过容量限制）"
             if isinstance(evidence, dict) and "fixture" in evidence:
                 if kept["fixture"] >= MAX_FIXTURES:
                     del evidence["fixture"]
+                    evidence["fixture_note"] = "未保留完整样本（已达样本数量上限）"
                 else:
                     kept["fixture"] += 1
             if isinstance(evidence, dict) and "unit" in evidence:
@@ -310,6 +392,7 @@ def build_issue_check(job: Any, *, findings: Any, course_meta: Optional[dict] = 
                 else:
                     kept["unit"].add(kind)
         job_dict = job if isinstance(job, dict) else {}
+        complete_question_evidence(items, lambda: job_dict.get("captures"))
         meta = course_meta if isinstance(course_meta, dict) else {}
         platform = str(job_dict.get("platform") or "")
         course_id = str(job_dict.get("course") or "")
@@ -343,7 +426,7 @@ def build_issue_check(job: Any, *, findings: Any, course_meta: Optional[dict] = 
             "headline": _headline(job_kind, counts, items),
             "counts": counts,
             "items": items,
-            "logs": _sanitize_logs(job_dict.get("lines")),
+            "logs": _sanitize_logs(job_dict["trail"][::-1] if job_dict.get("trail") else job_dict.get("lines")),
             "created_at": time.time(),
         }
     except Exception:
@@ -378,6 +461,8 @@ def _format_evidence_summary(ev: dict) -> str:
         api_parts.append("biz=%s" % ev["biz_code"])
     if api_parts:
         parts.append("接口=%s" % " ".join(api_parts))
+    if ev.get("fixture_note"):
+        parts.append(ev["fixture_note"])
     return ", ".join(parts)
 
 
@@ -447,14 +532,17 @@ def format_issue_markdown(check: Any, *, note: str = "") -> str:
                         lines.append("     ```json")
                         lines.append("     %s" % snap_json)
                         lines.append("     ```")
-                fx = ev.get("fixture")
-                if isinstance(fx, dict) and fx:
+                samples = {"": ev.get("fixture"), **(ev.get("related_fixtures") or {})}
+                for number, fx in samples.items():
+                    if not isinstance(fx, dict) or not fx:
+                        continue
                     try:
                         fx_json = json.dumps(fx, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
                     except Exception:
                         fx_json = ""
                     if fx_json:
-                        lines.append("   - %s：" % FIXTURE_HEADING)
+                        prefix = "第 %s 题 · " % number if number else ""
+                        lines.append("   - %s%s：" % (prefix, FIXTURE_HEADING))
                         lines.append("     ```json")
                         lines.append("     %s" % fx_json)
                         lines.append("     ```")
@@ -462,7 +550,7 @@ def format_issue_markdown(check: Any, *, note: str = "") -> str:
         if logs:
             lines.append("")
             lines.append("#### 相关日志")
-            for row in logs[:15]:
+            for row in logs[:MAX_LOGS]:
                 if not isinstance(row, dict):
                     continue
                 prefix = "[%s] " % row["time"] if row.get("time") else ""

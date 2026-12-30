@@ -1,0 +1,24 @@
+{
+  "parser": "mooc",
+  "question": {
+    "answer": null,
+    "answerNum": null,
+    "dataJson": "[{\"optionContent\":\"字1字\",\"SortOrder\":0,\"optionSelectContent\":\"\"},{\"optionContent\":\"字2字\",\"SortOrder\":1,\"optionSelectContent\":\"\"},{\"optionContent\":\"字3字\",\"SortOrder\":2,\"optionSelectContent\":\"\"},{\"optionContent\":\"字4字\",\"SortOrder\":3,\"optionSelectContent\":\"\"}]",
+    "difficultyId": "1",
+    "fileInfo": null,
+    "fileUrl": null,
+    "id": "paper-question-7",
+    "inAnswerOrder": null,
+    "knowledgePointsId": null,
+    "optionAnswer": "[{\"SortOrder\":0,\"optionAnswerContent\":\"xx xxx xxxxxxx xx xx xxxx xx xxxxx\"},{\"SortOrder\":1,\"optionAnswerContent\":\"xxxx’s xxxxx xxxx xxx\"},{\"SortOrder\":2,\"optionAnswerContent\":\"xxx xxx xx xxx xxxx a xxx\"},{\"SortOrder\":3,\"optionAnswerContent\":\"xxxxx xxxxx a xxxx, xxx xxxx xxxxx xxxx xxxx\"}]",
+    "optionSort": null,
+    "questionId": "question-7",
+    "questionNo": null,
+    "questionSubList": null,
+    "score": "40",
+    "taskId": null,
+    "tid": null,
+    "title": "字字字4字字字字字字字字字字字字。<p>xxxx: xxx xxxx xxxxxxx, xxx. &nbsp;__&nbsp;?</p><p>xxx: I xx xxxxx a xxxx-xxxx xxx xx a xxxxxxxxxx xxxx xxx xxxxxx. I xxxx xxxx xxxxx!</p><p>xxxx: xxxx’s xxxx xxxxxxx xxxx?</p><p>xxx: &nbsp;__&nbsp;. I xxxx xx xxxx xxxxxx xxx xxx xxxx, xxxxxxxxxx xxxxxx xxx xxxxxxxx xxxxxx. xx’s xxxxxxxxxx! I xxx’t xxxxx xx xxx xxxx.</p><p>xxxx: xxx xxx xxxx xx?</p><p>xxx: xxxx, I xxxx xxx xxxxx xx xxxxxxx xxxxxx. xxx xxx xxx xx xxxxxx xxx xxxx xxx xx, xxx &nbsp;__&nbsp;.</p><p>xxxx: I xxxx xxx xxxxxx xxxxxxx xxxxx a xxxx-xxxx xxxxxxx xxxxxxxxx. &nbsp;__&nbsp;?</p><p>xxx: xx, xxxxxx a xxx. I’xx xx xxx xxxx a xxxx xx xxxx.</p><p><br/></p>",
+    "typeId": "7"
+  }
+}

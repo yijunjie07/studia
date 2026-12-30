@@ -11,7 +11,7 @@ from typing import NamedTuple
 import requests
 
 from core.text import clean_html_text
-from ai.client import GUESS_RULE, AIError, AITransientServiceError
+from ai.client import GUESS_RULE, AIError, AIResponseError, AITransientServiceError
 from core.auth import AuthenticationExpired, PlatformUnavailable
 from core.concurrency import INTERACTIVE_WORKERS
 from core.log import Logger, summarize_fields
@@ -32,8 +32,13 @@ FILL_EXAM = "/"
 OPTION_TYPES = {1, 2, 14}
 CLOZE_TYPE = 9
 CLOZE_CHILD_TYPES = {1, 2}
-MEDIA = re.compile(r"<(img|audio|video|iframe)\b", re.I)
+MEDIA = re.compile(r"<(img|audio|video|iframe|svg|canvas|object|embed|picture|source)\b", re.I)
 IMAGE = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*['\"]?([^'\" >]+)[^>]*>", re.I)
+# AI exams embed imported equations as bare PNG tags from this CDN.
+FORMULA_IMAGE = re.compile(
+    r"""<img\s+src\s*=\s*["'](https://image\.zhihuishu\.com/zhs/question-import/formula/"""
+    r"""[0-9]{6}/[0-9a-f]{32}\.png)["']\s*/?>"""
+)
 
 
 def _kind(raw):
@@ -46,32 +51,37 @@ def _kind(raw):
         raise ValueError("暂不支持题型 %s" % kind) from None
 
 
-def _text(raw, allow_images=False, images=None):
+def _text(raw, image_pattern=None, images=None):
     value = str(raw.get("content") or "")
-    if allow_images:
+    if image_pattern is not None:
         # A stable named placeholder keeps memory keys distinct per image; the
         # picture itself is sent alongside under the same name when it downloads.
         def placeholder(match):
             url = match.group(1)
             name = url.rsplit("/", 1)[-1].split("?")[0]
-            if images is not None and url.startswith("https://") and name not in images:
+            if image_pattern is FORMULA_IMAGE and name in images and images[name] != url:
+                raise ValueError("公式图片名称重复，需要人工处理")
+            if url.startswith("https://") and name not in images:
                 images[name] = url
             return " [图片:%s] " % name
-        value = IMAGE.sub(placeholder, value)
+        value = image_pattern.sub(placeholder, value)
     if MEDIA.search(value):
         raise ValueError("包含图片或音视频，需要人工处理")
     return clean_html_text(value)
 
 
-def prepare(raw, allow_images=False):
+def prepare(raw, allow_images=False, *, allow_formulas=True):
     """Turn a platform question into the public AI payload plus answer mappings."""
     if not isinstance(raw, dict):
         raise ValueError("题目数据格式异常")
     kind = _kind(raw)
     if kind not in OPTION_TYPES and kind != 3:
         raise ValueError("暂不支持题型 %s" % kind)
+    if not allow_images and raw.get("dataFileVos"):
+        raise ValueError("包含附件，需要人工处理")
     images = {}
-    title = _text(raw, allow_images, images)
+    image_pattern = IMAGE if allow_images else (FORMULA_IMAGE if allow_formulas else None)
+    title = _text(raw, image_pattern, images)
     if not title:
         raise ValueError("题干为空")
     options = [option for option in (raw.get("optionVos") or []) if isinstance(option, dict)]
@@ -81,7 +91,8 @@ def prepare(raw, allow_images=False):
         blank_count = max(1, len(options))
         public.update({"type": "填空题", "blank_count": blank_count})
         return {"qid": raw.get("id"), "kind": kind, "public": public,
-                "ids": ids, "blank_count": blank_count, "images": images}
+                "ids": ids, "blank_count": blank_count, "images": images,
+                "require_images": bool(images and not allow_images)}
 
     if len(options) < 2:
         raise ValueError("题目选项不足")
@@ -91,14 +102,22 @@ def prepare(raw, allow_images=False):
         if option.get("id") in (None, ""):
             raise ValueError("选项缺少平台 ID")
         ids[label] = option.get("id")
-        texts.append({"label": label, "text": _text(option, allow_images, images)})
+        texts.append({"label": label, "text": _text(option, image_pattern, images)})
     public["type"] = "多选题" if kind == 2 else "单选题"
     public["options"] = texts
     return {"qid": raw.get("id"), "kind": kind, "public": public,
-            "ids": ids, "blank_count": 0, "images": images}
+            "ids": ids, "blank_count": 0, "images": images,
+            "require_images": bool(images and not allow_images)}
 
 
 IMAGE_LIMIT = 2 * 1024 * 1024
+
+
+def _complete_formula_png(mime, data):
+    # A CDN can serve an error body or a partial file with an image Content-Type.
+    return (mime.lower() == "image/png" and isinstance(data, bytes)
+            and data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+            and data.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82"))
 
 
 def download_images(images, get=requests.get):
@@ -170,7 +189,7 @@ def prepare_shared(raw, *, context="", fallback_title=""):
         content = fallback_title
     prepared = prepare({"id": raw["eid"], "content": content,
                         "questionType": kind,
-                        "optionVos": raw.get("questionOptions")})
+                        "optionVos": raw.get("questionOptions")}, allow_formulas=False)
     if context:
         prepared["public"]["context"] = context
     return prepared
@@ -1129,11 +1148,17 @@ class ZHSAnswerRunner:
                 raise KeyboardInterrupt
             if stop.is_set():
                 raise _Skipped()
+            pictures = None
+            if prepared.get("require_images"):
+                pictures = (self.fetch_images or download_images)(prepared["images"])
+                available = {name for name, mime, data in pictures or () if _complete_formula_png(mime, data)}
+                if available != set(prepared["images"]):
+                    raise _FetchFailed("未能读取全部公式图片，需要人工处理", failure_class="transient")
             encoded, from_memory = self._recall(prepared, fill_sep)
             if encoded is not None:
                 logger.info("%s · 复用已确认答案 %d/%d", name, index + 1, total)
                 return encoded, from_memory, False
-            encoded, is_guessed = self._solve(prepared, fill_sep, stop)
+            encoded, is_guessed = self._solve(prepared, fill_sep, stop, pictures)
             return encoded, False, is_guessed
 
         # Queued work is skipped through this flag rather than Future.cancel():
@@ -1205,6 +1230,8 @@ class ZHSAnswerRunner:
             exc = failures[index]
             status = "ai_error" if isinstance(exc, AIError) else "error"
             failure_class = "ai" if (isinstance(exc, AIError) or str(exc) == "AI 返回的答案格式不符") else None
+            if isinstance(exc, _FetchFailed):
+                failure_class = exc.failure_class
             return answers, self._result(
                 name, status, "第 %d 题：%s" % (index + 1, exc),
                 failure_class=failure_class,
@@ -1227,7 +1254,7 @@ class ZHSAnswerRunner:
         encoded = _exclude_single(prepared, remembered.get("wrong") or [], fill_sep)
         return encoded, False
 
-    def _solve(self, prepared, fill_sep, stop):
+    def _solve(self, prepared, fill_sep, stop, images=None):
         if self.cancel_event.is_set():
             raise KeyboardInterrupt
         if stop.is_set():
@@ -1239,8 +1266,10 @@ class ZHSAnswerRunner:
             public = dict(public)
             public["context"] = (public["context"] + "\n" + hint
                                  if public.get("context") else hint)
-        images = (self.fetch_images or download_images)(prepared["images"]) if prepared.get("images") else None
-        for attempt in range(3):
+        if images is None and prepared.get("images"):
+            images = (self.fetch_images or download_images)(prepared["images"])
+        attempts = 1 if prepared.get("require_images") else 3
+        for attempt in range(attempts):
             if self.cancel_event.is_set():
                 raise KeyboardInterrupt
             if stop.is_set():
@@ -1260,6 +1289,8 @@ class ZHSAnswerRunner:
             if wrong and texts and any(_same_answer(prepared, texts, combo) for combo in wrong):
                 continue
             return encoded, False
+        if prepared.get("require_images"):
+            raise AIError("AI 未能给出有效的公式题答案，需要人工处理")
         # Still nothing (an image it cannot see, a rule only the school knows): a random untried
         # option. A blank holds back the whole paper; a guess may score, and the memory of
         # wrong ones converges over redos.
@@ -1288,13 +1319,18 @@ class ZHSAnswerRunner:
             try:
                 reply = (self.ai_client.answer(public, images=images) if images
                          else self.ai_client.answer(public))
-            except AITransientServiceError:
+            except (AITransientServiceError, AIResponseError) as exc:
                 if attempts >= 2:
                     raise
                 attempts += 1
                 with self._stats_lock:
                     self.ai_retries += 1
-                self.sleep(2)
+                if isinstance(exc, AIResponseError):
+                    instruction = "请重新生成完整 JSON，explanation 用一句纯文本，避免公式转义。"
+                    if instruction not in (public.get("context") or ""):
+                        public = dict(public, context="\n".join(filter(None, [public.get("context"), instruction])))
+                else:
+                    self.sleep(2)
                 continue
             if not isinstance(reply, dict):
                 raise ValueError("AI 返回的答案格式不符")

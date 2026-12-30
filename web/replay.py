@@ -4,6 +4,8 @@ A「适配上报」keeps the questions of a paper that went wrong, and the raw n
 code didn't know (core/observability/runs.py); replaying them with the code that runs now tells whether a fix
 reads them. tests/test_adaptation_fixtures.py replays the saved question fixtures the same way."""
 
+from core.observability.findings import replay_options
+
 MAX_FAILED = 50
 
 
@@ -30,7 +32,7 @@ def replay(fx):
             raise errors[0]
         return [prepared for _, prepared, _ in items]
     if parser == "mooc":
-        items = prepared_items([question])
+        items = prepared_items([question], site=fx.get("site") or "mooc")
         errors = [error for _, _, error in items if error is not None]
         if errors:
             raise errors[0]
@@ -48,8 +50,7 @@ def replay_paper(paper):
             error = "题目太大，没有存下"
         else:
             try:
-                prepared = replay({"parser": paper.get("parser"), "question": question,
-                                   "allow_images": bool(paper.get("allow_images"))})
+                prepared = replay({"parser": paper.get("parser"), "question": question, **replay_options(paper)})
                 if not prepared or not all(prepared):
                     raise ValueError("没有解析出题目")
                 ok += 1
@@ -134,9 +135,14 @@ def replay_item(item, *, papers=(), units=None):
         if paper is not None:
             return paper["ok"] == paper["total"]
         if evidence.get("fixture"):
+            if evidence.get("fixture_note"):
+                return None
             try:
-                prepared = replay(evidence["fixture"])
-                return bool(prepared) and all(prepared)
+                for sample in [evidence["fixture"], *(evidence.get("related_fixtures") or {}).values()]:
+                    prepared = replay(sample)
+                    if not prepared or not all(prepared):
+                        return False
+                return True
             except Exception:
                 return False
         return None

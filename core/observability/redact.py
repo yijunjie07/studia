@@ -477,6 +477,7 @@ FIXTURE_NUMBER = 1234567   # a long number that is not a platform object ID (use
 FIXTURE_DIGITS = "1234567"
 _FIXTURE_EID_RE = re.compile(r"eid:[0-9a-f]{8}")
 _FIXTURE_BUDGETS = ((1000, 100), (300, 30), (120, 12))   # (characters per text, items per list)
+_FIXTURE_JSON_ARRAY_KEYS = frozenset({"datajson", "optionanswer"})
 _PERSON_ID_KEY = re.compile(
     r"(?i)^(?:u|user|stu|student|account|creator|create_?user|update_?user|owner|operator|teacher|person)_?id$")
 
@@ -486,7 +487,10 @@ def _fixture_object_id(key_lower: str, key: str) -> bool:
     return key_lower in _NUMERIC_WHITELIST_KEYS or (key_lower.endswith("id") and not _PERSON_ID_KEY.match(key))
 
 
-def _fixture_node(value: Any, *, key: Optional[str], depth: int, text_cap: int, list_cap: int, seen: Set[int]) -> Any:
+def _fixture_node(value: Any, *, key: Optional[str], depth: int, text_cap: int, list_cap: int,
+                  seen: Set[int], require_complete: bool) -> Any:
+    if require_complete and depth > 12:
+        raise ValueError("题目结构层数过多")
     if depth > 12 or value is None or isinstance(value, bool):
         return None if depth > 12 else value
     key_str = "" if key is None else str(key)
@@ -507,6 +511,20 @@ def _fixture_node(value: Any, *, key: Optional[str], depth: int, text_cap: int, 
             return FIXTURE_NUMBER
         return value
     if isinstance(value, str):
+        if key_lower in _FIXTURE_JSON_ARRAY_KEYS and value.lstrip().startswith("["):
+            try:
+                embedded = json.loads(value)
+            except ValueError:
+                embedded = None
+            if isinstance(embedded, list):
+                # Never slice a JSON array or its options: shrink other text or give up instead.
+                clean_embedded = _fixture_node(
+                    embedded, key=None, depth=depth + 1, text_cap=len(value), list_cap=len(value), seen=seen,
+                    require_complete=require_complete)
+                # Keep existing fixtures written with the default JSON separators byte-for-byte.
+                if value == json.dumps(clean_embedded, ensure_ascii=False):
+                    return value
+                return json.dumps(clean_embedded, ensure_ascii=False, separators=(",", ":"))
         text = _URL_WITH_QUERY_RE.sub(r"\1?[redacted]", redact(value))
         if key_str and _PERSON_ID_KEY.match(key_str) and text:
             return FIXTURE_DIGITS
@@ -521,23 +539,29 @@ def _fixture_node(value: Any, *, key: Optional[str], depth: int, text_cap: int, 
         if id(value) in seen:
             return None
         inner = seen | {id(value)}
-        return {str(k): _fixture_node(v, key=str(k), depth=depth + 1, text_cap=text_cap, list_cap=list_cap, seen=inner)
+        return {str(k): _fixture_node(v, key=str(k), depth=depth + 1, text_cap=text_cap, list_cap=list_cap,
+                                      seen=inner, require_complete=require_complete)
                 for k, v in value.items() if not str(k).startswith("_")}
     if isinstance(value, (list, tuple)):
         if id(value) in seen:
             return None
         inner = seen | {id(value)}
-        return [_fixture_node(v, key=key, depth=depth + 1, text_cap=text_cap, list_cap=list_cap, seen=inner)
+        return [_fixture_node(v, key=key, depth=depth + 1, text_cap=text_cap, list_cap=list_cap,
+                              seen=inner, require_complete=require_complete)
                 for v in list(value)[:list_cap]]
     return redact(str(value))[:text_cap]
 
 
-def fixture(data: Any, *, max_chars: int = FIXTURE_MAX_CHARS) -> Any:
+def fixture(data: Any, *, max_chars: int = FIXTURE_MAX_CHARS, require_complete: bool = False) -> Any:
     """A redacted, replayable copy of one platform question (see above); None if it can't fit max_chars.
     Idempotent: fixture(fixture(x)) == fixture(x), so it can be normalized again on every hop."""
     try:
-        for text_cap, list_cap in _FIXTURE_BUDGETS:
-            out = _fixture_node(data, key=None, depth=0, text_cap=text_cap, list_cap=list_cap, seen=set())
+        # Always try the whole redacted object first. A shortened question could replay as a
+        # valid but different exam, so only descriptive captures may fall back to a smaller sample.
+        budgets = ((max_chars, max_chars),) if require_complete else ((max_chars, max_chars),) + _FIXTURE_BUDGETS
+        for text_cap, list_cap in budgets:
+            out = _fixture_node(data, key=None, depth=0, text_cap=text_cap, list_cap=list_cap,
+                                seen=set(), require_complete=require_complete)
             if len(json.dumps(out, ensure_ascii=False, separators=(",", ":"), default=str)) <= max_chars:
                 return out
         return None

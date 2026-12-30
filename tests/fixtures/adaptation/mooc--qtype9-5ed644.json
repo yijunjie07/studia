@@ -1,0 +1,24 @@
+{
+  "parser": "mooc",
+  "question": {
+    "answer": null,
+    "answerNum": null,
+    "dataJson": "[[{\"Content\":\"xxxx\",\"SortOrder\":0,\"isAnswer\":false},{\"Content\":\"xxxx\",\"SortOrder\":1,\"isAnswer\":false}],[{\"Content\":\"xxxxxxxx\",\"SortOrder\":0,\"isAnswer\":false},{\"Content\":\"xxxxxxxxxx\",\"SortOrder\":1,\"isAnswer\":false}],[{\"Content\":\"xx\",\"SortOrder\":0,\"isAnswer\":false},{\"Content\":\"xxxxx\",\"SortOrder\":1,\"isAnswer\":false}],[{\"Content\":\"xxxxxxx\",\"SortOrder\":0,\"isAnswer\":false},{\"Content\":\"xxxxxx\",\"SortOrder\":1,\"isAnswer\":false}],[{\"Content\":\"xxxx\",\"SortOrder\":0,\"isAnswer\":false},{\"Content\":\"xxxxxxx\",\"SortOrder\":1,\"isAnswer\":false}]]",
+    "difficultyId": "1",
+    "fileInfo": null,
+    "fileUrl": null,
+    "id": "paper-question-9",
+    "inAnswerOrder": null,
+    "knowledgePointsId": null,
+    "optionAnswer": null,
+    "optionSort": null,
+    "questionId": "question-9",
+    "questionNo": null,
+    "questionSubList": null,
+    "score": "50",
+    "taskId": null,
+    "tid": null,
+    "title": "&nbsp; &nbsp; &nbsp;xxxxxxxxxxxx xxx xxx &nbsp;__&nbsp; xx xxxxxx xx xxxxxx, xxx xxxx xxxxx&nbsp;&nbsp;__&nbsp; xx xxxxxxxx.&nbsp;&nbsp;__&nbsp; xxxx xxx xxxxxx xxx xxx xxxxxxxxx xxxxxxxx a&nbsp;&nbsp;__&nbsp; xxxxx xx xxxxxxx xxx xxxxx. xxxx, xxxxxxxxxxxx xxxxx xxx xxx xxxxxxxxxxx xx xxxxxxxx xxx &nbsp;__&nbsp; xxxx xxxxxx xxxxxx. xx xxx&nbsp; xxxx xxx xxx xxxxxxxxxx xx xxxx xxxx xx xxxxxxxx xx xxxx xxx xxx xxxxxxxxxxx xx xxxxxxxx xxxxxxxxx xxxxxx xxx xxx xxx xx xxxx xxxxxx xxxxxxxxx, xxxx xx xxxxxxxx, xxxxxxxxxxxxx, xxxxxxx xxxxxxx, xxx.",
+    "typeId": "9"
+  }
+}

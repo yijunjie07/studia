@@ -11,11 +11,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from core.issue_check import build_issue_check, format_issue_markdown
 from cx.exam_api import CxExamAPI
 from cx.font import page_font, read_font
-from cx.questions import FONT_ERROR, answer_record, decode_work_page
+from cx.questions import FONT_ERROR, answer_record, decode_work_page, runner_questions
 from mooc.answer import AnswerRunner
-from tests.test_cx_exam_api import COURSE, ITEM, Client
+from mooc.parallel import prepared_items
+from tests.test_cx_exam_api import AI, COURSE, ITEM, Client
+from tools.save_fixture import extract
 from web.replay import replay_item
 from web.server import Studia
 
@@ -50,6 +53,30 @@ def page(*questions, font=FONT):
 
 
 class CxFontTest(unittest.TestCase):
+    def test_font_error_survives_shared_runner_validation(self):
+        _, raw = decode_work_page(page(Q3))
+        converted = runner_questions(raw)
+        items = prepared_items(converted, site="cx")
+        self.assertEqual(str(items[0][2]), FONT_ERROR)
+
+    def test_unreadable_option_keeps_decoded_stem_and_original_question_type(self):
+        client = Client()
+        client.session.work = page(question("17", 1, "单选题", "毛泽憬是谁？",
+                                            ["A unknown戀选择", "B 可读选择"]))
+        api = CxExamAPI(client)
+        api.register(ITEM)
+        with tempfile.TemporaryDirectory() as folder, self.assertLogs("cx.exam_api", "WARNING") as logs:
+            result = AnswerRunner(api, AI(), folder, auto_submit=True).run_paper(COURSE, ITEM, 1)
+        self.assertIn("字形差异过大", logs.output[0])
+        self.assertIn("距离=", logs.output[0])
+        self.assertNotIn("unknown", logs.output[0])
+        self.assertEqual(result["status"], "needs_review")
+        self.assertEqual(client.session.writes, [])
+        finding, = result["findings"]
+        self.assertEqual(finding["reason_key"], "font_decrypt_failed")
+        self.assertEqual(finding["evidence"]["type_id"], 0)
+        self.assertIn("毛泽东", finding["evidence"]["title"])
+
     def test_real_question_reads_as_the_page_shows_it(self):
         _, raw = decode_work_page(page(Q1))
         q = raw[0]
@@ -75,7 +102,8 @@ class CxFontTest(unittest.TestCase):
         _, raw = decode_work_page(page(Q1, Q3))
         self.assertEqual(raw[0]["error"], "")
         self.assertEqual(raw[1]["error"], FONT_ERROR)
-        self.assertEqual(raw[1]["cxFont"], {"unreadable": "戀"})
+        self.assertEqual(raw[1]["cxFont"]["unreadable"], "戀")
+        self.assertIn("字形差异过大", raw[1]["cxFont"]["diagnostics"][0])
 
     def test_missing_or_broken_font_stops_every_question(self):
         for font in ("AAAA", ""):
@@ -163,6 +191,16 @@ class CxFontTest(unittest.TestCase):
         self.assertEqual([f["evidence"]["fixture"]["question"]["id"] for f in font_findings], ["405725935"])
         self.assertEqual(job["captures"][0]["status"], "needs_review")
         self.assertEqual(client.session.writes, [])  # half a paper is never handed in
+        check = build_issue_check(job, findings=job["findings"])
+        md = format_issue_markdown(check)
+        sample, = extract(md)
+        failed = sample["question"]["cxFont"]
+        self.assertEqual(set(failed["glyphs"]), {"戀"})
+        pixels = failed["glyphs"]["戀"]
+        self.assertEqual([len(row) for row in pixels], [16] * 16)
+        self.assertGreater(max(max(row) for row in pixels), 0)
+        self.assertNotIn("base64,", md)
+        self.assertNotIn("workAnswerId", md)
 
     def test_a_kept_font_failure_waits_for_the_next_real_run(self):
         # The report keeps the question, not the page's font, so replaying it offline proves nothing.

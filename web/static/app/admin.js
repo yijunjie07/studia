@@ -25,7 +25,7 @@ function loadRuns(r) {
   if (have?.key === key && !have.error) return have.promise || Promise.resolve(have.runs);
   const promise = api(`/api/admin/reports/${encodeURIComponent(r.id)}/runs`).then(
     (data) => { reportRuns.set(r.id, { key, runs: data.runs || [] }); return data.runs || []; },
-    (error) => { reportRuns.set(r.id, { key, error: error.message }); return []; });
+    () => { reportRuns.set(r.id, { key, error: true }); return null; });
   reportRuns.set(r.id, { key, promise });
   return promise;
 }
@@ -436,6 +436,7 @@ function trailRows(run) {
   return rows;
 }
 function runMarkdown(runs) {
+  if (runs === null) return "\n\n#### 运行日志读取失败，请重新复制诊断";
   const run = runs?.[0];
   if (!run?.trail?.length && !run?.previous_submission?.trail?.length) return "";
   const head = [run.username, shortTime(run.started || run.at), run.job_title, STATE_WORD[run.state] || run.state].filter(Boolean).join(" · ");
@@ -1025,8 +1026,10 @@ async function adminView(refresh = false, tab = state.adminTab) {
     const notes = (report.reporters || []).filter((u) => u.note).map((u) => `${u.username}: ${u.note}`).join("；");
     // The diagnostic, then what the code running now makes of the papers, then the latest run's whole log.
     const text = formatIssueMarkdown(report.payload || report, notes) + replayMarkdown(report.replay);
-    copyText(loadRuns(report).then((runs) => text + runMarkdown(runs)))
-      .then(() => toast("已复制诊断详情"), () => toast("复制失败，请手动展开查看"));
+    const runs = loadRuns(report);
+    copyText(runs.then((entries) => text + runMarkdown(entries)))
+      .then(async () => toast(await runs === null ? "已复制诊断，运行日志读取失败" : "已复制诊断详情"),
+        () => toast("复制失败，请手动展开查看"));
   });
   on("[data-report-fixture]", (el) => {
     const ref = el.dataset.reportFixture, cut = ref.lastIndexOf(":");

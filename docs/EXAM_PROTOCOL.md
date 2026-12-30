@@ -32,6 +32,8 @@
 
 每条答案使用 `questionNo`、`paperId`、`answer`；子题另有 `paperSubId`，`questionNo` 是父子零基索引数组的 JSON 字符串。选择题还携带原始选项 JSON `optionSort`。单选答案是原始 `SortOrder`，多选用逗号连接；判断题正确为 `1`、错误为 `0`；填空为字符串数组的 JSON。
 
+MOOC 顶层纯文字匹配题（`7`）按 `dataJson` 顺序从 `optionAnswer` 中逐项选择，每个候选最多使用一次。网页展示序号为 `SortOrder + 1`，写入时再减一。完形填空（`9`）的每个空有独立的选项组，选项编号可以跨组重复。两种题都按空的顺序把所选 `SortOrder` 用逗号连接为 `answer`，省略 `optionSort`。[题型组件](https://ai.icve.com.cn/js/chunk-c7f5dcb4.1798453406303.js) · [提交逻辑](https://ai.icve.com.cn/js/chunk-680ef740.1798453406303.js)
+
 请求体不是普通 JSON：网页采用 `btoa(encodeURIComponent(JSON.stringify(payload)))`，Content-Type 为 `application/json;charset=UTF-8`。Python 实现必须匹配 encodeURIComponent 保留字符集。
 
 没有假设 `isLast=false` 就是可靠的远端草稿接口。本项目“保存”指本地检查点与答案报告；自动交卷一次性发送完整答案。
@@ -48,7 +50,7 @@ HTTP 成功且业务 `code=200` 后，另查同一 task ID 的作答记录。官
 
 - 用户自选服务的实际模型可用性与答案质量。
 - 当前账号各题型的真实交卷结果和平台时间限制。
-- 附件题、音频/图片/公式、匹配题、完形填空等非支持题型。
+- 附件题、音频/图片/公式，以及出现在材料子题中的匹配题和完形填空。
 - 未公开或变化后的平台响应结构。未知结构会停止处理，不当作空列表或提交成功。
 
 ## 任务列表成绩与剩余次数

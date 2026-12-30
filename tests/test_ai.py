@@ -12,7 +12,7 @@ import requests
 
 from ai.client import AIClient, AIError, AIResponseError
 from core.ai_config import AIConfig
-from mooc.questions import answer_record, prepare_question
+from mooc.questions import answer_record, prepare_question, question_fingerprint
 from mooc.answer import AnswerRunner, AttemptClock, report_path
 from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, checked_list
 
@@ -20,6 +20,20 @@ from mooc.exam_api import ExamAPI, ExamError, ExamServiceError, checked_list
 def question(kind=1, qid="paper-question-1"):
     return {"id": qid, "typeId": kind, "title": "哪项是乐器？",
             "dataJson": json.dumps([{"SortOrder": 3, "Content": "钢琴"}, {"SortOrder": 0, "Content": "桌子"}])}
+
+
+def matching_question():
+    return {"id": "match", "typeId": "7", "title": "Match the two blanks: __ and __.",
+            "dataJson": json.dumps([{"SortOrder": n, "optionContent": label, "optionSelectContent": ""}
+                                    for n, label in enumerate(("morning", "evening"))]),
+            "optionAnswer": json.dumps([{"SortOrder": value, "optionAnswerContent": text}
+                                        for value, text in ((2, "supper"), (0, "breakfast"), (1, "lunch"))])}
+
+
+def cloze_question():
+    return {"id": "cloze", "typeId": "9", "title": "The __ cat __ home.",
+            "dataJson": json.dumps([[{"SortOrder": 4, "Content": "red"}, {"SortOrder": 1, "Content": "read"}],
+                                    [{"SortOrder": 1, "Content": "ran"}, {"SortOrder": 4, "Content": "run"}]])}
 
 
 class ClientTests(unittest.TestCase):
@@ -120,6 +134,56 @@ class ClientTests(unittest.TestCase):
 
 
 class QuestionTests(unittest.TestCase):
+    def test_matching_choices_keep_slot_order_and_bank_identity(self):
+        raw = matching_question()
+        prepared = prepare_question(raw, 4)
+        self.assertEqual(prepared["blank_count"], 2)
+        self.assertIn("morning", prepared["context"])
+        self.assertEqual([o["text"] for o in prepared["options"]], ["supper", "breakfast", "lunch"])
+        self.assertEqual(answer_record(prepared, ["B", "A"]), {"paperId": "match", "questionNo": 4, "answer": "0,2"})
+        for answer in (["A"], ["A", "A"], ["A", "D"], ["A", None], "B,A"):
+            with self.subTest(answer=answer), self.assertRaises(ValueError):
+                answer_record(prepared, answer)
+        old = dict(raw, optionAnswer=raw["optionAnswer"].replace("supper", "tea"))
+        self.assertNotEqual(question_fingerprint(prepared), question_fingerprint(prepare_question(old, 4)))
+
+    def test_cloze_labels_refer_to_each_blanks_own_choices(self):
+        prepared = prepare_question(cloze_question(), 1)
+        self.assertEqual(prepared["blank_count"], 2)
+        options = prepared["options"]
+        self.assertIn("A. red", options[0]["text"])
+        self.assertIn("A. ran", options[1]["text"])
+        self.assertEqual(answer_record(prepared, ["A", "A"]), {"paperId": "cloze", "questionNo": 1, "answer": "4,1"})
+        for answer in (["A"], ["A", "C"], ["B", ""], [1, 0]):
+            with self.subTest(answer=answer), self.assertRaises(ValueError):
+                answer_record(prepared, answer)
+
+    def test_grouped_choice_unknown_shapes_stop_preparation(self):
+        matching, cloze = matching_question(), cloze_question()
+        bad = [dict(matching, optionAnswer="[]"), dict(matching, dataJson='[{"SortOrder":0}]'),
+               dict(matching, optionAnswer=matching["optionAnswer"].replace('"SortOrder": 2', '"SortOrder": 0')),
+               dict(cloze, dataJson=[[]]), dict(cloze, dataJson=[[{"Content": "a"}, {"Content": "b"}]]),
+               dict(cloze, dataJson=cloze["dataJson"].replace('"Content": "red"', '"Content": ""'))]
+        for raw in bad:
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                prepare_question(raw, 0)
+        for raw in (matching, cloze):
+            with self.assertRaisesRegex(ValueError, "暂不支持题型"):
+                prepare_question(raw, 0, {"id": "parent"}, 0)
+
+    def test_grouped_choice_needs_the_full_set_of_text_blanks(self):
+        for raw in (matching_question(), cloze_question()):
+            with self.subTest(kind=raw["typeId"], missing="slot"), self.assertRaises(ValueError):
+                prepare_question(dict(raw, dataJson=json.loads(raw["dataJson"])[:1]), 0)
+            with self.subTest(kind=raw["typeId"], missing="image"), self.assertRaises(ValueError):
+                prepare_question(dict(raw, title=raw["title"] + '<img src="a.png">'), 0)
+            with self.subTest(kind=raw["typeId"], missing="attachment"), self.assertRaises(ValueError):
+                prepare_question(dict(raw, fileInfo={"name": "听力材料"}), 0)
+            with self.subTest(kind=raw["typeId"], missing="declared blank"), self.assertRaises(ValueError):
+                prepare_question(dict(raw, answerNum="3"), 0)
+        with self.assertRaisesRegex(ValueError, "选项.*不完整"):
+            prepare_question(dict(cloze_question(), dataJson='[[{"Content":"a","SortO…'), 0)
+
     def test_choice_uses_original_sort_order_not_display_index(self):
         q = prepare_question(question(), 0)
         result = answer_record(q, "A")
@@ -254,6 +318,43 @@ class WorkflowTests(unittest.TestCase):
         runner = self.runner = AnswerRunner(self.api, self.ai, self.temp.name, auto_submit=submit, output=Mock(),
                                             clock_factory=FakeClock)
         return runner.run_paper(self.course, self.item, 3)
+
+    def test_grouped_choices_submit_only_on_mooc(self):
+        self.api.paper.return_value["questions"] = [matching_question(), cloze_question()]
+        for site in ("zyk", "zjy"):
+            with self.subTest(site=site):
+                self.course["_site"] = site
+                self.assertEqual(self.run_paper()["status"], "needs_review")
+                self.api.submit.assert_not_called()
+                self.ai.answer.assert_not_called()
+        self.course["_site"] = "mooc"
+        self.ai.answer.side_effect = [{"answer": ["B", "A"], "explanation": ""},
+                                      {"answer": ["A", "A"], "explanation": ""}]
+        self.assertEqual(self.run_paper()["status"], "submitted")
+        records = self.api.submit.call_args.args[0]["taskExamProblemRecordList"]
+        self.assertEqual([row["answer"] for row in records], ["0,2", "4,1"])
+
+    def test_other_site_diagnostics_cannot_replay_as_supported_mooc_questions(self):
+        from core.observability.runs import normalize_paper
+        from tools.save_fixture import clean_paper
+        from web.replay import replay, replay_paper
+        from web.sandbox import MoocExams
+
+        self.api.paper.return_value["questions"] = [cloze_question()]
+        for site in ("zyk", "zjy"):
+            with self.subTest(site=site):
+                self.course["_site"] = site
+                report = self.run_paper()
+                fx = report["findings"][0]["evidence"]["fixture"]
+                with self.assertRaisesRegex(ValueError, "暂不支持题型"):
+                    replay(fx)
+                paper = clean_paper(normalize_paper(self.runner.capture))
+                self.assertEqual(replay_paper(paper)["ok"], 0)
+                exams = MoocExams([paper], "回放")
+                course, item, category = exams.entries()[0]
+                runner = AnswerRunner(exams, self.ai, self.temp.name, auto_submit=True, clock_factory=FakeClock)
+                self.assertEqual(runner.run_paper(course, item, category)["status"], "needs_review")
+                self.ai.answer.assert_not_called()
 
     def test_complete_answers_submit_once_and_verify(self):
         self.assertEqual(self.run_paper()["status"], "submitted")
