@@ -174,7 +174,7 @@ function jobPill() {
   if (state.jobs.length) return state.jobs.every((j) => j.state !== "running")
     ? `<span class="live">${state.jobs.some((j) => j.state === "queued") ? "排队中" : "已暂停"}</span>` : `<span class="live">${state.jobs.filter((j) => j.state !== "paused").length} 个进行中</span>`;
   // Only what is running gets a count; past runs are not a number to watch.
-  return state.history[0]?.state === "waiting" ? '<span class="live waiting">等你操作</span>' : "";
+  return state.history[0]?.state === "waiting" ? `<span class="live waiting">${state.history[0].replay_of ? "等待重新采集" : "等你操作"}</span>` : "";
 }
 
 function renderSidebar() {

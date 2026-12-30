@@ -137,9 +137,23 @@ def _enlarge_formula_png(name, mime, data):
         image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
         if image is None or image.ndim < 2:
             return name, mime, data
+        flattened_alpha = False
+        if image.ndim == 3 and image.shape[2] == 4:
+            # The imported-equation PNGs use alpha for the glyph mask. A model
+            # receiving RGBA directly can treat the transparent background as a
+            # black block, so render the image on the same white background as
+            # the platform page before enlarging it.
+            bgr = image[:, :, :3].astype(np.float32)
+            alpha = image[:, :, 3:4].astype(np.float32) / 255.0
+            image = np.rint(bgr * alpha + 255.0 * (1.0 - alpha)).clip(0, 255).astype(np.uint8)
+            flattened_alpha = True
         height, width = image.shape[:2]
         longest = max(width, height)
         if longest >= 96:
+            if flattened_alpha:
+                encoded_ok, encoded = cv2.imencode(".png", image, [cv2.IMWRITE_PNG_COMPRESSION, 9])
+                if encoded_ok:
+                    return name, mime, encoded.tobytes()
             return name, mime, data
         scale = min(8, max(2, int(math.ceil(512 / float(longest)))))
         enlarged = cv2.resize(image, (width * scale, height * scale), interpolation=cv2.INTER_CUBIC)

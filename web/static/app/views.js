@@ -4,7 +4,7 @@ import { WAIT_WORD, ago, api, courseOf, duration, go, key, platformOf, session, 
 import {
   accountGroups, currentPlatform, homeOf, learnt, qaSoon, rescanLink, rescannable,
 } from "./sidebar.js";
-import { EASE_IO, STATE_WORD, TYPE_OF, moves, page, scanned, setPage } from "./motion.js";
+import { EASE_IO, TYPE_OF, moves, page, scanned, setPage, stateWord } from "./motion.js";
 import { TOUCH } from "./units.js";
 import { adminView } from "./admin.js";
 import { board, boardCount, siteCount } from "./board.js";
@@ -37,7 +37,7 @@ const VIEWS = {
     const rows = state.history.map((j, i) => { const past = retried(j, i); return `<div class="run ${open.has(String(i)) ? "open" : ""} ${past ? "past" : ""}" data-key="${esc(j.id)}" data-history="${i}">${ICON[j.state] || ICON.stopped}
         <span class="t1">${esc(j.title)} · ${esc(j.course_name)}<small>${esc(platformOf(j.platform)?.short || "")} · ${esc(j.summary)}</small></span>
         <span class="fix">${past ? "" : fixButtons(j, i)}</span>
-        <span class="state ${past ? "stopped" : j.state}">${past ? "已重试" : STATE_WORD[j.state] || ""}<span class="mono">${j.ended ? duration(j.ended - j.started) : ""}</span></span>
+        <span class="state ${past ? "stopped" : j.state}">${past ? "已重试" : stateWord(j)}<span class="mono">${j.ended ? duration(j.ended - j.started) : ""}</span></span>
         <span class="when">${ago(j.ended || j.started)}</span><span class="chev_r" aria-hidden="true"></span></div>
       <div class="run_lines" data-lines="${i}" ${open.has(String(i)) ? "" : "hidden"}>${open.has(String(i)) ? logHtml(j.lines || [], "all", j.course_name) : ""}</div>`; }).join("");
     setPage(`${head}
@@ -76,7 +76,7 @@ const VIEWS = {
       const open = (state.papers[key(p.id, c.id)] || []).filter((x) => x.available && !x.done && !x.redo && x.status !== "读取失败").length;
       // What is running and what is left to answer are separate facts: show both, never one hiding the other.
       const status = job ? `<span class="live">${WAIT_WORD[job.state] || LIVE_WORD[job.title] || "进行中"}</span>`
-        : ["waiting", "partial"].includes(last?.state) ? `<span class="live waiting">${STATE_WORD[last.state]}</span>` : "";
+        : ["waiting", "partial"].includes(last?.state) ? `<span class="live waiting">${stateWord(last)}</span>` : "";
       // The history keeps only the latest jobs; lastRun remembers every course.
       const ran = last ? last.ended || last.started : state.lastRun?.[key(p.id, c.id)];
       const papers = open ? `<span class="todo">${open} 份未作答</span>` : state.paperErrors[key(p.id, c.id)] ? "试卷没读到" : "";

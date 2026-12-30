@@ -2,7 +2,7 @@
 import { $, MOCK, TOKEN, esc } from "./base.js";
 import { WAIT_WORD, api, conn, courseOf, go, key, learns, platformOf, runOf, session, state, toast } from "./api.js";
 import { homeOf, renderSidebar, rescannable } from "./sidebar.js";
-import { STATE_WORD, setQuiet } from "./motion.js";
+import { setQuiet, stateWord } from "./motion.js";
 import { TOUCH, findUnit, loadUnits, unitsOf } from "./units.js";
 import { drag, loadSiteJobs } from "./board.js";
 import { VIEWS } from "./views.js";
@@ -257,7 +257,7 @@ function handleEvent(event) {
       if (state.focus === event.id) state.focus = null;
       state.history = [event, ...state.history.filter((j) => j.id !== event.id)].slice(0, 20);
       state.lastDone = Object.assign({}, event, { shownAt: Date.now(), run });
-      toast(`${event.title} · ${event.summary || STATE_WORD[event.state] || "结束"}`);
+      toast(`${event.title} · ${event.summary || stateWord(event) || "结束"}`);
       finishUnits(event);
       if (event.replay_of) delete adminCache.reports;  // a 回放 touched no course of this person's; its report says how it went
       else {
