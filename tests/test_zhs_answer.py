@@ -4,10 +4,14 @@ import threading
 import time
 import unittest
 
+import cv2
+import numpy as np
+
 from ai.client import AIError, AIResponseError, AITransientServiceError
 from core.auth import PlatformUnavailable
 from unittest.mock import Mock, patch
-from zhs.answer import ZHSAnswerRunner, catalog, download_images, encode, prepare, replay_formula_images
+from zhs.answer import (ZHSAnswerRunner, _enlarge_formula_png, catalog, download_images, encode,
+                        prepare, replay_formula_images)
 from zhs.api import CaptchaRequired
 
 
@@ -308,6 +312,32 @@ class FormulaReplayTest(unittest.TestCase):
         height = int.from_bytes(pictures[0][2][20:24], "big")
         self.assertGreaterEqual(width, 8)
         self.assertGreaterEqual(height, 8)
+
+    def test_replay_formula_images_flattens_transparent_png_onto_white(self):
+        # Imported equations can use the alpha channel for their glyphs. Sending
+        # that RGBA bitmap directly makes a vision model see a transparent/black
+        # block instead of the equation on a page.
+        source = np.zeros((2, 2, 4), dtype=np.uint8)
+        source[0, 0] = (0, 0, 0, 255)
+        encoded_ok, encoded = cv2.imencode(".png", source)
+        self.assertTrue(encoded_ok)
+
+        _, mime, flattened = _enlarge_formula_png("transparent.png", "image/png", encoded.tobytes())
+        image = cv2.imdecode(np.frombuffer(flattened, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        self.assertEqual(mime, "image/png")
+        self.assertEqual(image.shape[2], 3)
+        self.assertTrue(np.all(image[0, 0] < 16))
+        self.assertTrue(np.all(image[-1, -1] > 239))
+
+    def test_replay_formula_images_flattens_large_transparent_png_without_upscaling(self):
+        source = np.zeros((96, 96, 4), dtype=np.uint8)
+        encoded_ok, encoded = cv2.imencode(".png", source)
+        self.assertTrue(encoded_ok)
+
+        _, _, flattened = _enlarge_formula_png("large-transparent.png", "image/png", encoded.tobytes())
+        image = cv2.imdecode(np.frombuffer(flattened, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        self.assertEqual(image.shape, (96, 96, 3))
+        self.assertTrue(np.all(image == 255))
 
     def test_formula_question_retries_a_null_answer_without_random_fallback(self):
         raw = raw_question(1, content='<img src="%s">' % self.FORMULA)

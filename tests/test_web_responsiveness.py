@@ -79,7 +79,7 @@ class Fixture(SimpleHTTPRequestHandler):
             data = {"/api/mode": {"mode": "hosted" if self.server.admin else "local"},
                     "/api/auth/me": {"user": self.server.auth_user, "csrf": "c", "mail": False},
                     "/api/settings": {"models": [], "concurrency": {"ai": 1, "study": 1}},
-                    "/api/state": {"platforms": self.server.platforms, "jobs": self.server.own_jobs, "history": [],
+                    "/api/state": {"platforms": self.server.platforms, "jobs": self.server.own_jobs, "history": self.server.history,
                                    **({"site_jobs": self.server.site_jobs} if self.server.admin else {})},
                     "/api/platforms/mooc/courses": {"courses": []},
                     "/api/platforms/zhs/courses": {"courses": self.server.zhs_courses},
@@ -166,6 +166,7 @@ class WebResponsivenessTests(unittest.TestCase):
         self.server.score_reply = None
         self.server.admin = False
         self.server.own_jobs = []
+        self.server.history = []
         self.server.site_jobs = 0
         self.server.events = None
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -275,6 +276,17 @@ class WebResponsivenessTests(unittest.TestCase):
         row.locator(".state.partial", has_text="部分完成").wait_for(timeout=3000)
         self.assertIn("需人工处理", row.text_content())
         self.assertEqual(row.locator("[data-retry]").count(), 0)
+
+    def test_replay_waiting_history_explains_that_new_capture_is_needed(self):
+        self.server.history = [{"id": "replay-1", "kind": "answer", "title": "回放 · AI 答题",
+                                "course": "shared-1", "course_name": "课程", "platform": "zhs",
+                                "state": "waiting", "summary": "1/2 份试卷答完，等待重新采集",
+                                "started": 1, "ended": 2, "replay_of": "report-1", "lines": []}]
+        self.page.goto(self.base + "#/jobs", wait_until="domcontentloaded")
+        row = self.page.locator('[data-history="0"]')
+        row.locator(".state.waiting").wait_for(timeout=3000)
+        self.assertIn("等待重新采集", row.locator(".state").text_content())
+        self.assertNotIn("等你操作", row.locator(".state").text_content())
 
     def test_qa_clock_renders_dial_and_ticks_live(self):
         self.page.goto("http://127.0.0.1:%d/?mock#/course/zhs/shared-1/qa" % self.server.server_port,

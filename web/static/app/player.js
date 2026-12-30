@@ -4,7 +4,7 @@ import {
   WAIT_WORD, clock, duration, elapsed, focusedJob, freshRun, jobType, key, learns, platformOf, runOf, state,
 } from "./api.js";
 import { QA_RING_C, hoursLeft, qaClockParts, qaLeft } from "./sidebar.js";
-import { STATE_WORD, patch } from "./motion.js";
+import { patch, stateWord } from "./motion.js";
 import { gridHtml, tally, unitsOf } from "./units.js";
 import { STATUS } from "./jobs.js";
 
@@ -122,7 +122,7 @@ function renderPlayer() {
     player.classList.add("ended");
     patch(player, `
       <div class="np"><span class="art ${done.state === "waiting" ? "waiting" : "still"}">${ICON[done.state] || ICON.stopped}</span>
-        <span class="what"><small>${esc(done.title)} · ${esc(done.course_name)} · ${STATE_WORD[done.state] || ""}</small><b>${esc(done.summary || "已结束")}</b></span></div>
+        <span class="what"><small>${esc(done.title)} · ${esc(done.course_name)} · ${stateWord(done)}</small><b>${esc(done.summary || "已结束")}</b></span></div>
       <div class="np_meta"><button class="btn" data-go="#/jobs">查看</button><button class="btn" data-dismiss>关闭</button></div>`);
   }
   if (sheet.classList.contains("open")) renderFocus();
@@ -155,7 +155,7 @@ function renderFocus() {
        <div class="of">${paper ? `<span class="stage">${esc(paper.stage)}</span> · ` : chapter ? `${esc(chapter.name)} · ` : ""}${esc(job.course_name)}</div>
        ${spot ? `<div class="spot"><div class="track"><i style="width:${spot.pct}%"></i></div><span class="mono">${spot.label}</span></div>`
          : !units ? `<div class="spot"><div class="track ${pct == null ? "unknown" : ""}"><i style="width:${pct ?? 0}%"></i></div><span class="mono">${esc(label)}</span></div>` : ""}`
-    : `<div class="clock">${STATE_WORD[job.state] || "结束"}<small>${duration(elapsed(job))}</small></div>
+    : `<div class="clock">${stateWord(job) || "结束"}<small>${duration(elapsed(job))}</small></div>
        <div class="now">${esc(job.summary || "")}</div><div class="of">${esc(job.title)} · ${esc(job.course_name)}</div>`;
   patch(body, `<div class="focus"><div>${headline}${grid}</div>
     <div class="log"><div class="log_head"><span class="grow">日志</span>
