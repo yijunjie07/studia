@@ -119,9 +119,11 @@ def reference():
 class SecretFont:
     """What one page's font draws: chars {encrypted: real}, unknown (encrypted chars nothing matched well)."""
 
-    def __init__(self, chars, unknown):
+    def __init__(self, chars, diagnostics, glyphs):
         self.chars = chars
-        self.unknown = unknown
+        self.unknown = set(diagnostics)
+        self.diagnostics = diagnostics
+        self.glyphs = glyphs
 
     def decode(self, text):
         return "".join(self.chars.get(ch, ch) for ch in text or "")
@@ -161,9 +163,9 @@ def read_font(data):
         drawn = [bitmap(glyphs[cmap[code]].draw, units, glyphs) for code in wanted]
     except Exception as exc:
         raise ValueError("加密字体读不出来：%s" % (" ".join(str(exc).split())[:80] or type(exc).__name__)) from exc
-    chars, unknown = {}, set()
+    chars, diagnostics, failed_glyphs = {}, {}, {}
     if not wanted:
-        return SecretFont(chars, unknown)
+        return SecretFont(chars, diagnostics, failed_glyphs)
     codes, pictures, norms = reference()
     queries = np.array(drawn, np.float32) / 255.0
     for start in range(0, len(wanted), 256):
@@ -177,8 +179,16 @@ def read_font(data):
                 first, second = second, first
             code = wanted[start + row]
             best, runner_up = distance[row, first], distance[row, second]
-            if block[row].max() <= 0 or best > MAX_DISTANCE or runner_up - best < MIN_GAP:
-                unknown.add(chr(code))
+            if block[row].max() <= 0:
+                reason = "空白字形"
+            elif best > MAX_DISTANCE:
+                reason = "字形差异过大"
+            elif runner_up - best < MIN_GAP:
+                reason = "候选字形过于接近"
             else:
                 chars[chr(code)] = chr(int(codes[first]))
-    return SecretFont(chars, unknown)
+                continue
+            diagnostics[chr(code)] = "%s %s，距离=%.6f，差距=%.6f" % (chr(code), reason, best, runner_up - best)
+            # Keep just the grey levels that failed comparison, never the page font.
+            failed_glyphs[chr(code)] = drawn[start + row].reshape(SIZE, SIZE)
+    return SecretFont(chars, diagnostics, failed_glyphs)

@@ -9,7 +9,7 @@ from mooc.questions import model_question, prepare_question
 from core.reporting import child_thread_name
 
 
-def prepared_items(raw_questions):
+def prepared_items(raw_questions, *, site="mooc"):
     """Prepare identities before dispatch, retaining invalid rows in paper order."""
     items, identities = [], set()
     for number, raw in enumerate(raw_questions):
@@ -19,7 +19,7 @@ def prepared_items(raw_questions):
         work = [(child, raw, i) for i, child in enumerate(children)] if children else [(raw, None, None)]
         for value, parent, child_number in work:
             try:
-                q = prepare_question(value, number, parent, child_number)
+                q = prepare_question(value, number, parent, child_number, site=site)
                 identity = (q['paper_id'], q['paper_sub_id'])
                 if identity in identities:
                     raise ValueError('试卷包含重复试题 ID')

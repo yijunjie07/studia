@@ -31,6 +31,7 @@ from Crypto.Cipher import AES
 
 from core.issue_check import summarize_issue_gaps
 from core.log import Logger
+from core.observability.findings import complete_question_evidence
 from core.observability.storage import AuditLog, export_logs
 from mooc.oauth_login import SSO_AUTH_URL, SSO_SOURCE
 from zhs.memory import ZhsDatabaseAnswerMemory
@@ -809,6 +810,9 @@ class Hub:
         self.check_replays()
         reports = self.accounts.issue_reports()
         for report in reports:
+            payload = report.get("payload") or {}
+            complete_question_evidence(payload.get("items") or [],
+                                       lambda: self.accounts.issue_job_papers(report["id"], payload.get("job_id")))
             report["replay"] = self.report_replay(report)
             self.report_checks(report)
             report["replayable"] = {

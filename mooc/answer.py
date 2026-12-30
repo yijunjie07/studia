@@ -81,7 +81,7 @@ class _PaperExamError(ExamError):
 def _extract_question_type(raw):
     if not isinstance(raw, dict):
         return None, ""
-    qt = raw.get("typeId")
+    qt = raw.get("cxType", raw.get("typeId"))
     if isinstance(qt, dict):
         tid = qt.get("id")
         tname = qt.get("name") or raw.get("typeName") or raw.get("questionTypeName")
@@ -134,6 +134,8 @@ def _top_question(raw_questions, value):
 
 def _reason_key_for_parse_error(raw, exc):
     msg = str(exc)
+    if msg == "字体加密，暂无法读题":
+        return "font_decrypt_failed"
     tid, _ = _extract_question_type(raw)
     if "暂不支持题型" in msg:
         suffix = msg.split("暂不支持题型", 1)[1].strip()
@@ -619,8 +621,12 @@ class AnswerRunner:
                     ],
                 )
             raw_questions = get_questions_from_paper(paper)
+            site = course.get("_site") or "mooc"
+            capture_options = {"parser": "mooc"}
+            if site in ("zyk", "zjy"):
+                capture_options["site"] = site
             if isinstance(raw_questions, list) and raw_questions:
-                self.capture = {"parser": "mooc", "questions": raw_questions}
+                self.capture = dict(capture_options, questions=raw_questions)
             if not raw_questions:
                 logger.warning(
                     "%s · 课程「%s」· 试卷「%s」（exam_id=%s）· 试卷为空或结构不受支持 · 原始字段：%s",
@@ -678,7 +684,7 @@ class AnswerRunner:
                 raise _PaperExamError("剩余作答时间不够平台要求的最短交卷时间", failure_class="eligibility")
             report["task_id"] = str(task_id)
             try:
-                items = prepared_items(raw_questions)
+                items = prepared_items(raw_questions, site=site)
             except (ValueError, TypeError) as exc:
                 raise _PaperExamError(
                     str(exc),
@@ -862,7 +868,7 @@ class AnswerRunner:
                         top = _top_question(raw_questions, value)
                         item_report["evidence"] = _question_evidence(
                             "parse_question", value, question_no=str(position + 1),
-                            replay={"parser": "mooc", "question": top} if isinstance(top, dict) else None,
+                            replay=dict(capture_options, question=top) if isinstance(top, dict) else None,
                         )
                     logger.warning(
                         "%s · 课程「%s」· 试卷「%s」· 第 %s 题失败：%s · 原始题目字段：%s",
@@ -1082,7 +1088,8 @@ class AnswerRunner:
                 report["stop_queue"] = True
             elif state == "submission_unknown":
                 report["failure_class"] = "protocol"
-                report["findings"] = [
+                details = getattr(exc, "findings", None)
+                report["findings"] = [dict(f, code="paper_unknown") for f in details] if details else [
                     make_finding(
                         "paper_unknown",
                         name=report["paper"],

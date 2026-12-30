@@ -51,6 +51,40 @@ class FixtureRedactionTest(unittest.TestCase):
         loop["self"] = loop
         self.assertEqual(fixture(loop), {"id": 1, "self": None})
 
+    def test_keeps_embedded_json_arrays_whole_and_redacts_their_items(self):
+        groups = [{"SortOrder": i, "phone": "13800138000", "token": "secret-token-%d" % i,
+                   "options": [{"SortOrder": j, "Content": "第 %d 组选项 %d 的详细说明文字" % (i, j)}
+                               for j in range(4)]} for i in range(5)]
+        # Make each group's text realistic enough that the array exceeds the normal 1000-char cap.
+        for group in groups:
+            for option in group["options"]:
+                option["Content"] += "解析" * 35
+        data_json = json.dumps(groups, ensure_ascii=False)
+        answers = json.dumps([{"id": i, "optionAnswerContent": "答案 %d" % i} for i in range(40)], ensure_ascii=False)
+        self.assertGreater(len(data_json), 1000)
+        self.assertGreater(len(answers), 1000)
+
+        fx = fixture(question(dataJson=data_json, optionAnswer=answers))
+        self.assertIsNotNone(fx)
+        self.assertIsInstance(fx["dataJson"], str)
+        self.assertIsInstance(fx["optionAnswer"], str)
+        decoded = json.loads(fx["dataJson"])
+        self.assertEqual(len(decoded), 5)
+        self.assertTrue(all(len(group["options"]) == 4 for group in decoded))
+        self.assertEqual(decoded[0]["options"][3]["Content"], groups[0]["options"][3]["Content"])
+        self.assertTrue(all(group["phone"] == "[hidden]" and group["token"] == "[hidden]" for group in decoded))
+        self.assertEqual(len(json.loads(fx["optionAnswer"])), 40)
+        self.assertEqual(fixture(fx), fx)
+
+        legacy = fixture(question(dataJson="{not-json", optionAnswer='{"not":"a list"}'))
+        self.assertEqual((legacy["dataJson"], legacy["optionAnswer"]), ("{not-json", '{"not":"a list"}'))
+
+    def test_oversized_embedded_json_array_fails_instead_of_truncating(self):
+        groups = [{"options": [{"Content": "长" * 900} for _ in range(4)]} for _ in range(5)]
+        raw = question(dataJson=json.dumps(groups, ensure_ascii=False))
+        self.assertGreater(len(raw["dataJson"]), 12000)
+        self.assertIsNone(fixture(raw))
+
 
 class FixtureEvidenceTest(unittest.TestCase):
     def test_normalize_fixture_accepts_only_known_parsers(self):
@@ -77,6 +111,33 @@ class FixtureEvidenceTest(unittest.TestCase):
                     for i in range(MAX_FIXTURES + 3)]
         check = build_issue_check({"id": "j", "kind": "answer", "platform": "mooc", "course": "c"}, findings=findings)
         self.assertEqual(sum("fixture" in it["evidence"] for it in check["items"]), MAX_FIXTURES)
+        self.assertIn("样本数量上限", format_issue_markdown(check))
+
+    def test_clipped_options_are_never_described_as_a_complete_sample(self):
+        raw = {"id": "q", "typeId": 9, "title": "长题干" * 400,
+               "dataJson": [[{"SortOrder": j, "Content": "词" * 25} for j in range(4)] for _ in range(5)]}
+        clean = fixture(raw)
+        self.assertEqual(clean["title"], raw["title"])
+        self.assertEqual(clean["dataJson"], raw["dataJson"])
+        finding = make_finding("paper_error", name="作业", evidence={"stage": "parse_question", "question_no": "2",
+                               "fixture": {"parser": "mooc", "question": dict(raw, title="长" * 13000)}})
+        check = build_issue_check({"platform": "mooc"}, findings=[finding])
+        md = format_issue_markdown(check)
+        self.assertNotIn(FIXTURE_HEADING, md)
+        self.assertIn("未保留", md)
+
+    def test_nested_question_limits_do_not_silently_replace_a_required_field_with_null(self):
+        raw = {"title": "嵌套材料"}
+        for _ in range(14):
+            raw = {"child": raw}
+        self.assertIsNone(normalize_fixture({"parser": "mooc", "question": raw}))
+
+    def test_the_legacy_ellipsis_in_json_options_is_marked_as_incomplete(self):
+        fx = {"parser": "mooc", "question": {"typeId": "9", "dataJson": '[[{"Content":"word"…'}}
+        finding = make_finding("paper_error", name="单元测验", evidence={"stage": "parse_question", "fixture": fx})
+        md = format_issue_markdown(build_issue_check({"platform": "mooc"}, findings=[finding]))
+        self.assertIn("截断", md)
+        self.assertNotIn(FIXTURE_HEADING, md)
 
 
 class SaveFixtureToolTest(unittest.TestCase):
@@ -87,6 +148,19 @@ class SaveFixtureToolTest(unittest.TestCase):
         self.assertEqual(out["name"], "<p>1949字 xxxxxxx 字字字（ ）</p>")
         self.assertEqual(out["questionType"], {"id": 1, "name": "单选题"})
         self.assertEqual(json.loads(out["dataJson"]), [{"SortOrder": 0, "Content": "字字 A"}])
+        masked = neutralize({"optionAnswerContent": "机密答案 Beijing"})["optionAnswerContent"]
+        self.assertNotIn("机密", masked)
+        self.assertNotIn("Beijing", masked)
+
+    def test_save_masks_option_answer_content_unless_keep_text(self):
+        fx = {"parser": "zhs.shared", "question": question(optionAnswerContent="机密答案 Beijing")}
+        with tempfile.TemporaryDirectory() as directory:
+            _, clean = save(fx, directory)
+            masked = clean["question"]["optionAnswerContent"]
+            self.assertNotIn("机密", masked)
+            self.assertNotIn("Beijing", masked)
+            _, kept = save(fx, directory, keep_text=True)
+            self.assertEqual(kept["question"]["optionAnswerContent"], "机密答案 Beijing")
 
     def test_saved_files_are_canonical_and_still_parse(self):
         with tempfile.TemporaryDirectory() as directory:

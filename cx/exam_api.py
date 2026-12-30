@@ -17,6 +17,7 @@ from core.exam_errors import ExamError, ExamServiceError, PlatformRefusal, TaskU
 from core.issue_check import make_finding
 from core.text import clean_html_text
 from cx.catalog import load_catalog, shared_cache
+from cx.decode import _tree
 from cx.questions import FONT_ERROR, answer_record, decode_work_page, runner_questions
 from cx.rules import card_passed
 
@@ -25,14 +26,130 @@ ROOT = "https://mooc1.chaoxing.com"
 ANSWER_URL = ROOT + "/mooc-ans/work/addStudentWorkNew"
 _EMPTY_RECORDS = re.compile(r"暂无(?:作答|答题|提交)?记录|没有作答记录")
 _SCORE = re.compile(r"viewScore[^>]*>\s*(\d+(?:\.\d+)?)\s*分")
+_SCORE_LABEL = re.compile(r"(\d+(?:\.\d+)?)\s*分")
 
 
-def parse_records(text):
+_RECORD_STATES = {"未提交": 0, "草稿": 0, "暂存": 0, "已提交": 2, "已交卷": 2,
+                  "待批阅": 2, "待批改": 2, "已批阅": 2, "已批改": 2, "已评阅": 2,
+                  "pending_grade": 2, "ungraded": 2, "graded": 2, "submitted": 2,
+                  "draft": 0, "unsubmitted": 0}
+_STATUS_CLASSES = {"viewStatus", "recordStatus", "viewState", "recordState", "workStatus", "status", "state", "viewScore"}
+_STATUS_ATTRS = ("data-status", "data-state", "data-work-status", "data-record-status", "data-mark-status")
+
+
+class _RecordPageError(ExamError):
+    def __init__(self, reason):
+        super().__init__("作答记录状态无法识别，停止交卷")
+        self.reason = reason
+
+
+def _record_labels(node):
+    if node.classes & _STATUS_CLASSES:
+        label = node.text().strip()
+        if label and not ("viewScore" in node.classes and _SCORE_LABEL.fullmatch(label)):
+            yield label
+        for attr in ("aria-label", "title", "alt"):
+            hint = (node.attrs.get(attr) or "").strip().lower()
+            if hint in _RECORD_STATES:
+                yield hint
+    for attr in _STATUS_ATTRS:
+        if node.attrs.get(attr):
+            yield node.attrs[attr].strip().lower()
+    if node.tag == "input" and node.attrs.get("name") in _STATUS_CLASSES and node.attrs.get("value"):
+        yield node.attrs["value"].strip().lower()
+
+
+def _record_page_tree(text):
+    """Remove templates and dialogs before reading either row markers or their text."""
+    root = _tree(text)
+
+    def prune(node):
+        visible = []
+        for child in node.children:
+            if not isinstance(child, str):
+                if (child.tag in {"script", "style", "head", "template"} or "hidden" in child.attrs
+                        or child.attrs.get("aria-hidden") == "true"
+                        or "display:none" in (child.attrs.get("style") or "").lower().replace(" ", "")
+                        or child.classes & {"popSetDiv", "maskDiv"}
+                        or any(cls.startswith("AlertCon") for cls in child.classes)):
+                    continue
+                prune(child)
+            visible.append(child)
+        node.children = visible
+
+    prune(root)
+    return root
+
+
+def _record_page_rows(root, expected_id):
+    """A named record page can have a hidden query ID outside the actual list."""
+    nodes = list(root.find_all())
+    ids = [n for n in nodes if n.tag == "input" and n.attrs.get("name") == "workAnswerId"]
+    numbers = {n for n in nodes if "viewNum" in n.classes}
+    empty = any(n.tag != "input" and not any(not isinstance(c, str) for c in n.children)
+                and _EMPTY_RECORDS.fullmatch(n.text()) for n in nodes)
+    id_values = [n.attrs.get("value", "") for n in ids]
+    if ids and (len(set(id_values)) != len(ids) or (expected_id and expected_id not in id_values)):
+        raise _RecordPageError("invalid_attempt_ids")
+    if empty and not numbers and len(ids) <= 1 and not any(
+            n.classes & _STATUS_CLASSES or any(_record_labels(n)) for n in nodes):
+        return []
+    rows, used_ids, used_numbers = [], set(), set()
+    for node in nodes:
+        is_row = node.tag in ("li", "tr") or node.classes.intersection({"recordItem", "viewItem"})
+        if not is_row and not (node.tag == "div" and numbers.intersection(node.children)):
+            continue
+        contents = list(node.find_all())
+        headings = numbers.intersection(contents)
+        if not headings or headings <= used_numbers:
+            continue
+        if len(headings) != 1 or empty:
+            raise _RecordPageError("ambiguous_rows")
+        used_numbers.update(headings)
+        heading, = headings
+        number = re.fullmatch(r"第\s*(\d+)\s*次(?:作答)?", heading.text())
+        states = {_RECORD_STATES.get(label) for n in [node, *contents] for label in _record_labels(n)}
+        if None in states:
+            raise _RecordPageError("unknown_status")
+        if len(states) > 1:
+            raise _RecordPageError("conflicting_status")
+        if not number or any(row["times"] == int(number[1]) for row in rows):
+            raise _RecordPageError("invalid_attempt_number")
+        row_ids = [n for n in contents if n in ids]
+        if not row_ids and len(numbers) == 1:
+            row_ids = ids
+        if len(row_ids) > 1 or (row_ids and not row_ids[0].attrs.get("value")):
+            raise _RecordPageError("ambiguous_row_id")
+        if not states and row_ids:
+            raise _RecordPageError("missing_status")
+        scores = [_SCORE_LABEL.fullmatch(n.text()) for n in contents if "viewScore" in n.classes]
+        if len(scores) > 1:
+            raise _RecordPageError("multiple_scores")
+        score = float(scores[0][1]) if scores and scores[0] else None
+        if 0 in states and score:
+            raise _RecordPageError("graded_draft")
+        if not row_ids and (states or score is None):
+            # The read supplies no attempt ID tying this state to the opened form.
+            raise _RecordPageError("unlinked_status")
+        used_ids.update(row_ids)
+        key = row_ids[0].attrs["value"] if row_ids else number[1]
+        row = {"id": key, "taskExamRecordId": key, "times": int(number[1]),
+               "status": next(iter(states), 0), "score": score,
+               "totalScore": score or 0.0, "name": "第%s次作答" % number[1]}
+        if row_ids:
+            row["workAnswerId"] = key
+        rows.append(row)
+    if not rows or len(used_numbers) != len(numbers) or len(used_ids) != len(ids):
+        raise _RecordPageError("incomplete_list")
+    return rows
+
+
+def parse_records(text, expected_id=""):
     """record-list rows. Each attempt is a 「第N次」 (`span.viewNum` on the page the reference clients read)
     with its score (`span.viewScore`, "N分") once there is one; older layouts may also name workAnswerIds."""
-    headings = [(m.group(1), m.start()) for m in re.finditer(r"viewNum[^>]*>\s*第\s*(\d+)\s*次", text)]
-    if not headings:
-        headings = [(m.group(1), m.start()) for m in re.finditer(r"第\s*(\d+)\s*次", text)]
+    if "viewNum" in text or re.search(r"<title\b[^>]*>\s*作答记录\s*</title>", text, re.I):
+        return _record_page_rows(_record_page_tree(text), expected_id)
+    headings = [(m.group(1), m.start()) for m in re.finditer(r"第\s*(\d+)\s*次", text)]
     rows, seen = [], set()
     for index, (number, start) in enumerate(headings):
         end = headings[index + 1][1] if index + 1 < len(headings) else len(text)
@@ -68,7 +185,19 @@ def parse_records(text):
     return rows
 
 
-def page_shape(response):
+def _record_summary(nodes, expected_id):
+    """Only marker counts, never attempt IDs, scores, or arbitrary text from the response."""
+    ids = [n.attrs.get("value") for n in nodes if n.tag == "input" and n.attrs.get("name") == "workAnswerId"]
+    labels = [_RECORD_STATES.get(label) for node in nodes for label in _record_labels(node)]
+    return {
+        "attempts": sum("viewNum" in n.classes for n in nodes),
+        "ids": len(ids), "matched_ids": ids.count(expected_id),
+        "drafts": labels.count(0), "submitted": labels.count(2), "unknown_states": labels.count(None),
+        "scores": sum("viewScore" in n.classes and bool(_SCORE_LABEL.fullmatch(n.text())) for n in nodes),
+    }
+
+
+def page_shape(response, *, record_nodes=None, summary=None):
     """What an unrecognised page looked like without its contents: path, title, size and CSS classes."""
     text = getattr(response, "text", "") or ""
     path = urlsplit(getattr(response, "url", "") or "").path or "?"
@@ -77,14 +206,22 @@ def page_shape(response):
         # A bare answer (JSON or a sentence) is usually an error message; digits masked.
         return "HTTP %s %s · %d 字 · 内容：%s" % (getattr(response, "status_code", "?"), path, len(text),
                                                re.sub(r"\d", "#", " ".join(text.split()))[:80] or "空")
+    shape = "HTTP %s %s · 标题「%s」· %d 字" % (
+        getattr(response, "status_code", "?"), path, clean_html_text(title.group(1))[:40] if title else "",
+        len(text))
+    if title and clean_html_text(title.group(1)).strip() == "作答记录":
+        nodes = record_nodes if record_nodes is not None else list(_record_page_tree(text).find_all())
+        stats = summary or _record_summary(nodes, "")
+        shape += " · 作答序号 %d · 作答标识 %d · 草稿 %d · 已提交 %d · 未知状态 %d · 分数 %d" % (
+            stats["attempts"], stats["ids"], stats["drafts"], stats["submitted"], stats["unknown_states"], stats["scores"])
+        classes = list(dict.fromkeys(cls for n in nodes for cls in (n.attrs.get("class") or "").split()))
+        return shape + " · class：" + (" ".join(classes[:15]) or "无")
     classes = []
     for value in re.findall(r'\bclass=["\']([^"\']+)', text, re.I):
         for name in value.split():
             if name not in classes:
                 classes.append(name)
-    shape = "HTTP %s %s · 标题「%s」· %d 字 · class：%s" % (
-        getattr(response, "status_code", "?"), path, clean_html_text(title.group(1))[:40] if title else "",
-        len(text), " ".join(classes[:15]) or "无")
+    shape += " · class：" + (" ".join(classes[:15]) or "无")
     if any(name.startswith("AlertCon") for name in classes):
         # The platform's message box (seen 2026-12-13 titled 「提交失败」): its words say why, digits masked.
         body = re.sub(r"<(script|style|title)\b.*?</\1>", " ", text, flags=re.I | re.S)
@@ -96,6 +233,18 @@ def submitted_attempt(rows, result, before, baseline):
     """The attempt number this submit handed in, or None when the record list cannot tell."""
     numbered = [row["times"] for row in rows if row.get("times") is not None]
     current = [row for row in rows if str(row.get("workAnswerId")) == str(result)]
+    linked = [row for row in current if row.get("times") is not None]
+    if linked:
+        if len(linked) != 1 or str(linked[0].get("status")) != "2" or baseline is None:
+            return None
+        times = linked[0]["times"]
+        previous = baseline.get(times)
+        if previous is None:
+            return times if times > before else None
+        # The hand-in can change only the status, with a grade still pending.
+        if previous.get("workAnswerId") == linked[0]["workAnswerId"] and previous["status"] == 0:
+            return times
+        return None
     if current and str(current[-1].get("status")) == "2" and max(numbered, default=0) > before:
         return max(numbered)
     # The list as the reference clients read it: opening the page makes a 0-score row and the submit
@@ -103,7 +252,7 @@ def submitted_attempt(rows, result, before, baseline):
     if baseline is None:
         return None
     changed = [row["times"] for row in rows if row.get("times") is not None and (
-        row["times"] not in baseline or (row.get("score") is not None and baseline[row["times"]] != row["score"]))]
+        row["times"] not in baseline or (row.get("score") is not None and baseline[row["times"]].get("score") != row["score"]))]
     return changed[0] if len(changed) == 1 else None
 
 
@@ -221,16 +370,36 @@ class CxExamAPI:
                   "cpi": item.get("cpi", ""), "api": "1", "mooc2": "1", "ut": "s"}
         response = self._request("GET", ROOT + "/mooc-ans/work/record-list", params=params)
         try:
-            rows = parse_records(response.text)
-        except ExamError:
-            logger.warning("学习通作答记录页认不出：%s", page_shape(response))
+            rows = parse_records(response.text, str(item["workAnswerId"]))
+        except ExamError as exc:
+            nodes = list(_record_page_tree(response.text).find_all())
+            summary = _record_summary(nodes, str(item["workAnswerId"]))
+            summary["reason"] = getattr(exc, "reason", "unknown_layout")
+            logger.warning("学习通作答记录页认不出（%s）：%s", summary["reason"],
+                           page_shape(response, record_nodes=nodes, summary=summary),
+                           extra={"paper_diagnostic": "record_list"})
+            exc.findings = [make_finding(
+                "paper_error", name=item.get("name") or "章节测验", kind="章节测验",
+                detail=str(exc), reason_key="record_list",
+                evidence={"stage": "read_records", "endpoint": "/mooc-ans/work/record-list",
+                          "http_status": response.status_code, "snapshot": summary})]
             raise
         self._last_records[str(item["id"])] = rows
         return rows
 
+    def _checked_records(self, item):
+        rows = self._records(item)
+        paper = self._papers.get(str(item["id"]), {})
+        # A score-only list has no form ID. A new grade or a different row must
+        # stop both save and submit before we infer a draft from the open form.
+        if paper.get("draft") and not any(row.get("workAnswerId") for row in rows):
+            numbered = {row["times"]: row for row in rows if row.get("times") is not None}
+            if numbered != (paper.get("baseline") or {}) or (numbered and numbered[max(numbered)].get("score")):
+                raise ExamError("本轮作答记录或成绩已变化，停止写入")
+        return rows
+
     def records(self, exam_id):
-        item = self._item(exam_id)
-        submitted = self._records(item)
+        submitted = self._checked_records(self._item(exam_id))
         paper = self._papers.get(str(exam_id), {})
         if paper.get("draft") and not any(str(row.get("workAnswerId")) == str(paper["task_id"]) for row in submitted):
             submitted.append({"id": paper["task_id"], "workAnswerId": str(paper["task_id"]),
@@ -261,8 +430,10 @@ class CxExamAPI:
         stuck = [font for font in secret if "decoded" not in font]
         if stuck:
             chars = "".join(dict.fromkeys("".join(font.get("unreadable", "") for font in stuck)))
+            details = dict.fromkeys(detail for font in stuck for detail in font.get("diagnostics", ()))
+            reason = "认不出的字：" + chars[:20] if chars else "页面里的加密字体读不出来"
             logger.warning("学习通章节测验字体加密：%d/%d 题读不出（%s）", len(stuck), len(raw),
-                           "认不出的字：" + chars[:20] if chars else "页面里的加密字体读不出来")
+                           "；".join([reason, *list(details)[:3]]), extra={"paper_diagnostic": "font"})
         elif secret:
             logger.info("学习通章节测验字体加密：%d 题按思源黑体还原了 %d 个字", len(raw),
                         sum(font["decoded"] for font in secret))
@@ -273,7 +444,8 @@ class CxExamAPI:
         fields.setdefault("workAnswerId", fields.get("workAnswerId", ""))
         fields.setdefault("answerwqbid", "".join(str(q["id"]) + "," for q in raw))
         submitted = self._last_records.get(exam_id, [])
-        current = [row for row in submitted if row.get("workAnswerId")]
+        current = [row for row in submitted if row.get("workAnswerId")
+                   and (not fields["workAnswerId"] or row["workAnswerId"] == fields["workAnswerId"])]
         # A current draft is still answerable even when an older attempt was handed in.
         handed_in = any(str(row.get("status")) == "2" for row in (current or submitted))
         task_id = (fields.get("workAnswerId")
@@ -283,7 +455,7 @@ class CxExamAPI:
         opened["workId"] = form_work_id or item.get("workId", "")
         self._papers[exam_id].update(item=opened, fields=fields, raw=raw,
                                      task_id=task_id, draft=not handed_in,
-                                     known_attempts=max((int(r["id"]) for r in submitted if str(r.get("id", "")).isdigit()), default=0),
+                                     known_attempts=max((r.get("times") or 0 for r in submitted), default=0),
                                      baseline=self._baseline(opened))
         return {"taskExamRecord": {"id": task_id, "status": 1 if handed_in else 0,
                                     "totalScore": 0.0},
@@ -299,7 +471,7 @@ class CxExamAPI:
             return None  # answering may go on; the pre-submit check reads the list again and stops there
         if rows is None:
             return None
-        return {row["times"]: row.get("score") for row in rows if row.get("times") is not None}
+        return {row["times"]: row for row in rows if row.get("times") is not None}
 
     def _payload(self, exam_id, records):
         paper = self._papers[str(exam_id)]
@@ -344,6 +516,9 @@ class CxExamAPI:
 
     def submit(self, payload, *, save_only=False):
         exam_id = str(payload["examId"])
+        # The preview path saves after generation, outside the runner's final-submit check.
+        if save_only and self.completion_status(exam_id) != "draft":
+            raise TaskUnavailableError("本轮作答状态已变化，停止保存草稿")
         data = self._payload(exam_id, payload["taskExamProblemRecordList"])
         # Saving and submitting are separate platform operations.  A failed save
         # prevents the final write; the final write itself is never repeated.
@@ -384,7 +559,10 @@ class CxExamAPI:
             # Not opened here, so record-list has no attempt to ask about (see _records): the card's own
             # task-point mark decides — 学习通 drops `"job": true` once the task point counts as done.
             return "submitted" if card_passed(item) else "not_started"
-        rows = self._records(item)
+        rows = self._checked_records(item)
+        # A numbered row with its own form ID identifies the opened attempt even in mixed history.
+        matched = [r for r in rows if r.get("times") is not None and r.get("workAnswerId") == str(item.get("workAnswerId"))]
+        rows = matched or rows
         if any(str(row.get("status")) == "2" for row in rows):
             return "submitted"
         if any(str(row.get("status")) == "0" for row in rows) or self._papers.get(str(item["id"]), {}).get("draft"):

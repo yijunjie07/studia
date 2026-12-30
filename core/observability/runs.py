@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
-from core.observability.findings import FIXTURE_PARSERS, _cap_text
+from core.observability.findings import FIXTURE_PARSERS, _cap_text, replay_options
 from core.observability.redact import fixture
 
 MAX_TRAIL = 400  # log lines kept per run: the first TRAIL_HEAD of them, then the latest ones
@@ -37,8 +37,12 @@ def trail_add(job: dict, entry: dict) -> None:
     trail.append(entry)
     if len(trail) > MAX_TRAIL:
         discard = TRAIL_HEAD
-        while discard < MAX_TRAIL - TRAIL_HEAD and trail[discard].get("paper_diagnostic"):
+        end = MAX_TRAIL - TRAIL_HEAD
+        while discard < end and (trail[discard].get("paper_diagnostic") or trail[discard].get("level") in ("warn", "error")):
             discard += 1
+        if discard == end:
+            # With no ordinary progress lines left, protect receipts ahead of repeated warnings.
+            discard = next((i for i in range(TRAIL_HEAD, end) if not trail[i].get("paper_diagnostic")), TRAIL_HEAD)
         del trail[discard]
         job["trail_cut"] = int(job.get("trail_cut") or 0) + 1
 
@@ -85,14 +89,13 @@ def normalize_paper(raw: Any) -> Optional[dict]:
     redacted by fixture(), in paper order; one too big to keep stays as None so the numbers match the paper."""
     if not isinstance(raw, dict) or raw.get("parser") not in FIXTURE_PARSERS or not isinstance(raw.get("questions"), list):
         return None
-    questions = [fixture(q) if isinstance(q, dict) else None for q in raw["questions"][:MAX_PAPER_QUESTIONS]]
+    questions = [fixture(q, require_complete=True) if isinstance(q, dict) else None for q in raw["questions"][:MAX_PAPER_QUESTIONS]]
     questions = [q if isinstance(q, dict) and q else None for q in questions]
     if not any(questions):
         return None
     paper = {"name": _cap_text(raw.get("name"), 120) or "试卷", "kind": _cap_text(raw.get("kind"), 40),
              "status": _cap_text(raw.get("status"), 24), "parser": raw["parser"], "questions": questions}
-    if raw["parser"] == "zhs.exam" and raw.get("allow_images") is True:
-        paper["allow_images"] = True
+    paper.update(replay_options(raw))
     failed_then = raw.get("failed_then")
     if isinstance(failed_then, int) and not isinstance(failed_then, bool) and failed_then >= 0:
         paper["failed_then"] = failed_then  # questions the run's own code couldn't read (set when filed)

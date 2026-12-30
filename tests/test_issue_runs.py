@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from core.issue_check import build_issue_check, make_finding
+from core.issue_check import build_issue_check, format_issue_markdown, make_finding
 from core.observability.runs import (MAX_TRAIL, TRAIL_HEAD, build_run, normalize_paper, rerun_check, trail_add,
                                      unit_add)
 from core.reporting import Reporter
@@ -69,6 +69,20 @@ def run(job_id="j1", **kwargs):
 
 
 class StoryTest(unittest.TestCase):
+    def test_a_mid_run_diagnostic_survives_in_the_copy_and_the_archived_trail(self):
+        data = job(lines=TRAIL_HEAD)
+        trail_add(data, {"level": "warn", "text": "第一处异常 token=do-not-copy"})
+        for i in range(MAX_TRAIL):
+            trail_add(data, {"level": "", "text": "进度 %d" % i})
+        data["lines"] = data["trail"][-60:][::-1]
+        check = build_issue_check(data, findings=[make_finding("paper_error", name="期末")])
+        md = format_issue_markdown(check)
+        self.assertIn("第一处异常", md)
+        self.assertNotIn("do-not-copy", md)
+        stored = build_run(data)["trail"]
+        self.assertTrue(any("第一处异常" in row["text"] for row in stored))
+        self.assertLessEqual(len(stored), MAX_TRAIL)
+
     def test_a_long_run_keeps_its_opening_and_its_latest_lines(self):
         data = {}
         for i in range(MAX_TRAIL + 50):
@@ -537,6 +551,20 @@ class HostedRunTest(unittest.TestCase):
             self.assertTrue(path.name.startswith("mooc--paper2-"))
             self.assertEqual(replay_paper(clean)["ok"], 1)
             self.assertNotIn("乐器", path.read_text(encoding="utf-8"))  # words neutralized for the public repo
+
+    def test_admin_copy_recovers_related_failures_from_the_exact_archived_job(self):
+        data = job(captures=[paper([UNKNOWN, GOOD, dict(UNKNOWN, id="last")])])
+        check = answer_check()
+        check["items"] = [make_finding("paper_error", name="单元测验1", kind="测验", reason_key="bad",
+                                       evidence={"stage": "parse_question", "question_no": "1、3",
+                                                 "fixture": {"parser": "mooc", "question": UNKNOWN}})]
+        self.hub.record_run(self.alice, check, build_run(data))
+        report, _ = self.items()
+        fixtures = extract(format_issue_markdown(report["payload"]))
+        self.assertEqual([fx["question"]["id"] for fx in fixtures], [UNKNOWN["id"], "last"])
+        self.hub.record_run(self.bob, dict(check, job_id="j2"), run("j2", captures=[]))
+        report, _ = self.items()
+        self.assertEqual(len(extract(format_issue_markdown(report["payload"]))), 1)
 
     def test_a_paper_that_always_read_fine_proves_no_fix(self):
         refused = build_issue_check({"id": "j1", "kind": "answer", "platform": "mooc", "course": "c1", "course_name": "高等数学"},

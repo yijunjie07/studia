@@ -23,6 +23,7 @@ function issueEvidenceLine(ev) {
   if (has(ev.http_status)) api.push(`HTTP ${ev.http_status}`);
   if (has(ev.biz_code)) api.push(`biz=${ev.biz_code}`);
   if (api.length) parts.push(`接口=${api.join(" ")}`);
+  if (ev.fixture_note) parts.push(ev.fixture_note);
   return parts.join(", ");
 }
 
@@ -78,12 +79,15 @@ function formatIssueMarkdown(check, note = "") {
       if (snap) lines.push("   - 结构快照：", "     ```json", `     ${snap}`, "     ```");
       const fx = snapshotJson(ev.fixture);
       if (fx) lines.push(`   - ${FIXTURE_HEADING}：`, "     ```json", `     ${fx}`, "     ```");
+      for (const [no, sample] of Object.entries(ev.related_fixtures || {})) {
+        lines.push(`   - 第 ${no} 题 · ${FIXTURE_HEADING}：`, "     ```json", `     ${snapshotJson(sample)}`, "     ```");
+      }
     }
   });
   const logs = check.logs || [];
   if (logs.length) {
     lines.push("", "#### 相关日志");
-    logs.slice(0, 15).forEach((l) => lines.push(`- ${l.time ? `[${l.time}] ` : ""}${l.text || ""}`));
+    logs.slice(0, 25).forEach((l) => lines.push(`- ${l.time ? `[${l.time}] ` : ""}${l.text || ""}`));
   }
   return lines.join("\n");
 }

@@ -1,9 +1,10 @@
+import base64
 import random
 import threading
 import time
 import unittest
 
-from ai.client import AIError, AITransientServiceError
+from ai.client import AIError, AIResponseError, AITransientServiceError
 from core.auth import PlatformUnavailable
 from unittest.mock import Mock
 from zhs.answer import ZHSAnswerRunner, catalog, download_images, encode, prepare
@@ -390,6 +391,21 @@ class HomeworkFlowTest(unittest.TestCase):
         self.assertEqual(result["status"], "ai_error")
         self.assertNotIn("exam_submit", client.names())
 
+    def test_malformed_json_regenerates_but_never_uses_the_partial_reply(self):
+        for replies, expected in (([AIResponseError("不完整 JSON"), "B"], "submitted"),
+                                  ([AIResponseError("不完整 JSON")] * 3, "ai_error")):
+            with self.subTest(expected=expected):
+                client = FakeClient({1: raw_question(1)})
+                ai = FakeAI(replies)
+                worker = runner(client, ai)
+                result = worker.run_paper(COURSE, homework_item(), 1)
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(worker.ai_retries, len(replies) - 1)
+                self.assertEqual(len(ai.asked), len(replies))
+                if expected == "ai_error":
+                    self.assertEqual(result.get("failure_class"), "ai")
+                    self.assertFalse(client.call("exam_save_answer") or client.submitted)
+
     def test_transient_retries_then_succeeds(self):
         client = FakeClient({1: raw_question(1)})
         ai = FakeAI([AITransientServiceError("busy"), AITransientServiceError("busy"), "B"])
@@ -573,6 +589,71 @@ class ImageQuestionTest(unittest.TestCase):
         options = [{"id": 1, "content": '<img src="/p/one.png">'}, {"id": 2, "content": '<img src="/p/two.png">'}]
         texts = [o["text"] for o in prepare(raw_question(2, options=options), allow_images=True)["public"]["options"]]
         self.assertEqual(texts, ["[图片:one.png]", "[图片:two.png]"])
+
+    FORMULA_ROOT = "https://image.zhihuishu.com/zhs/question-import/formula/202502/"
+    PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8A"
+                           "AQUBAScY42YAAAAASUVORK5CYII=")
+
+    def test_exam_formula_in_stem_and_option_reaches_vision_in_order(self):
+        first, second = "a" * 32 + ".png", "b" * 32 + ".png"
+        raw = raw_question(1, content=f'量 <img src="{self.FORMULA_ROOT}{first}"> 的单位？',
+                           options=[{"id": 7, "content": "米"},
+                                    {"id": 9, "content": f'<img src="{self.FORMULA_ROOT}{second}">'}])
+        images = [(first, "image/png", self.PNG), (second, "image/png", self.PNG)]
+        fetch = Mock(return_value=images)
+        ai = Mock()
+        ai.answer.return_value = {"answer": "B", "explanation": ""}
+        client = FakeClient({1: raw})
+        result = runner(client, ai, fetch_images=fetch, auto_submit=False).run_paper(COURSE, exam_item(), 2)
+        self.assertEqual(result["status"], "preview", result)
+        fetch.assert_called_once_with({first: self.FORMULA_ROOT + first, second: self.FORMULA_ROOT + second})
+        question = ai.answer.call_args.args[0]
+        self.assertIn(f"[图片:{first}]", question["title"])
+        self.assertEqual(question["options"][1]["text"], f"[图片:{second}]")
+        self.assertEqual(ai.answer.call_args.kwargs["images"], images)
+        self.assertEqual(client.call("exam_save_batch")[0]["answerList"][0]["answer"], "9")
+
+    def test_unavailable_exam_formula_stops_without_asking_or_saving(self):
+        raw = raw_question(1, content=f'<img src="{self.FORMULA_ROOT}{"a" * 32}.png">')
+        client = FakeClient({1: raw})
+        name = "a" * 32 + ".png"
+        for pictures in (None, [], [(name, "text/html", b"login")],
+                         [(name, "image/png", b"login")], [(name, "image/png", self.PNG[:-12])]):
+            with self.subTest(pictures=pictures):
+                ai = Mock()
+                result = runner(client, ai, fetch_images=lambda _: pictures).run_paper(COURSE, exam_item(), 2)
+                self.assertEqual(result.get("failure_class"), "transient", result)
+                self.assertIn("公式图片", result["message"])
+                ai.answer.assert_not_called()
+                self.assertFalse(client.call("exam_save_batch") or client.submitted)
+
+    def test_formula_does_not_admit_question_with_an_additional_attachment(self):
+        raw = raw_question(1, content=f'<img src="{self.FORMULA_ROOT}{"a" * 32}.png">')
+        raw["dataFileVos"] = [{"name": "audio.mp3"}]
+        with self.assertRaisesRegex(ValueError, "人工处理"):
+            prepare(raw)
+
+    def test_model_abstaining_on_exam_formula_does_not_guess(self):
+        name = "a" * 32 + ".png"
+        client = FakeClient({1: raw_question(1, content=f'<img src="{self.FORMULA_ROOT}{name}">')})
+        ai = Mock()
+        ai.answer.return_value = {"answer": None, "explanation": "看不清公式"}
+        result = runner(client, ai, fetch_images=lambda _: [(name, "image/png", self.PNG)]).run_paper(
+            COURSE, exam_item(), 2)
+        self.assertEqual(result.get("failure_class"), "ai", result)
+        self.assertFalse(client.call("exam_save_batch") or client.submitted)
+
+    def test_exam_refuses_unrecognised_images_in_a_formula_question(self):
+        formula = self.FORMULA_ROOT + "a" * 32 + ".png"
+        for url in (formula.replace("https:", "http:"), formula.replace(".com/", ".com.other/"),
+                    formula.replace("formula/", "attachment/"), formula + "?redirect=1"):
+            with self.subTest(url=url), self.assertRaisesRegex(ValueError, "人工处理"):
+                prepare(raw_question(1, content=f'<img src="{formula}"><img src="{url}">'))
+
+    def test_inline_drawing_with_formula_is_still_manual(self):
+        url = self.FORMULA_ROOT + "a" * 32 + ".png"
+        with self.assertRaisesRegex(ValueError, "人工处理"):
+            prepare(raw_question(1, content=f'<img src="{url}"><svg><path d="M5 5"/></svg>'))
 
     def test_audio_is_still_rejected(self):
         with self.assertRaises(ValueError):

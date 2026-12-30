@@ -73,8 +73,17 @@ class MoocExams:
 
     def entries(self):
         """The papers as the task list gives them to the runner: (course, item, category)."""
-        return [(self.course, {"id": exam_id, "name": exam["paper"].get("name") or "试卷"},
-                 CATEGORY.get(exam["paper"].get("kind"), 1)) for exam_id, exam in self.exams.items()]
+        entries = []
+        for exam_id, exam in self.exams.items():
+            paper = exam["paper"]
+            course = dict(self.course, _site=paper["site"]) if paper.get("site") else self.course
+            item = {"id": exam_id, "name": paper.get("name") or "试卷"}
+            entries.append((course, item, CATEGORY.get(paper.get("kind"), 1)))
+        return entries
+
+    def register(self, item):
+        """The 职教云 runner registers each paper before opening it. Replays already have it."""
+        self._exam(item["id"])
 
     def _exam(self, exam_id):
         exam = self.exams.get(str(exam_id))

@@ -1255,6 +1255,8 @@ class Studia:
                 result = {"status": "ai_error", "message": str(exc), "stop_queue": True, "failure_class": "ai"}
             except ExamError as exc:
                 result = {"status": "error", "message": str(exc), "stop_queue": isinstance(exc, ExamServiceError)}
+                if getattr(exc, "findings", None):
+                    result["findings"] = exc.findings
                 if isinstance(exc, ExamServiceError):
                     result["failure_class"] = "transient"
             status = result["status"]

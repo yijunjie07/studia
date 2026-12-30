@@ -5,7 +5,9 @@ from unittest.mock import Mock
 
 import requests
 
-from cx.exam_api import CxExamAPI
+from core.exam_errors import ExamError
+from core.issue_check import build_issue_check, format_issue_markdown
+from cx.exam_api import CxExamAPI, submitted_attempt
 from mooc.answer import AnswerRunner
 from tests.test_cx_questions import WORK_HTML
 
@@ -181,6 +183,199 @@ class CxExamTest(unittest.TestCase):
         report = self.run_paper(True)
         self.assertEqual(report["status"], "submission_unknown")
         self.assertEqual(len([w for w in self.client.session.writes if w["pyFlag"] == ""]), 1)
+
+    def record_page(self, content):
+        return ("<html><head><title>作答记录</title></head><body>"
+                "<div class='AlertCon02'>此附件仅支持打开 1 次</div>"
+                "<input type='hidden' name='workAnswerId' value='cx-work-work-1'>"
+                + content + "</body></html>")
+
+    def test_record_page_context_id_with_explicit_empty_list(self):
+        self.api._papers["work-1"]["item"] = dict(ITEM, workAnswerId="cx-work-work-1")
+        self.client.session.records = self.record_page("<p>暂无作答记录</p>")
+        self.assertEqual(self.api.records("work-1"), [])
+
+    def test_save_only_rechecks_the_opened_record_before_writing(self):
+        report = self.run_paper(False)
+        payload = {"examId": ITEM["id"], "taskExamProblemRecordList": [r["record"] for r in report["answers"]]}
+        for body in ("<p>查看作答记录</p>",
+                     "<li><span class='viewNum'>第1次</span><span class='viewStatus'>已交卷</span></li>"):
+            self.client.session.records = self.record_page(body)
+            with self.subTest(body=body), self.assertRaises(ExamError):
+                self.api.submit(payload, save_only=True)
+        self.assertEqual(self.client.session.writes, [])
+
+    def test_numbered_records_in_a_div_and_without_page_chrome(self):
+        row = "<div><span class='viewNum'>第1次</span><span class='viewStatus'>待批阅</span></div>"
+        self.api._papers["work-1"]["item"] = OPENED
+        for title in ("", "<title>作答记录</title>"):
+            self.client.session.records = title + "<input name='workAnswerId' value='88'>" + row
+            with self.subTest(title=title):
+                self.assertEqual(self.api.completion_status(OPENED), "submitted")
+
+    def test_draft_with_a_contradictory_positive_score_does_not_write(self):
+        self.client.session.records = self.record_page(
+            "<li><span class='viewNum'>第1次</span><span class='viewStatus'>草稿</span>"
+            "<span class='viewScore'>90分</span></li>")
+        self.assertIn("状态无法识别", self.run_paper(True)["message"])
+        self.assertEqual(self.client.session.writes, [])
+
+    def test_waiting_for_grade_on_numbered_record_prevents_another_write(self):
+        row = ("<ul><li><span class='viewNum'>第1次</span>"
+               "<span class='viewScore'>待批阅</span></li></ul>")
+        self.client.session.records = self.record_page(row)
+        report = self.run_paper(True)
+        self.assertIn("状态已变化", report["message"])
+        self.assertEqual(self.client.session.writes, [])
+
+    def test_context_id_with_a_draft_row_is_answerable(self):
+        row = ("<li><span class='viewNum'>第1次</span>"
+               "<span class='viewStatus'>未提交</span></li>")
+        submitted = row.replace("未提交", "已提交")
+        self.client.session.records = [self.record_page(row), self.record_page(row),
+                                       self.record_page(submitted)]
+        report = self.run_paper(True)
+        self.assertEqual(report["status"], "submitted")
+        self.assertEqual([w["pyFlag"] for w in self.client.session.writes], ["1", ""])
+
+    def test_reopened_numeric_draft_can_be_verified_before_a_grade_exists(self):
+        self.api._papers["work-1"]["item"] = OPENED
+        self.client.session.work = WORK_PAGE.replace("cx-work-work-1", "88")
+        draft = ("<li><input name='workAnswerId' value='88'><span class='viewNum'>第2次</span>"
+                 "<span class='viewStatus'>草稿</span></li>")
+        self.client.session.records = [draft, draft, draft, draft.replace("草稿", "已提交")]
+        report = self.run_paper(True)
+        self.assertEqual(report["status"], "submitted", report["message"])
+        self.assertEqual([w["pyFlag"] for w in self.client.session.writes], ["1", ""])
+
+    def test_changed_unlinked_score_during_answering_blocks_both_writes(self):
+        row = "<li><span class='viewNum'>第1次</span><span class='viewScore'>0分</span></li>"
+        self.client.session.records = [row, row.replace("0分", "80分")]
+        self.run_paper(True)
+        self.assertEqual(self.client.session.writes, [])
+
+    def test_opened_record_disappearing_prevents_a_synthetic_draft(self):
+        draft = self.record_page("<li><span class='viewNum'>第1次</span>"
+                                 "<span class='viewStatus'>草稿</span></li>")
+        self.client.session.records = [draft, self.record_page("<p>暂无记录</p>")]
+        self.run_paper(True)
+        self.assertEqual(self.client.session.writes, [])
+
+    def test_unknown_record_shape_names_the_visible_markers_in_the_diagnostic(self):
+        self.api._papers["work-1"]["item"] = dict(ITEM, workAnswerId="cx-work-work-1")
+        self.client.session.records = self.record_page(
+            "<li><span class='viewNum'>第1次</span><span class='viewStatus'>陌生文字</span>"
+            "<span class='viewScore'>80分</span></li>")
+        with self.assertLogs("cx.exam_api", "WARNING") as logs, self.assertRaises(ExamError):
+            self.api.records("work-1")
+        self.assertIn("未知状态 1", logs.output[0])
+        self.assertIn("分数 1", logs.output[0])
+        self.assertNotIn("80分", logs.output[0])
+        self.assertNotIn("陌生文字", logs.output[0])
+
+    def test_conflicting_accessible_status_prevents_submission(self):
+        self.client.session.records = self.record_page(
+            "<li><span class='viewNum'>第1次</span>"
+            "<span class='viewStatus' aria-label='待批阅'>草稿</span></li>")
+        self.run_paper(True)
+        self.assertEqual(self.client.session.writes, [])
+
+    def test_mixed_history_only_the_open_draft_can_be_written(self):
+        self.api._papers["work-1"]["item"] = OPENED
+        def row(number, answer_id, label):
+            return (f"<div class='recordItem'><span class='viewNum'>第{number}次</span>"
+                    f"<input name='workAnswerId' value='{answer_id}'>"
+                    f"<span class='recordStatus'>{label}</span></div>")
+        self.client.session.records = ("<title>作答记录</title><div class='recordList'>"
+                                       + row(1, "87", "已提交") + row(2, "88", "草稿") + "</div>")
+        rows = self.api.records("work-1")
+        self.assertEqual([(r["workAnswerId"], r["status"]) for r in rows], [("87", 2), ("88", 0)])
+        self.assertEqual(self.api.completion_status(OPENED), "draft")
+        self.client.session.work = WORK_PAGE.replace("cx-work-work-1", "88")
+        self.assertEqual(self.api.paper("work-1")["taskExamRecord"]["status"], 0)
+        self.client.session.records = self.client.session.records.replace("value='88'", "value='89'")
+        with self.assertRaisesRegex(Exception, "作答记录状态无法识别"):
+            self.api.records("work-1")
+
+    def test_historical_score_change_cannot_verify_current_numbered_attempt(self):
+        rows = [{"times": 1, "workAnswerId": "87", "status": 2, "score": 80},
+                {"times": 2, "workAnswerId": "88", "status": 0, "score": None}]
+        baseline = {1: dict(rows[0], score=0), 2: dict(rows[1])}
+        self.assertIsNone(submitted_attempt(rows, "88", 0, baseline))
+        rows[0]["times"] = 3
+        rows[1]["status"] = 2
+        self.assertEqual(submitted_attempt(rows, "88", 2, baseline), 2)
+        self.assertIsNone(submitted_attempt(rows, "88", 0, {2: dict(rows[1])}))
+
+    def test_score_only_row_with_context_id_and_unknown_state_stays_blocked(self):
+        row = "<li><span class='viewNum'>第1次</span><span class='viewScore'>0分</span></li>"
+        self.client.session.records = self.record_page(row)
+        report = self.run_paper(True)
+        self.assertIn("作答记录状态无法识别", report["message"])
+        self.assertEqual(self.client.session.writes, [])
+        check = build_issue_check({"platform": "cx"}, findings=report.get("findings"))
+        self.assertIsNotNone(check)
+        ev = check["items"][0]["evidence"]
+        self.assertEqual((ev["stage"], ev["http_status"]), ("read_records", 200))
+        self.assertEqual(ev["snapshot"]["reason"], "missing_status")
+        self.assertEqual(ev["snapshot"]["matched_ids"], 1)
+        self.assertEqual(ev["snapshot"]["scores"], 1)
+        text = format_issue_markdown(check)
+        self.assertIn("/mooc-ans/work/record-list", text)
+        self.assertNotIn("cx-work-work-1", text)
+        self.assertNotIn("此附件", text)
+
+    def test_verification_keeps_the_record_page_reason_and_an_unknown_outcome(self):
+        draft = self.record_page("<li><span class='viewNum'>第1次</span><span class='state'>草稿</span></li>")
+        unknown = draft.replace("草稿", "个人内容")
+        self.client.session.records = [draft, draft, unknown]
+        report = self.run_paper(True)
+        self.assertEqual(report["status"], "submission_unknown")
+        self.assertEqual([w["pyFlag"] for w in self.client.session.writes], ["1", ""])
+        ev = report["findings"][0]["evidence"]
+        self.assertEqual(ev["snapshot"]["reason"], "unknown_status")
+        self.assertEqual(ev["snapshot"]["unknown_states"], 1)
+        self.assertNotIn("个人内容", str(ev))
+
+    def test_status_fields_agree_before_a_record_is_actionable(self):
+        self.api._papers["work-1"]["item"] = dict(ITEM, workAnswerId="cx-work-work-1")
+        for label in ("<span class='workStatus'>已评阅</span>", "<span class='state'>待批阅</span>",
+                      "<span class='status'>已提交</span>", "<input name='recordStatus' value='ungraded'>",
+                      "<span data-status='pending_grade'></span>"):
+            with self.subTest(label=label):
+                row = "<li><span class='viewNum'>第1次</span>" + label + "</li>"
+                self.client.session.records = self.record_page(row)
+                self.assertEqual(self.api.records("work-1")[0]["status"], 2)
+                self.client.session.records = self.record_page(row.replace("<li>", "<li data-status='draft'>"))
+                with self.assertRaisesRegex(Exception, "作答记录状态无法识别"):
+                    self.api.records("work-1")
+
+    def test_titled_score_only_list_keeps_verifying_updates(self):
+        def page(score):
+            return ("<title>作答记录</title><ul><li><span class='viewNum'>第1次</span>"
+                    f"<span class='viewScore'>{score}分</span></li></ul>")
+        self.client.session.records = [page(0), page(0), page(80)]
+        self.assertEqual(self.run_paper(True)["status"], "submitted")
+
+    def test_hidden_status_in_a_visible_row_does_not_enable_a_write(self):
+        row = ("<li><span class='viewNum'>第1次</span><span class='viewStatus'>"
+               "<span hidden>未提交</span></span></li>")
+        self.client.session.records = self.record_page(row)
+        report = self.run_paper(True)
+        self.assertIn("作答记录状态无法识别", report["message"])
+        self.assertEqual(self.client.session.writes, [])
+
+    def test_partial_record_page_reports_structure_without_popup_contents(self):
+        self.api._papers["work-1"]["item"] = OPENED
+        self.client.session.records = self.record_page(
+            "<p>查看作答记录</p><script>const label = '暂无作答记录';</script>")
+        with self.assertLogs("cx.exam_api", "WARNING") as logs:
+            with self.assertRaisesRegex(Exception, "作答记录状态无法识别"):
+                self.api.records("work-1")
+        self.assertIn("作答序号 0", logs.output[0])
+        self.assertIn("作答标识 1", logs.output[0])
+        self.assertNotIn("此附件", logs.output[0])
+        self.assertNotIn("cx-work-work-1", logs.output[0])
 
     def test_unknown_record_page_logs_its_shape_not_its_text(self):
         self.api._papers["work-1"]["item"] = OPENED

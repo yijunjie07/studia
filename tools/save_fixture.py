@@ -17,12 +17,13 @@ import re
 import sys
 from pathlib import Path
 
-from core.observability.findings import FIXTURE_HEADING, normalize_fixture
+from core.observability.findings import FIXTURE_HEADING, normalize_fixture, replay_options
 from web.replay import replay, replay_paper
 
 DIRECTORY = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "adaptation"
 _TEXT_KEYS = frozenset({"name", "content", "title", "stem", "text", "analysis", "answer", "description", "desc",
-                        "hint", "tip", "explain", "explanation", "option", "optioncontent", "question", "material"})
+                        "hint", "tip", "explain", "explanation", "option", "optioncontent", "optionanswercontent",
+                        "question", "material"})
 _KEEP = re.compile(r"(<[^>]*>|&#?\w+;|\s+)")
 _HAN = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
 _WORD = re.compile(r"[A-Za-z]{2,}")
@@ -61,7 +62,7 @@ def extract(text):
         except ValueError:
             data = None
         if isinstance(data, dict) and isinstance(data.get("papers"), list):
-            return [{key: paper[key] for key in ("parser", "questions", "allow_images") if key in paper}
+            return [{key: paper[key] for key in ("parser", "questions", "allow_images", "site") if key in paper}
                     for paper in data["papers"] if isinstance(paper, dict)]
         if isinstance(data, dict) and "parser" in data:
             return [data]
@@ -108,10 +109,7 @@ def clean_paper(fx, keep_text=False):
         questions.append(one["question"])
     if not questions:
         raise ValueError("这份试卷没有可回放的题目")
-    clean = {"parser": fx["parser"], "questions": questions}
-    if fx["parser"] == "zhs.exam" and fx.get("allow_images") is True:
-        clean["allow_images"] = True
-    return clean
+    return {"parser": fx["parser"], "questions": questions, **replay_options(fx)}
 
 
 def save(fx, directory=DIRECTORY, keep_text=False):
