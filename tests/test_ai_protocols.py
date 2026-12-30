@@ -162,6 +162,18 @@ class ProtocolTests(unittest.TestCase):
             client.check_connection()
         self.assertNotIn('secret', str(caught.exception))
 
+    def test_timeout_log_shows_the_actual_limits_without_raw_transport_errors(self):
+        client, session = self.client({})
+        session.post.side_effect = requests.ReadTimeout("secret")
+        with patch("ai.client.record_upstream_failure") as log:
+            with self.assertRaisesRegex(AITransientServiceError, "AI 读取超时"):
+                client.answer(question())
+        message = log.call_args.kwargs["message"]
+        self.assertIn("ReadTimeout", message)
+        self.assertIn("连接 10s", message)
+        self.assertIn("读取 120s", message)
+        self.assertNotIn("secret", message)
+
     def test_responses_retries_current_question_and_submits_valid_platform_answer(self):
         client, session = self.client(response_payload())
         session.post.return_value.json.side_effect = [response_payload('broken JSON'), response_payload()]

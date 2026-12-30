@@ -446,9 +446,16 @@ function runMarkdown(runs) {
     ? `\n\n#### 上次交卷记录（${shortTime(previous.at)}）\n${lines(previous)}` : "";
   return `\n\n#### 最近一次运行（${head}）\n${lines(run)}${history}`;
 }
-function replayMarkdown(replay) {
-  if (!replay?.papers?.length) return "";
-  return `\n\n#### 题目回放（当前代码）\n${replay.papers.map((p) => `- ${p.name}${p.kind ? `（${p.kind}）` : ""}：${p.ok}/${p.total} 题能解析${
+function lastReplay(report) {
+  return [...(report.timeline || [])].reverse().find((e) => e.event === "replay_ok" || e.event === "replay_failed");
+}
+function replayMarkdown(report) {
+  const last = lastReplay(report);
+  const result = last ? [shortTime(last.at), last.job_id, last.event === "replay_ok" ? "已完成" : "未完成"].filter(Boolean).join(" · ") : "";
+  const task = last ? `\n\n#### 最近一次管理员回放（${result}）${last.note ? `\n- ${last.note}` : ""}` : "";
+  const papers = report.replay?.papers;
+  if (!papers?.length) return task;
+  return task + `\n\n#### 题目回放（当前代码）\n${papers.map((p) => `- ${p.name}${p.kind ? `（${p.kind}）` : ""}：${p.ok}/${p.total} 题能解析${
     (p.failed || []).length ? "；" + p.failed.slice(0, 10).map((f) => `第 ${f.no} 题 ${f.error}`).join("；") : ""}`).join("\n")}`;
 }
 // Safari lets a page write the clipboard only during the click: hand it the text while it is still being read.
@@ -700,7 +707,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
       // 回放: run what the report kept (its papers, its unknown units) as the admin's own task, on a stand-in platform;
       // the line says what there is and how the latest 回放 went (web/hosting.py start_replay, record_replay).
       const can = r.replayable || {}, kept = r.replay?.papers?.length;
-      const last = [...(r.timeline || [])].reverse().find((e) => e.event === "replay_ok" || e.event === "replay_failed");
+      const last = lastReplay(r);
       const what = [can.answer ? `${can.answer} 份试卷` : "", can.study ? `${can.study} 个资源` : ""].filter(Boolean).join(" · ");
       const replayHtml = can.answer || can.study || kept ? `<div class="report_subhead report_subhead_bar">回放<span class="grow"></span>
           ${can.answer ? `<button class="btn small" data-replay-kind="answer" data-replay-report="${esc(r.id)}">回放答题</button>` : ""}
@@ -1025,7 +1032,7 @@ async function adminView(refresh = false, tab = state.adminTab) {
     if (!report) return;
     const notes = (report.reporters || []).filter((u) => u.note).map((u) => `${u.username}: ${u.note}`).join("；");
     // The diagnostic, then what the code running now makes of the papers, then the latest run's whole log.
-    const text = formatIssueMarkdown(report.payload || report, notes) + replayMarkdown(report.replay);
+    const text = formatIssueMarkdown(report.payload || report, notes) + replayMarkdown(report);
     const runs = loadRuns(report);
     copyText(runs.then((entries) => text + runMarkdown(entries)))
       .then(async () => toast(await runs === null ? "已复制诊断，运行日志读取失败" : "已复制诊断详情"),

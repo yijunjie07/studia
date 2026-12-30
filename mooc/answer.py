@@ -877,7 +877,7 @@ class AnswerRunner:
                     )
                     if isinstance(exc, AIServiceError):
                         save_answer(position, item_report)
-                        report.update(status="ai_error", message=str(exc), failure_class="ai")
+                        report.update(status="ai_error", message="第 %d 题：%s" % (position + 1, exc), failure_class="ai")
                         return report
                     if parallel is not None and parallel.fatal_error is not None:
                         save_answer(position, item_report)

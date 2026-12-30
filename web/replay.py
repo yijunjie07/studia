@@ -4,9 +4,34 @@ A「适配上报」keeps the questions of a paper that went wrong, and the raw n
 code didn't know (core/observability/runs.py); replaying them with the code that runs now tells whether a fix
 reads them. tests/test_adaptation_fixtures.py replays the saved question fixtures the same way."""
 
-from core.observability.findings import replay_options
+from core.observability.findings import replay_options, truncated_options
 
 MAX_FAILED = 50
+
+
+def _capture_gap(parser, question):
+    """Data the parser needs but the archived question cannot supply."""
+    if not isinstance(question, dict) or not question:
+        return "题目未保留，需重新采集"
+    if parser == "mooc" and truncated_options(question):
+        return "旧样本选项已截断，需重新采集"
+    if parser == "cx.work":
+        from cx.questions import FONT_ERROR
+        if question.get("error") == FONT_ERROR:
+            font = question.get("cxFont")
+            if not isinstance(font, dict) or not font.get("glyphs"):
+                return "样本缺少字形，需重新采集"
+            return "字体识别失败，需重新读取原题页"
+    return ""
+
+
+def paper_gap(paper):
+    """A single missing question prevents a simulated hand-in of this paper."""
+    for no, question in enumerate(paper.get("questions") or (), 1):
+        reason = _capture_gap(paper.get("parser"), question)
+        if reason:
+            return "第 %d 题：%s" % (no, reason)
+    return ""
 
 
 def replay(fx):
@@ -43,11 +68,12 @@ def replay(fx):
 def replay_paper(paper):
     """{"total", "ok", "failed": [{"no", "error"}]} for every question of one captured paper, numbered as on
     the paper. A question that was too big to keep counts as failed, so "all ok" means every one was read."""
-    total, ok, failed = 0, 0, []
+    total, ok, missing, failed = 0, 0, 0, []
     for no, question in enumerate(paper.get("questions") or (), 1):
         total += 1
-        if not isinstance(question, dict):
-            error = "题目太大，没有存下"
+        error = _capture_gap(paper.get("parser"), question)
+        if error:
+            missing += 1
         else:
             try:
                 prepared = replay({"parser": paper.get("parser"), "question": question, **replay_options(paper)})
@@ -59,7 +85,7 @@ def replay_paper(paper):
                 error = " ".join((str(exc) or type(exc).__name__).split())[:160]
         if len(failed) < MAX_FAILED:
             failed.append({"no": no, "error": error})
-    return {"total": total, "ok": ok, "failed": failed}
+    return {"total": total, "ok": ok, "failed": failed, "missing": missing}
 
 
 def replay_unit(capture):
@@ -133,12 +159,16 @@ def replay_item(item, *, papers=(), units=None):
             return None
         paper = next((p for p in papers if p.get("name") == item.get("name") and p.get("failed_then")), None)
         if paper is not None:
+            if paper.get("missing") and paper["ok"] + paper["missing"] == paper["total"]:
+                return None  # Only a new capture can verify these questions.
             return paper["ok"] == paper["total"]
         if evidence.get("fixture"):
             if evidence.get("fixture_note"):
                 return None
             try:
                 for sample in [evidence["fixture"], *(evidence.get("related_fixtures") or {}).values()]:
+                    if _capture_gap(sample.get("parser"), sample.get("question")):
+                        return None
                     prepared = replay(sample)
                     if not prepared or not all(prepared):
                         return False

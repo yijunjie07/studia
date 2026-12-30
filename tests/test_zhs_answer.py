@@ -655,6 +655,16 @@ class ImageQuestionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "人工处理"):
             prepare(raw_question(1, content=f'<img src="{url}"><svg><path d="M5 5"/></svg>'))
 
+    def test_exported_equation_only_accepts_the_exact_png_path(self):
+        url = ("https://hike-export.oss-cn-hangzhou.aliyuncs.com/paper/dev/20260905/"
+               "00000000-1111-2222-3333-444444444444.png")
+        self.assertTrue(prepare(raw_question(1, content=f'<img src="{url}">'))["require_images"])
+        for invalid in (url.replace("https:", "http:"), url.replace(".com/", ".com.other/"),
+                        url.replace("dev/", "other/"), url.replace("20260905", "202609"),
+                        url.replace("3333-", ""), url + "?token=x", url + "#fragment"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "人工处理"):
+                prepare(raw_question(1, content=f'<img src="{invalid}">'))
+
     def test_audio_is_still_rejected(self):
         with self.assertRaises(ValueError):
             prepare(raw_question(1, content='<audio src="a.mp3"></audio>听'), allow_images=True)
