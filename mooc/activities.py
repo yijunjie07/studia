@@ -52,6 +52,7 @@ class CourseActivities:
         self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
         self.log = log or Logger(__name__).get_log()
         self.on_detail = on_detail or (lambda name: None)
+        self.discussion_problem = ""  # why the first failed topic failed, for the course's report
 
     def run_course(self, course):
         summary = {'discussion_posted': 0, 'discussion_skipped': 0,
@@ -121,6 +122,7 @@ class CourseActivities:
 
     def _run_discussions(self, course_id, course_info_id, course_name):
         summary = {'discussion_posted': 0, 'discussion_skipped': 0, 'discussion_failed': 0}
+        self.discussion_problem = ''
         try:
             discussions = self._list_discussions(course_id, course_info_id)
         except (AuthenticationExpired, RequestRateLimited):
@@ -128,6 +130,7 @@ class CourseActivities:
         except Exception as error:
             self.log.error('MOOC · 课程「%s」讨论目录读取失败：%s', course_name, error)
             summary['discussion_failed'] = 1
+            self.discussion_problem = '目录读取失败：%s' % error
             return summary
         for row in discussions:
             if self.cancel_event.is_set():
@@ -166,6 +169,7 @@ class CourseActivities:
             except Exception as error:
                 self.log.error('MOOC · 课程「%s」讨论未完成（%s）：%s；不自动重发', course_name, topic, error)
                 summary['discussion_failed'] += 1
+                self.discussion_problem = self.discussion_problem or '「%s」：%s' % (str(topic)[:40], error)
             else:
                 summary['discussion_posted'] += 1
                 self.log.info('已参与课程讨论：%s · 回复：%s', topic, content)
