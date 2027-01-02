@@ -640,6 +640,9 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
   box-shadow: 0 0 0 1px var(--line), 0 14px 36px rgb(20 24 30 / .14); animation: pop calc(.3s * var(--pace)) var(--ease) both; }
 .facet_find { display: flex; align-items: center; gap: 8px; height: 38px; margin-bottom: 4px; padding: 0 10px; border-radius: 8px; background: var(--well); color: var(--text-3); }
 .facet_find input { flex: 1; min-width: 0; border: 0; background: none; outline: none; font-size: 14px; color: var(--text); }
+/* A long list (every member of the site) scrolls inside its menu: run past the page's end, it would carry the sticky bars off with it. */
+.facet_opts { max-height: min(306px, 40dvh); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.facet_opt:focus-visible { outline-offset: -2px; }
 .facet_opt { display: flex; align-items: center; gap: 10px; width: 100%; height: 36px; padding: 0 10px; border-radius: 8px; font-size: 14px; text-align: left; color: var(--text); }
 .facet_opt .grow { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .facet_tick { display: grid; place-items: center; flex: none; width: 18px; height: 18px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--indigo) 45%, transparent); }
@@ -1227,6 +1230,7 @@ button.switch { border: 0; padding: 0; cursor: pointer; }
   .user_row.open .row_btns { display: flex; }
   .list_tools .row_input { flex: 1 1 100%; height: 40px; }
   .facet_btn, .facet_reset { height: 36px; }
+  .page:has(.facet_pop) { min-height: calc(390px + 40dvh); }  /* few rows left: the page still holds the whole menu */
   .facet_find input { font-size: 16px; }
   .pager_nav { flex: 1 1 100%; } .pager_nav .btn { flex: 1; }
   .model.plain.invite_row { grid-template-columns: minmax(0, 1fr) auto; } .model.plain.invite_row .row_btns { grid-column: 2; }
