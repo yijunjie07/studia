@@ -197,6 +197,12 @@ class AIMoocApi(BaseAPIClient):
         params = {"courseInfoId": course_info_id, "courseId": course_id}
         return self.read_list(endpoint, params, "学习记录")
 
+    def study_info(self, course_info_id: str, course_id: str, source_id: str) -> Dict[str, Any]:
+        """平台存着的单个资源学习记录（只读；官方播放页用它续播），没有记录时为空"""
+        params = {"courseId": course_id, "courseInfoId": course_info_id, "sourceId": source_id}
+        data = authenticated_get(self, "/course/studyRecord/getCellStudyInfo", params=params)
+        return data if isinstance(data, dict) else {}
+
     def get_cell_list(
         self, course_info_id: str, course_id: str, parent_id: str
     ) -> List[Dict[str, Any]]:

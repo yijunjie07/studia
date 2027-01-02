@@ -1,3 +1,4 @@
+import math
 import random
 import time
 import threading
@@ -22,6 +23,26 @@ from mooc.rules import (
 from core.util import parse_duration, get_mp3_duration
 
 _mooc_logger = Logger(__name__).get_log()
+
+RECORD_LOOKUPS = 20  # unfinished units whose stored record is read after one course
+
+
+def _record_number(record, key):
+    """A figure of the platform's study record (its player reports fractions of a second), or None."""
+    try:
+        value = float(record.get(key))
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _record_words(record):
+    """What the platform keeps for one unit, for the log and the report."""
+    if not record:
+        return "平台没有这项的学习记录"
+    actual, total, seconds = ("?" if value is None else "%g" % value for value in (
+        _record_number(record, key) for key in ("actualNum", "totalNum", "studyDuration")))
+    return "平台记录学到 %s / %s，累计 %s 秒" % (actual, total, seconds)
 
 
 def _completed_ids(records):
@@ -249,10 +270,20 @@ class AIMoocHandler:
         except Exception as exc:
             self.logging.debug("MOOC 课后回查已完成列表失败：%s", exc)
             return
-        for entry in attempted:
+        unfinished = [entry for entry in attempted if str(entry[0]).strip() not in done_ids]
+        records, resent = self._resend_unfinished(course_info_id, course_id, unfinished)
+        if resent:
+            try:
+                done_ids = _completed_ids(self.client.study_record_list(course_info_id, course_id))
+            except (AuthenticationExpired, RequestRateLimited):
+                raise
+            except Exception as exc:
+                self.logging.warning("补交后没读到已完成列表：%s", exc)
+        for entry in unfinished:
             source_id, resource_name, file_type, fields = entry[:4]
             node_snap = entry[4] if len(entry) > 4 else None
             if str(source_id).strip() not in done_ids:
+                words = records.get(source_id)
                 self.logging.warning(
                     "MOOC · 课程「%s」· 资源「%s」（类型：%s）提交后回查仍未完成 · 字段：%s",
                     self._current_course_name, resource_name, file_type, fields,
@@ -261,11 +292,47 @@ class AIMoocHandler:
                     "unverified_unit",
                     name=resource_name,
                     kind=file_type,
-                    detail="学习记录接口返回成功，但回查已完成列表仍未出现",
+                    detail="学习记录接口返回成功，但回查已完成列表仍未出现" + ("；" + words if words else ""),
                     fields=fields,
                     reason_key="resource:%s" % (file_type or "unknown"),
                     evidence=self._study_unit_evidence(file_type, resource_name, node_snap),
                 )
+
+    def _resend_unfinished(self, course_info_id, course_id, unfinished):
+        """Compare what was sent for each unfinished unit with the record the platform keeps, and send it once more
+        where they differ: the player's own length can exceed the one in the catalog, and the platform files a unit
+        under its designId. The same figures are never sent again. Returns ({source id: record in words}, sent any)."""
+        records, resent = {}, False
+        for entry in unfinished[:RECORD_LOOKUPS]:
+            sent = entry[5] if len(entry) > 5 else None
+            if not sent or self.cancel_event.is_set():
+                continue
+            source_id, resource_name = entry[:2]
+            try:
+                record = self.client.study_info(course_info_id, course_id, source_id)
+                words = _record_words(record)
+                total = max(sent["total"], math.ceil(_record_number(record, "totalNum") or 0))
+                parent = sent["design_id"] or sent["parent_id"]
+                if str(parent) != str(sent["parent_id"]):
+                    words += "，所属章节与目录不同"
+                records[source_id] = words
+                self.logging.info("「%s」未标记完成：提交 %s，%s", resource_name, sent["total"], words)
+                if total == sent["total"] and str(parent) == str(sent["parent_id"]):
+                    continue
+                time.sleep(round(random.uniform(0.5, 1.5), 2))
+                if self.cancel_event.is_set():
+                    break
+                check_study_response(self.client.study_record(
+                    course_id, course_info_id, parent, total, source_id, total, total, total))
+                resent = True
+                records[source_id] = words + "，已按平台记录补交 %s" % total
+                self.logging.info("「%s」已按平台记录补交 %s", resource_name, total)
+            except (AuthenticationExpired, RequestRateLimited):
+                self.cancel_event.set()
+                raise
+            except Exception as exc:
+                self.logging.warning("「%s」核对平台学习记录失败：%s", resource_name, exc)
+        return records, resent
 
     def run_activities(self, course: Dict[str, Any]) -> None:
         """参与课程主题讨论并提交五星课程评价（资源处理完成后独立执行）"""
@@ -313,7 +380,8 @@ class AIMoocHandler:
                 "activity_error",
                 name="课程主题讨论",
                 kind="discussion",
-                detail="有 %d 个讨论未能完成" % summary["discussion_failed"],
+                detail="有 %d 个讨论未能完成" % summary["discussion_failed"] + (
+                    "（%s）" % self.activities.discussion_problem if self.activities.discussion_problem else ""),
                 reason_key="activity:discussion",
                 evidence={
                     "stage": "activity",
@@ -445,7 +513,8 @@ class AIMoocHandler:
             attempted = getattr(self, "_attempted_nodes", None)
             if source_id is not None and attempted is not None:
                 lock = getattr(self, "_findings_lock", None)
-                entry = (source_id, resource_name, file_type, node_fields, snapshot(node))
+                entry = (source_id, resource_name, file_type, node_fields, snapshot(node),
+                         {"total": total_num, "parent_id": parent_id, "design_id": node.get("designId")})
                 if lock is not None:
                     with lock:
                         attempted.append(entry)
